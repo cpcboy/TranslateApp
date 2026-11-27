@@ -913,8 +913,11 @@ pub async fn retranslate_capture(
     trace(
         &app,
         format!(
-            "retranslate gen={generation} rev={next_rev} target={} mixed={mixed} translate_ms={translate_ms} error={failure:?} notice={notice:?}",
-            target.code
+            "retranslate gen={generation} rev={next_rev} target={} mixed={mixed} translate_ms={translate_ms} blocks={} translated={} unchanged={} error={failure:?} notice={notice:?}",
+            target.code,
+            blocks.len(),
+            blocks.iter().filter(|block| block.translated).count(),
+            blocks.iter().filter(|block| block.unchanged).count(),
         ),
     );
     publish_view(
@@ -1952,9 +1955,10 @@ async fn finish_capture_blocks(
     }
 
     let done_summary = format!(
-        "done gen={view_gen} select_ms={select_ms} ocr_ms={ocr_ms} mixed={is_mixed} target={chosen_code:?} {telemetry_line} blocks={} translated={} error={:?} notice={:?} target_win=({:.1},{:.1},{:.1}x{:.1}) image_rect=({:.1},{:.1},{:.1}x{:.1})",
+        "done gen={view_gen} select_ms={select_ms} ocr_ms={ocr_ms} mixed={is_mixed} target={chosen_code:?} {telemetry_line} blocks={} translated={} unchanged={} error={:?} notice={:?} target_win=({:.1},{:.1},{:.1}x{:.1}) image_rect=({:.1},{:.1},{:.1}x{:.1})",
         blocks.len(),
         blocks.iter().filter(|block| block.translated).count(),
+        blocks.iter().filter(|block| block.unchanged).count(),
         failure,
         notice,
         capture_frame.win.win_x,
@@ -3038,7 +3042,14 @@ async fn translate_blocks(
                     return;
                 }
                 let extracted = protocol::preview_entries(acc, &want);
-                let map: std::collections::HashMap<usize, String> = extracted.into_iter().collect();
+                let map: std::collections::HashMap<usize, String> = extracted
+                    .into_iter()
+                    .filter(|(uid, text)| {
+                        base_blocks
+                            .get(*uid)
+                            .is_none_or(|b| !is_untranslated_prose(&b.text, text, target.code))
+                    })
+                    .collect();
                 let snapshot = {
                     let Ok(mut table) = pre_ref.lock() else { return };
                     let mut changed = false;
@@ -3095,9 +3106,17 @@ async fn translate_blocks(
     };
 
     let Delivery { parallel, to_english } = delivery(direction, provider.requires_key);
+    let target_code = target.code;
     let outcome = {
         let texts: Vec<&str> = blocks.iter().map(|block| block.text.as_str()).collect();
-        protocol::translate_all_streaming(&texts, parallel, to_english, ask).await
+        protocol::translate_all_streaming_checked(
+            &texts,
+            parallel,
+            to_english,
+            |source, translated| is_untranslated_prose(source, translated, target_code),
+            ask,
+        )
+        .await
     };
 
     let (total, failed) = (outcome.translations.len(), outcome.failed());
@@ -3153,6 +3172,436 @@ fn apply_translations(blocks: &mut [Block], translations: Vec<Result<String, pro
 /// 两段文字只差空白（OCR 的空格与模型的空格不一定一致）也算一样。
 fn same_text(a: &str, b: &str) -> bool {
     a.split_whitespace().eq(b.split_whitespace())
+}
+
+#[derive(Default)]
+struct ScriptHistogram {
+    han: usize,
+    kana: usize,
+    hangul: usize,
+    cyrillic: usize,
+    arabic: usize,
+    hebrew: usize,
+    thai: usize,
+    devanagari: usize,
+    greek: usize,
+    accented_latin: usize,
+}
+
+impl ScriptHistogram {
+    fn non_latin_foreign(&self) -> usize {
+        self.kana + self.hangul + self.cyrillic + self.arabic + self.hebrew + self.thai + self.devanagari + self.greek
+    }
+
+    fn count_for_target(&self, target_code: &str) -> usize {
+        match target_code {
+            "zh" | "zh-Hant" => self.han,
+            "ja" => self.kana,
+            "ko" => self.hangul,
+            "ru" | "uk" => self.cyrillic,
+            "ar" => self.arabic,
+            "he" => self.hebrew,
+            "th" => self.thai,
+            "hi" => self.devanagari,
+            "el" => self.greek,
+            _ => 0,
+        }
+    }
+}
+
+fn script_histogram(text: &str) -> ScriptHistogram {
+    let mut h = ScriptHistogram::default();
+    for ch in text.chars() {
+        let u = ch as u32;
+        match u {
+            0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF | 0x20000..=0x2FA1F => h.han += 1,
+            // 仅计真假名字母，排除全角中点 U+30FB（・）等标点
+            0x3041..=0x3096 | 0x30A1..=0x30FA | 0x31F0..=0x31FF | 0xFF66..=0xFF9F => h.kana += 1,
+            0x1100..=0x11FF | 0xAC00..=0xD7AF => h.hangul += 1,
+            0x0400..=0x052F => h.cyrillic += 1,
+            0x0600..=0x06FF | 0x0750..=0x077F | 0x08A0..=0x08FF | 0xFB50..=0xFDFF | 0xFE70..=0xFEFF => h.arabic += 1,
+            0x0590..=0x05FF | 0xFB1D..=0xFB4F => h.hebrew += 1,
+            0x0E00..=0x0E7F => h.thai += 1,
+            0x0900..=0x097F => h.devanagari += 1,
+            0x0370..=0x03FF | 0x1F00..=0x1FFF => h.greek += 1,
+            // 与 lang.rs 保持一致：仅计 Latin Extended 重音字母
+            0x00C0..=0x024F | 0x1E00..=0x1EFF if ch.is_alphabetic() => h.accented_latin += 1,
+            _ => {}
+        }
+    }
+    h
+}
+
+/// 剥掉行首列表项目符号或 Markdown 标题/引用前缀（用于漏翻检测，不改动显示文本）。
+fn strip_leading_list_or_markdown_prefix(text: &str) -> &str {
+    let mut s = text.trim();
+    if let Some(rest) = s.strip_prefix(|c: char| "•·●○▪◦*–—-".contains(c)) {
+        if rest.starts_with(char::is_whitespace) || rest.is_empty() {
+            s = rest.trim_start();
+        }
+    }
+    // Markdown 标题（`# Heading`）或引用（`> Quote`）
+    if s.starts_with('#') {
+        let trimmed_hashes = s.trim_start_matches('#');
+        if trimmed_hashes.starts_with(char::is_whitespace) {
+            s = trimmed_hashes.trim_start();
+        }
+    } else if let Some(rest) = s.strip_prefix('>') {
+        if rest.starts_with(char::is_whitespace) {
+            s = rest.trim_start();
+        }
+    }
+    s
+}
+
+/// 轻量规范化：去项目符号、统一弯直引号与破折号、转小写，用于识别「丢了圆点/改了引号/改了标点/修了一个错字」的实质原文回显。
+fn normalize_for_echo(text: &str) -> String {
+    let stripped = strip_leading_list_or_markdown_prefix(text);
+    let mut out = String::with_capacity(stripped.len());
+    for ch in stripped.chars() {
+        let mapped = match ch {
+            '’' | '‘' => '\'',
+            '”' | '“' => '"',
+            '–' | '—' => '-',
+            _ => ch,
+        };
+        for lc in mapped.to_lowercase() {
+            out.push(lc);
+        }
+    }
+    out
+}
+
+fn normalized_word_tokens(norm: &str) -> Vec<String> {
+    norm.split(|ch: char| ch.is_whitespace() || ch == '/')
+        .map(trim_token_punct)
+        .filter(|tok| !tok.is_empty() && tok.chars().any(char::is_alphanumeric))
+        .map(str::to_string)
+        .collect()
+}
+
+/// 判断译文是否实质上是在原样回显原文（含去项目符号、弯直引号转换、末尾标点微调、极少字符 OCR 纠偏）。
+fn looks_like_echo(source: &str, translated: &str) -> bool {
+    if same_text(source, translated) {
+        return true;
+    }
+    let ns = normalize_for_echo(source);
+    let nt = normalize_for_echo(translated);
+    if ns.is_empty() || nt.is_empty() {
+        return false;
+    }
+    if ns.split_whitespace().eq(nt.split_whitespace()) {
+        return true;
+    }
+    let sw = normalized_word_tokens(&ns);
+    let tw = normalized_word_tokens(&nt);
+    if sw.len() >= 4 && tw.len() >= 4 {
+        if sw == tw {
+            return true;
+        }
+        // 多词文本按多重集词重合率判定（修 1 个 OCR 错字或增删 1 处标点仍 >= 0.75；正常译文重合率极低）
+        let mut counts: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+        for w in &sw {
+            *counts.entry(w.as_str()).or_insert(0) += 1;
+        }
+        let mut matched = 0usize;
+        for w in &tw {
+            if let Some(c) = counts.get_mut(w.as_str()) {
+                if *c > 0 {
+                    *c -= 1;
+                    matched += 1;
+                }
+            }
+        }
+        let denom = sw.len().max(tw.len());
+        return matched * 4 >= denom * 3;
+    }
+    // 无空格文字（中/日/泰等）：比字母与汉字序列重合率
+    let sc: Vec<char> = ns.chars().filter(|c| c.is_alphanumeric()).collect();
+    let tc: Vec<char> = nt.chars().filter(|c| c.is_alphanumeric()).collect();
+    if sc.len() < 6 || tc.len() < 6 {
+        return false;
+    }
+    if sc == tc {
+        return true;
+    }
+    let mut counts: std::collections::HashMap<char, usize> = std::collections::HashMap::new();
+    for &ch in &sc {
+        *counts.entry(ch).or_insert(0) += 1;
+    }
+    let mut matched = 0usize;
+    for &ch in &tc {
+        if let Some(c) = counts.get_mut(&ch) {
+            if *c > 0 {
+                *c -= 1;
+                matched += 1;
+            }
+        }
+    }
+    let denom = sc.len().max(tc.len());
+    matched * 5 >= denom * 4
+}
+
+/// 专用于「未翻译正文检测」的代码/SQL/命令行排除判据（独立于 PDF 折行 `en_wrap::codeish`：
+/// 不把行中 `$20–$30` 货币、普通分号 `;`、Markdown `# ` / `> ` 标题引用误杀成代码，
+/// 同时精准排除 `import/from/def/fn/impl/for/if/SELECT...FROM` 与 `git/npm/cargo/docker/curl...` 命令）。
+fn looks_like_code_or_command(trimmed: &str) -> bool {
+    if is_non_prose_whole_line(trimmed) {
+        return true;
+    }
+    // 命令行与管道运算符
+    if trimmed.contains("&&") || trimmed.contains("||") || trimmed.contains(" | ") {
+        return true;
+    }
+    // 常见明确的代码运算符/结构符号（排除货币 `$`、普通分号 `;`、URL 里的 `://`、自然语言引号括号）
+    if ["->", "::", "=>", "()", "!=", "==", "<=", ">=", ":=", "+=", "/*", "*/"]
+        .iter()
+        .any(|pat| trimmed.contains(pat))
+        || trimmed.starts_with("//")
+        || trimmed.contains(" //")
+    {
+        return true;
+    }
+    let chars: Vec<char> = trimmed.chars().collect();
+    let is_ident = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    // snake_case 标识符（foo_bar）或长参数（--flag）
+    if chars.windows(3).any(|w| w[1] == '_' && is_ident(w[0]) && is_ident(w[2]))
+        || chars.windows(3).any(|w| w[0] == '-' && w[1] == '-' && is_ident(w[2]))
+    {
+        return true;
+    }
+    let nonspace = trimmed.chars().filter(|c| !c.is_whitespace()).count();
+    if nonspace > 0 {
+        let hard_code_syms = trimmed
+            .chars()
+            .filter(|c| "{}[]<>=_|\\^~`@".contains(*c))
+            .count();
+        if (hard_code_syms as f64) / (nonspace as f64) > 0.05 {
+            return true;
+        }
+    }
+
+    let first_tok = trimmed.split_whitespace().next().unwrap_or("");
+    // 常见大小写敏感的代码语句起手关键字（SQL 统一走下方上下文判据，避免误杀 "UPDATE YOUR COMPUTER ..." 等全大写英文提示）
+    if matches!(
+        first_tok,
+        "import"
+            | "export"
+            | "const"
+            | "let"
+            | "var"
+            | "fn"
+            | "pub"
+            | "async"
+            | "def"
+            | "class"
+            | "struct"
+            | "enum"
+            | "trait"
+            | "impl"
+            | "func"
+            | "package"
+            | "namespace"
+            | "return"
+            | "#include"
+    ) {
+        return true;
+    }
+    // Python `from pkg import X`
+    if first_tok == "from" && trimmed.split_whitespace().any(|w| w == "import") {
+        return true;
+    }
+    // 控制流代码块起手（结尾带 `:` 或 `{`）
+    if matches!(first_tok, "for" | "if" | "elif" | "while" | "with" | "except" | "match" | "switch")
+        && (trimmed.ends_with(':') || trimmed.ends_with('{'))
+    {
+        return true;
+    }
+    // 不区分大小写的典型 SQL 语句
+    let upper_words: Vec<String> = trimmed
+        .split_whitespace()
+        .map(|w| trim_token_punct(w).to_ascii_uppercase())
+        .collect();
+    if let Some(first_upper) = upper_words.first().map(String::as_str) {
+        if (first_upper == "SELECT" && upper_words.iter().any(|w| w == "FROM"))
+            || (first_upper == "INSERT" && upper_words.get(1).map(String::as_str) == Some("INTO"))
+            || (first_upper == "UPDATE" && upper_words.iter().any(|w| w == "SET"))
+            || (first_upper == "DELETE" && upper_words.get(1).map(String::as_str) == Some("FROM"))
+            || (matches!(first_upper, "CREATE" | "ALTER" | "DROP")
+                && upper_words
+                    .get(1)
+                    .is_some_and(|w| matches!(w.as_str(), "TABLE" | "INDEX" | "VIEW" | "DATABASE")))
+        {
+            return true;
+        }
+    }
+    // 明确的小写 CLI 工具命令
+    matches!(
+        first_tok,
+        "git"
+            | "npm"
+            | "pnpm"
+            | "yarn"
+            | "npx"
+            | "cargo"
+            | "rustc"
+            | "docker"
+            | "kubectl"
+            | "helm"
+            | "brew"
+            | "curl"
+            | "wget"
+            | "ssh"
+            | "scp"
+            | "rsync"
+            | "sudo"
+            | "chmod"
+            | "chown"
+            | "mkdir"
+            | "grep"
+            | "rg"
+            | "sed"
+            | "awk"
+            | "python"
+            | "python3"
+            | "pip"
+            | "pip3"
+            | "node"
+            | "deno"
+            | "bun"
+            | "swiftc"
+            | "cmake"
+            | "xcodebuild"
+            | "codesign"
+            | "xattr"
+            | "sqlite3"
+            | "psql"
+            | "mysql"
+            | "gh"
+    )
+}
+
+/// Title Case 专有名词里常见的次要小写连接词（如 `The Lord of the Rings` 中的 `of`/`the`）。
+const TITLE_MINOR_WORDS: &[&str] = &[
+    "a", "an", "the", "of", "and", "or", "nor", "but", "for", "in", "on", "at", "to", "by", "as", "per", "via", "vs",
+];
+
+/// 判断一段拉丁字母文本是否明显属于应翻译的自然语言句子（排除代码、SQL、CLI、URL、路径、快捷键与 Title Case 专有名词）。
+/// 停用词仅在过滤掉技术词与驼峰品牌词后的普通词上判定，避免 URL（`.me`/`.in`）或参数（`-i`/`-a`）泄漏误触发。
+fn looks_like_untranslated_latin_prose(source: &str, accented_latin: usize, target_code: &str) -> bool {
+    let mut ordinary_tokens: Vec<&str> = Vec::new();
+    let mut ordinary_words = 0usize;
+    let mut ordinary_letters = 0usize;
+    let mut lower_words = 0usize;
+    let mut non_title_lower_words = 0usize;
+    let mut all_caps_words = 0usize;
+    let mut has_stop = false;
+
+    for raw in source.split_whitespace() {
+        let tok = trim_token_punct(raw);
+        if tok.is_empty() || is_technical_token(tok) {
+            continue;
+        }
+        // 驼峰品牌/技术词（MacBook、GitHub、TypeScript）不当普通正文词
+        let has_lower = tok.chars().any(char::is_lowercase);
+        let has_internal_upper = tok.chars().skip(1).any(char::is_uppercase);
+        if has_lower && has_internal_upper {
+            continue;
+        }
+        let letters = tok.chars().filter(|c| c.is_alphabetic()).count();
+        if letters == 0 {
+            continue;
+        }
+        ordinary_tokens.push(tok);
+        ordinary_words += 1;
+        ordinary_letters += letters;
+
+        // 仅在清洗后的普通词（按撇号/连字符切分，支持 `she's` / `hasn't`）上检查英文停用词
+        for piece in tok.split(|c: char| !c.is_ascii_alphabetic()) {
+            if en_wrap::is_prose_stop_word(piece) {
+                has_stop = true;
+            }
+        }
+
+        if tok.chars().all(|c| !c.is_alphabetic() || c.is_lowercase()) {
+            lower_words += 1;
+            let lower_ascii = tok.to_ascii_lowercase();
+            if !TITLE_MINOR_WORDS.contains(&lower_ascii.as_str()) {
+                non_title_lower_words += 1;
+            }
+        } else if letters >= 2 && tok.chars().all(|c| !c.is_alphabetic() || c.is_uppercase()) {
+            all_caps_words += 1;
+        }
+    }
+
+    if ordinary_words < 4 || ordinary_letters < 16 {
+        return false;
+    }
+    if all_caps_words >= 4 && has_stop {
+        return true;
+    }
+    // 至少 2 个小写普通词且其中至少 1 个不是 Title Case 虚词，天然放行 "The Lord of the Rings" / "Microsoft Office for the Web"
+    if lower_words < 2 || non_title_lower_words == 0 {
+        return false;
+    }
+    if has_stop || accented_latin >= 2 {
+        return true;
+    }
+    // 无重音字母的德/西/法/意/荷等拉丁语系正文，仅对过滤掉技术词与路径后的普通词调用本地语种检测器，避免路径/URL 里的英文词泄漏
+    let clean_sample = ordinary_tokens.join(" ");
+    let detected = lang::detect(&clean_sample);
+    detected.confident && detected.lang.is_some_and(|l| l.code != target_code)
+}
+
+/// 保守判定：模型返回的一块文字是否明显属于「本应翻译却原样（或仅微调符号/标点）回显」的正文。
+/// 宁可放过短标签、代码、SQL、CLI、URL 与 Title Case 专有名词，绝不把合法原样保留的内容或已译成目标语种的内容误判为失败。
+fn is_untranslated_prose(source: &str, translated: &str, target_code: &str) -> bool {
+    if !looks_like_echo(source, translated) {
+        return false;
+    }
+    let raw_trimmed = source.trim();
+    if raw_trimmed.is_empty() || looks_like_code_or_command(raw_trimmed) {
+        return false;
+    }
+    let trimmed = strip_leading_list_or_markdown_prefix(raw_trimmed);
+    if trimmed.is_empty() || looks_like_code_or_command(trimmed) {
+        return false;
+    }
+    let dst_trimmed = strip_leading_list_or_markdown_prefix(translated.trim());
+    if dst_trimmed.is_empty() {
+        return false;
+    }
+    // 所有目标语种分支一律检查「译文本身」是否仍残留未译文字，避免含大量专词的已译完句子被原文的文字脚本误判
+    let dst_hist = script_histogram(dst_trimmed);
+    match target_code {
+        "zh" | "zh-Hant" => {
+            if dst_hist.non_latin_foreign() >= 6 && dst_hist.non_latin_foreign() >= dst_hist.han {
+                return true;
+            }
+            if dst_hist.han > 0 {
+                return false;
+            }
+            looks_like_untranslated_latin_prose(dst_trimmed, dst_hist.accented_latin, target_code)
+        }
+        "en" => dst_hist.han >= 6 || dst_hist.non_latin_foreign() >= 8,
+        "ja" => {
+            if dst_hist.count_for_target("ja") > 0 {
+                return false;
+            }
+            // 日文正文常与纯汉字标题重叠，这里不凭汉字误判，只检拉丁正文与其它非拉丁外文
+            dst_hist.non_latin_foreign() >= 8
+                || looks_like_untranslated_latin_prose(dst_trimmed, dst_hist.accented_latin, target_code)
+        }
+        "ko" | "ru" | "uk" | "ar" | "he" | "th" | "hi" | "el" => {
+            if dst_hist.count_for_target(target_code) > 0 {
+                return false;
+            }
+            dst_hist.han >= 6
+                || dst_hist.non_latin_foreign() >= 8
+                || looks_like_untranslated_latin_prose(dst_trimmed, dst_hist.accented_latin, target_code)
+        }
+        _ => dst_hist.han >= 6 || dst_hist.non_latin_foreign() >= 8,
+    }
 }
 
 #[cfg(test)]
@@ -5674,5 +6123,369 @@ mod tests {
         assert!(!apply_actual_win_origin(&mut slot, 6, 5, (999.0, 999.0)));
         assert!(!apply_actual_win_origin(&mut slot, 6, 6, (f64::NAN, 30.0)));
         assert_eq!(slot.win_origin, Some((200.0, 30.0)));
+    }
+
+    #[test]
+    fn is_untranslated_prose_catches_verbatim_prose_echoes_without_flagging_code_or_brands() {
+        // 1) 真实英文/多语正文原样返回给中文目标：必须检出（含货币 $、分号、Markdown 标题/引用及无重音欧语）
+        for prose in [
+            "Thanks, that helps. Here are ideas tailored to two girls, 6 and 14.",
+            "A LEGO Friends set, or a building set with a story like a bakery, vet clinic, or treehouse",
+            "A unicorn, dinosaur, or animal plush she can pick out herself",
+            "A craft kit like bead jewelry, a sticker-by-number set, or a painting kit",
+            "A play kitchen accessory set or a toy doctor kit, if she likes pretend play",
+            "A novel series she's into, or a popular book she hasn't read yet",
+            "A girls' night or spa-style gift set, with bath bombs, face masks, and cozy socks,",
+            "characters, I can narrow these down further. A rough budget would help too.",
+            "A rough budget of $20–$30 would help.",
+            "Thanks; it helps a lot",
+            "# Gift ideas for two girls, 6 and 14",
+            "> A craft kit like bead jewelry, a sticker-by-number set",
+            "Please visit https://example.com to finish setting up your account.",
+            "PLEASE RESTART YOUR COMPUTER TO APPLY UPDATES",
+            "UPDATE YOUR COMPUTER TO APPLY SECURITY PATCHES",
+            "SELECT THE ITEMS YOU WANT TO KEEP",
+            "CREATE A NEW ACCOUNT TO GET STARTED",
+            "DELETE ALL FILES BEFORE YOU CONTINUE",
+            "Les paramètres de notification seront enregistrés automatiquement.",
+            "Nous allons enregistrer vos choix automatiquement.",
+            "Bitte starten Sie Ihren Computer neu, um die Aktualisierungen anzuwenden.",
+            "Por favor reinicia tu computadora para aplicar todos los cambios ahora.",
+            "設定とプライバシーの項目を確認してください",
+            "Настройки уведомлений обновлены успешно",
+        ] {
+            assert!(
+                is_untranslated_prose(prose, prose, "zh"),
+                "译成中文时原样照抄的正文必须检出：{prose}"
+            );
+        }
+
+        // 1b) [P1-5] 去掉行首项目符号、直引号变弯引号、增删末尾标点、修 1 个 OCR 错字的实质回显必须照样拦截
+        for (src, dst) in [
+            (
+                "• A craft kit like bead jewelry, a sticker-by-number set, or a painting kit",
+                "A craft kit like bead jewelry, a sticker-by-number set, or a painting kit",
+            ),
+            (
+                "A novel series she's into, or a popular book she hasn't read yet",
+                "A novel series she’s into, or a popular book she hasn’t read yet",
+            ),
+            (
+                "A girls' night or spa-style gift set, with bath bombs, face masks, and cozy socks,",
+                "A girls' night or spa-style gift set, with bath bombs, face masks, and cozy socks.",
+            ),
+            (
+                "A popuIar book she hasn't read yet",
+                "A popular book she hasn't read yet",
+            ),
+        ] {
+            assert!(
+                is_untranslated_prose(src, dst, "zh"),
+                "[P1-5] 实质原文回显必须检出：src={src:?} dst={dst:?}"
+            );
+        }
+
+        // 2) [P1-6] 合法保留原文的内容（常见代码、SQL、无 $ 的 CLI、含 .me/.in URL 日志、Title Case 专有名词、短标签、已含中文）：绝不误报
+        for keep in [
+            "Visual Studio Code Enterprise Edition",
+            "League of Legends World Championship",
+            "The Lord of the Rings",
+            "Pirates of the Caribbean",
+            "Microsoft Office for the Web",
+            "Beauty and the Beast",
+            "Apple MacBook Pro M4 Max",
+            "Open Settings",
+            "import React from \"react\"",
+            "from pathlib import Path",
+            "from collections import defaultdict",
+            "for item in collection:",
+            "if not isinstance(value, str):",
+            "impl Display for Error",
+            "SELECT name FROM users WHERE active IS TRUE",
+            "SELECT id, name FROM users WHERE active IS NOT NULL ORDER BY created",
+            "git commit -m \"update docs for the release\"",
+            "INFO worker pool started http://api.me/v1/health",
+            "INFO worker pool started /Users/the/with/for/report.log",
+            "INFO worker pool started www.example.com/the/with/for",
+            "cargo test --locked",
+            "npm run build && cargo test",
+            "git push origin main",
+            "$ curl -X POST https://api.example.com/v1/chat",
+            "⌘+Shift+P",
+            "foo_bar_baz(x) -> Result<i32, Error>",
+            "https://github.com/cpcboy/TranslateApp/releases/latest",
+            "/Users/eggkaclaw/Desktop/company/report.html",
+            "她 already 喜欢的品牌",
+            "2026-11-27 12:30:00",
+        ] {
+            assert!(
+                !is_untranslated_prose(keep, keep, "zh"),
+                "合法保留原文的项绝不能误判为漏译：{keep}"
+            );
+        }
+
+        // 3) 真实译文（哪怕漏翻 1 个英文词）不误判为整块原样回显
+        assert!(!is_untranslated_prose(
+            "A unicorn, dinosaur, or animal plush she can pick out herself",
+            "她可以自己挑选的独角兽、恐龙或动物毛绒玩具",
+            "zh"
+        ));
+        assert!(!is_untranslated_prose(
+            "Hair, skincare, or makeup items from a brand she already likes",
+            "她 already 喜欢的品牌的发饰、护肤品或化妆品",
+            "zh"
+        ));
+
+        // 4) 译成英文时：原样返回中文长句必须检出，英文原句不检出
+        assert!(is_untranslated_prose(
+            "请在系统设置里打开屏幕录制权限并重启应用",
+            "请在系统设置里打开屏幕录制权限并重启应用",
+            "en"
+        ));
+        assert!(!is_untranslated_prose("设置", "设置", "en"));
+        assert!(!is_untranslated_prose(
+            "Here are ideas tailored to two girls.",
+            "Here are ideas tailored to two girls.",
+            "en"
+        ));
+
+        // 5) [P3-3] 译成日文：英文长句（即便含全角中点 ・）原样返回检出，真日文不误判
+        assert!(is_untranslated_prose(
+            "Here are ideas ・ tailored to two girls, 6 and 14.",
+            "Here are ideas ・ tailored to two girls, 6 and 14.",
+            "ja"
+        ));
+        assert!(!is_untranslated_prose("設定とプライバシーを確認", "設定とプライバシーを確認", "ja"));
+
+        // 5b) [R2-P1-1] 含大量英文专词且已完整译完的句子（词重合率 >= 75%，但译文本身已无未译原文）：绝不误报
+        assert!(!is_untranslated_prose(
+            "支持 React, Vue, Svelte, Angular, Next, Nuxt, Vite, Astro, Remix, Solid 等前端框架",
+            "Supports React, Vue, Svelte, Angular, Next, Nuxt, Vite, Astro, Remix, Solid frontend frameworks",
+            "en"
+        ));
+        assert!(!is_untranslated_prose(
+            "Поддержка React, Vue, Svelte, Angular, Next, Nuxt, Vite, Astro, Remix, Solid",
+            "Supports React, Vue, Svelte, Angular, Next, Nuxt, Vite, Astro, Remix, Solid",
+            "en"
+        ));
+        assert!(!is_untranslated_prose(
+            "Поддержка React, Vue, Svelte, Angular, Next, Nuxt, Vite, Astro, Remix, Solid",
+            "React, Vue, Svelte, Angular, Next, Nuxt, Vite, Astro, Remix, Solid 対応",
+            "ja"
+        ));
+        assert!(!is_untranslated_prose(
+            "支持 React, Vue, Svelte, Angular, Next, Nuxt, Vite, Astro, Remix, Solid 等前端框架",
+            "Prend en charge React, Vue, Svelte, Angular, Next, Nuxt, Vite, Astro, Remix, Solid",
+            "fr"
+        ));
+
+        // 6) 流式预览过滤验证：原文回显条目在预览阶段即被过滤，不提前标成 translated
+        let mut preview_blocks = vec![
+            plain_block("A unicorn, dinosaur, or animal plush she can pick out herself"),
+            plain_block("cargo test --locked"),
+        ];
+        let stream = r#"[{"i":0,"t":"A unicorn, dinosaur, or animal plush she can pick out herself"},{"i":1,"t":"cargo test --locked"}]"#;
+        let filtered: std::collections::HashMap<usize, String> = protocol::preview_entries(stream, &[0, 1])
+            .into_iter()
+            .filter(|(uid, text)| {
+                preview_blocks
+                    .get(*uid)
+                    .is_none_or(|b| !is_untranslated_prose(&b.text, text, "zh"))
+            })
+            .collect();
+        let table: Vec<Option<String>> = (0..preview_blocks.len()).map(|i| filtered.get(&i).cloned()).collect();
+        apply_previews(&mut preview_blocks, &table);
+        assert!(!preview_blocks[0].translated, "未译正文回显在流式预览阶段不得提前标 translated");
+        assert!(preview_blocks[1].translated && preview_blocks[1].unchanged, "合法命令原样保留仍可正常放行");
+    }
+
+    #[test]
+    fn real_ocr_large_full_window_canvases_recover_all_lines_without_drops_or_duplicates() {
+        // 回归测试：
+        // 1) 2560×1440 / 3840×2160 带四边深色窗口边框（不可裁边）的全窗口截图，验证内容感知分带找回全部正文且无重复、
+        //    同时校验每行像素坐标 (x/y/w/h)、逐词框 (words) 与底色/字色 (bg/fg) 映射精确；
+        // 2) [P1-1] 1400×160 扁长低像素（0.224MP <= 0.25MP 且 w > 1280）日文截图，验证第三遍自动语言识别不会因冲突被跳过。
+        let Some(_binary) = real_sidecar() else {
+            return;
+        };
+        if Command::new("swift").arg("--version").output().map(|o| !o.status.success()).unwrap_or(true) {
+            return;
+        }
+        let zh_fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ocr-zh-paragraph.png");
+        assert!(zh_fixture.exists());
+
+        let en_big = temp_png("large-en-2560x1440");
+        let zh_4k = temp_png("large-zh-3840x2160");
+        let ja_strip = temp_png("wide-short-ja-1400x160");
+        let gen_script = temp_png("gen-large").with_extension("swift");
+        let _g1 = TempFileGuard(en_big.clone());
+        let _g2 = TempFileGuard(zh_4k.clone());
+        let _g3 = TempFileGuard(ja_strip.clone());
+        let _g4 = TempFileGuard(gen_script.clone());
+
+        let swift_gen = r#"
+import AppKit
+import CoreGraphics
+import CoreText
+import Foundation
+import ImageIO
+import UniformTypeIdentifiers
+
+let args = CommandLine.arguments
+let enOut = args[1]
+let zhIn = args[2]
+let zhOut = args[3]
+let jaOut = args[4]
+
+func savePNG(_ cg: CGImage, to path: String) -> Bool {
+    guard let dest = CGImageDestinationCreateWithURL(URL(fileURLWithPath: path) as CFURL, UTType.png.identifier as CFString, 1, nil) else { return false }
+    CGImageDestinationAddImage(dest, cg, nil)
+    return CGImageDestinationFinalize(dest)
+}
+
+let space = CGColorSpace(name: CGColorSpace.sRGB)!
+
+// 1) 2560×1440 带深色窗框 + 14 行 17px 清晰英文列表（CoreGraphics 基线 y = 1220 - idx * 38 → 顶左 y ≈ 203 + idx * 38）
+let ctx1 = CGContext(data: nil, width: 2560, height: 1440, bitsPerComponent: 8, bytesPerRow: 0, space: space,
+                     bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue)!
+ctx1.setFillColor(red: 1, green: 1, blue: 1, alpha: 1)
+ctx1.fill(CGRect(x: 0, y: 0, width: 2560, height: 1440))
+ctx1.setFillColor(red: 0.14, green: 0.15, blue: 0.18, alpha: 1)
+ctx1.fill(CGRect(x: 0, y: 1380, width: 2560, height: 60))
+ctx1.fill(CGRect(x: 0, y: 0, width: 2560, height: 48))
+ctx1.fill(CGRect(x: 0, y: 0, width: 260, height: 1440))
+ctx1.fill(CGRect(x: 2480, y: 0, width: 80, height: 1440))
+
+let sampleLines = [
+    "Thanks, that helps. Here are ideas tailored to two girls, 6 and 14.",
+    "A LEGO Friends set, or a building set with a story like a bakery or treehouse",
+    "A unicorn, dinosaur, or animal plush she can pick out herself",
+    "A craft kit like bead jewelry, a sticker-by-number set, or a painting kit",
+    "A play kitchen accessory set or a toy doctor kit, if she likes pretend play",
+    "A picture book series or an early chapter book, such as the Princess in Black",
+    "A kids camera, which many girls this age love to bring on family trips",
+    "A gift card for a favorite store, app, or game, which teens usually appreciate",
+    "Wireless earbuds or a small Bluetooth speaker for studying in her bedroom",
+    "A drawing or art kit, like a good sketchbook set, alcohol markers, or watercolor",
+    "A beginner guitar, ukulele, or a journal with a nice textured fabric cover",
+    "A novel series she is into, or a popular book she has not read yet",
+    "A board game you can all play together, like Ticket to Ride or Codenames",
+    "If you let me know what each of them is into, I can narrow these down further.",
+]
+let font = CTFontCreateWithName("Helvetica" as CFString, 17, nil)
+for (idx, text) in sampleLines.enumerated() {
+    let attr = NSAttributedString(string: text, attributes: [
+        .font: font,
+        .foregroundColor: NSColor(calibratedWhite: 0.12, alpha: 1),
+    ])
+    let ctLine = CTLineCreateWithAttributedString(attr)
+    ctx1.textPosition = CGPoint(x: 420, y: 1220 - CGFloat(idx) * 38)
+    CTLineDraw(ctLine, ctx1)
+}
+guard let cg1 = ctx1.makeImage(), savePNG(cg1, to: enOut) else { exit(2) }
+
+// 2) 3840×2160 带深色窗框 + 真实中文段落夹具（左上角在顶左坐标 (1500, 2160 - 900 - zhH)）
+guard let src = CGImageSourceCreateWithURL(URL(fileURLWithPath: zhIn) as CFURL, nil),
+      let zhCG = CGImageSourceCreateImageAtIndex(src, 0, nil) else { exit(3) }
+let ctx2 = CGContext(data: nil, width: 3840, height: 2160, bitsPerComponent: 8, bytesPerRow: 0, space: space,
+                     bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue)!
+ctx2.setFillColor(red: 1, green: 1, blue: 1, alpha: 1)
+ctx2.fill(CGRect(x: 0, y: 0, width: 3840, height: 2160))
+ctx2.setFillColor(red: 0.14, green: 0.15, blue: 0.18, alpha: 1)
+ctx2.fill(CGRect(x: 0, y: 2080, width: 3840, height: 80))
+ctx2.fill(CGRect(x: 0, y: 0, width: 3840, height: 64))
+ctx2.fill(CGRect(x: 0, y: 0, width: 340, height: 2160))
+ctx2.fill(CGRect(x: 3740, y: 0, width: 100, height: 2160))
+ctx2.draw(zhCG, in: CGRect(x: 1500, y: 900, width: zhCG.width, height: zhCG.height))
+guard let cg2 = ctx2.makeImage(), savePNG(cg2, to: zhOut) else { exit(4) }
+
+// 3) [P1-1] 1400×160 扁长低像素（0.224MP <= 0.25MP 且 w > 1280）日文截图（含左右深边阻止裁边回小图）
+let ctx3 = CGContext(data: nil, width: 1400, height: 160, bitsPerComponent: 8, bytesPerRow: 0, space: space,
+                     bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue)!
+ctx3.setFillColor(red: 1, green: 1, blue: 1, alpha: 1)
+ctx3.fill(CGRect(x: 0, y: 0, width: 1400, height: 160))
+ctx3.setFillColor(red: 0.2, green: 0.2, blue: 0.22, alpha: 1)
+ctx3.fill(CGRect(x: 0, y: 0, width: 12, height: 160))
+ctx3.fill(CGRect(x: 1388, y: 0, width: 12, height: 160))
+let jaFont = CTFontCreateWithName("HiraginoSans-W3" as CFString, 26, nil)
+let jaAttr = NSAttributedString(string: "通知設定とプライバシーを自動的に保存します", attributes: [
+    .font: jaFont,
+    .foregroundColor: NSColor(calibratedWhite: 0.1, alpha: 1),
+])
+ctx3.textPosition = CGPoint(x: 160, y: 70)
+CTLineDraw(CTLineCreateWithAttributedString(jaAttr), ctx3)
+guard let cg3 = ctx3.makeImage(), savePNG(cg3, to: jaOut) else { exit(5) }
+"#;
+        std::fs::write(&gen_script, swift_gen).expect("写测试图生成脚本");
+        let status = Command::new("swift")
+            .arg(&gen_script)
+            .arg(&en_big)
+            .arg(&zh_fixture)
+            .arg(&zh_4k)
+            .arg(&ja_strip)
+            .status()
+            .expect("运行 swift 生成大图");
+        assert!(status.success(), "生成 2K/4K/扁长日文合成测试图失败");
+
+        // 1) 验收 2560×1440 英文 14 行全部找回、无重复、坐标/词框/底色字色精确
+        let en_lines = run_ocr(&en_big).expect("2560×1440 英文大图 OCR");
+        let en_text = joined(&en_lines);
+        let en_needles = [
+            "tailored to two girls",
+            "LEGO Friends",
+            "animal plush",
+            "sticker-by-number",
+            "pretend play",
+            "Princess in Black",
+            "kids camera",
+            "favorite store",
+            "Bluetooth speaker",
+            "alcohol markers",
+            "beginner guitar",
+            "novel series",
+            "Ticket to Ride",
+            "narrow these down",
+        ];
+        for (idx, needle) in en_needles.iter().enumerate() {
+            let matches: Vec<&OcrLine> = en_lines.iter().filter(|l| l.text.contains(needle)).collect();
+            assert_eq!(matches.len(), 1, "2560×1440 英文大图「{needle}」应恰好命中 1 次（实际 {}）：\n{en_text}", matches.len());
+            let line = matches[0];
+            let expected_y = 204.0 + (idx as f64) * 38.0;
+            assert!(
+                (line.x - 420.0).abs() <= 18.0 && (line.y - expected_y).abs() <= 18.0 && line.w >= 380.0 && line.h >= 12.0 && line.h <= 32.0,
+                "第 {idx} 行「{needle}」映射坐标偏移过大：actual=({:.1},{:.1},{:.1}x{:.1}) expected≈(420,{expected_y:.1})",
+                line.x, line.y, line.w, line.h
+            );
+            assert!(line.words.len() >= 6, "第 {idx} 行逐词框缺失：{}", line.words.len());
+            let total_word_w: f64 = line.words.iter().map(|w| w.w).sum();
+            assert!(total_word_w >= line.w * 0.45 && total_word_w <= line.w * 1.25, "第 {idx} 行逐词框宽与行宽失配：{total_word_w:.1} vs {:.1}", line.w);
+            assert!(line.bg.as_deref().is_some_and(|bg| bg.len() == 3 && bg[0] > 235.0), "第 {idx} 行底色应接近纯白：{:?}", line.bg);
+            assert!(line.fg.as_deref().is_some_and(|fg| fg.len() == 3 && fg[0] < 90.0), "第 {idx} 行字色应为深色：{:?}", line.fg);
+        }
+
+        // 2) 验收 3840×2160 4K 中文段落全部找回、无重复且落位在贴图区间内
+        let zh_lines = run_ocr(&zh_4k).expect("3840×2160 中文大图 OCR");
+        let zh_text = joined(&zh_lines);
+        let (_, zh_h) = png_size(&zh_fixture).expect("中文夹具尺寸");
+        let zh_top_y = 2160.0 - 900.0 - f64::from(zh_h);
+        assert!(zh_lines.len() >= 9 && zh_lines.len() <= 13, "4K 中文大图应读出全部 10 行左右且不重复，实际 {} 行：\n{zh_text}", zh_lines.len());
+        for needle in ["截屏翻", "可以翻译", "任何内容", "保护你的", "钥匙串", "按下快捷", "复制粘", "首次使用"] {
+            let matches: Vec<&OcrLine> = zh_lines.iter().filter(|l| l.text.contains(needle)).collect();
+            assert_eq!(matches.len(), 1, "4K 中文大图「{needle}」应恰好命中 1 次（实际 {}）：\n{zh_text}", matches.len());
+            let line = matches[0];
+            assert!(
+                line.x >= 1480.0 && line.x <= 2200.0 && line.y >= zh_top_y - 20.0 && line.y <= zh_top_y + f64::from(zh_h) + 20.0,
+                "4K 中文「{needle}」坐标偏离贴图区域：({:.1},{:.1})",
+                line.x, line.y
+            );
+        }
+
+        // 3) [P1-1] 验收 1400×160 扁长低像素日文截图仍正确执行第三遍自动语言识别
+        let ja_lines = run_ocr(&ja_strip).expect("1400×160 日文扁长图 OCR");
+        let ja_text = joined(&ja_lines);
+        assert!(
+            ja_text.contains("プライバシー") || ja_text.contains("保存します"),
+            "[P1-1] 1400×160 扁长日文选区必须正常跑完第三遍自动语言识别：\n{ja_text}"
+        );
     }
 }

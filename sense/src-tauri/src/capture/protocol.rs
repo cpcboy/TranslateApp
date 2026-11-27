@@ -533,6 +533,8 @@ pub(super) enum Why {
     Missing,
     Empty,
     Conflict,
+    /// 模型把明显的正文原样照抄回来，没有翻译
+    Untranslated,
     /// 对齐粗检：这一块的译文长度像是错位了一格
     Misaligned,
 }
@@ -546,6 +548,7 @@ impl Why {
             Why::Missing => "模型没有给出这几条的译文".to_string(),
             Why::Empty => "模型给出的译文是空的".to_string(),
             Why::Conflict => "模型对同一条给出了两种译文".to_string(),
+            Why::Untranslated => "模型原样返回了原文，没有翻译".to_string(),
             Why::Misaligned => "译文的长度和原文对不上，像是错了位".to_string(),
         }
     }
@@ -559,7 +562,8 @@ impl Why {
             Why::Missing => 3,
             Why::Empty => 4,
             Why::Conflict => 5,
-            Why::Misaligned => 6,
+            Why::Untranslated => 6,
+            Why::Misaligned => 7,
         }
     }
 }
@@ -650,16 +654,22 @@ struct ChunkRun {
 /// 第一次检查会跳过含「没译成」的窗口（缺一条，前后 7 个窗口就没法查）。所以错位只在补缺**之后**才查得出来时，
 /// 这一块**直接整块降级、不再整块重发**：补缺那一步已经是第二次请求，再整块问一遍就是第三次。
 /// 评测记录里这条路径出现过 3 次，都不是最终方案的记录。
-async fn run_chunk<A: AskStream>(texts: &[&str], plan: &ChunkPlan, to_english: Direction, ask: &A) -> ChunkRun {
+async fn run_chunk<A: AskStream, V: Fn(&str, &str) -> bool + Sync>(
+    texts: &[&str],
+    plan: &ChunkPlan,
+    to_english: Direction,
+    is_untranslated: &V,
+    ask: &A,
+) -> ChunkRun {
     let want: Vec<usize> = plan.own.clone().collect();
     let shown: Vec<usize> = plan.shown.clone().collect();
     let (mut requests, mut retries) = (0, 0);
-    let mut result = ask_round(texts, shown.clone(), &want, ask, &mut requests, true).await;
+    let mut result = ask_round(texts, shown.clone(), &want, is_untranslated, ask, &mut requests, true).await;
     let first_request_failed = result.iter().all(|item| matches!(item, Err(Why::Request(_))));
 
     if !misaligned(texts, plan.own.start, &result, to_english).is_empty() {
         retries += 1;
-        let again = ask_round(texts, shown, &want, ask, &mut requests, false).await;
+        let again = ask_round(texts, shown, &want, is_untranslated, ask, &mut requests, false).await;
         // 第二次整个请求都失败了（断网）就退回第一次的回复，由下面的降级兜底
         if !again.iter().all(|item| matches!(item, Err(Why::Request(_)))) {
             result = again;
@@ -674,7 +684,7 @@ async fn run_chunk<A: AskStream>(texts: &[&str], plan: &ChunkPlan, to_english: D
             .collect();
         if !failed.is_empty() {
             retries += 1;
-            let again = ask_round(texts, failed.clone(), &failed, ask, &mut requests, false).await;
+            let again = ask_round(texts, failed.clone(), &failed, is_untranslated, ask, &mut requests, false).await;
             for (id, item) in failed.iter().zip(again) {
                 result[id - plan.own.start] = item;
             }
@@ -697,10 +707,11 @@ fn misaligned(texts: &[&str], first: usize, result: &[Result<String, Why>], to_e
 }
 
 /// 发一次请求（`shown` 里的编号发出去）并按 `want` 对齐。
-async fn ask_round<A: AskStream>(
+async fn ask_round<A: AskStream, V: Fn(&str, &str) -> bool + Sync>(
     texts: &[&str],
     shown: Vec<usize>,
     want: &[usize],
+    is_untranslated: &V,
     ask: &A,
     requests: &mut usize,
     allow_preview: bool,
@@ -725,8 +736,15 @@ async fn ask_round<A: AskStream>(
     let (slots, _) = align(&parsed.entries, want);
     slots
         .into_iter()
-        .map(|slot| match slot {
-            Slot::Ok(text) => Ok(text),
+        .zip(want.iter())
+        .map(|(slot, &id)| match slot {
+            Slot::Ok(text) => {
+                if is_untranslated(texts[id], &text) {
+                    Err(Why::Untranslated)
+                } else {
+                    Ok(text)
+                }
+            }
             Slot::Missing if reply.truncated => Err(Why::Truncated),
             Slot::Missing => Err(Why::Missing),
             Slot::Empty => Err(Why::Empty),
@@ -749,6 +767,7 @@ pub(super) async fn translate_all<A: Ask>(texts: &[&str], parallel: bool, to_eng
     translate_all_with(texts, parallel, to_english, RETRY_PAUSE, ask).await
 }
 
+#[allow(dead_code)]
 pub(super) async fn translate_all_streaming<A: AskStream>(
     texts: &[&str],
     parallel: bool,
@@ -756,6 +775,18 @@ pub(super) async fn translate_all_streaming<A: AskStream>(
     ask: A,
 ) -> Outcome {
     translate_all_with_streaming(texts, parallel, to_english, RETRY_PAUSE, ask).await
+}
+
+/// 与 `translate_all_streaming` 相同，额外带一个「原文回显」检测器：模型把明显应译的正文原样照抄回来时，
+/// 判为 `Why::Untranslated` 并只补问那几条；重试后仍照抄的标失败并提示用户，不再静默标为成功。
+pub(super) async fn translate_all_streaming_checked<A: AskStream, V: Fn(&str, &str) -> bool + Sync>(
+    texts: &[&str],
+    parallel: bool,
+    to_english: impl Into<Direction>,
+    is_untranslated: V,
+    ask: A,
+) -> Outcome {
+    translate_all_with_streaming_checked(texts, parallel, to_english, RETRY_PAUSE, is_untranslated, ask).await
 }
 
 /// `translate_all`，等多久再问可调（测试里是 0，不用起计时器）。
@@ -771,6 +802,17 @@ async fn translate_all_with_streaming<A: AskStream>(
     pause: Duration,
     ask: A,
 ) -> Outcome {
+    translate_all_with_streaming_checked(texts, parallel, to_english, pause, |_, _| false, ask).await
+}
+
+async fn translate_all_with_streaming_checked<A: AskStream, V: Fn(&str, &str) -> bool + Sync>(
+    texts: &[&str],
+    parallel: bool,
+    to_english: impl Into<Direction>,
+    pause: Duration,
+    is_untranslated: V,
+    ask: A,
+) -> Outcome {
     let to_english = to_english.into();
     use futures_util::StreamExt;
 
@@ -783,7 +825,8 @@ async fn translate_all_with_streaming<A: AskStream>(
             .enumerate()
             .map(|(index, plan)| {
                 let ask = &ask;
-                async move { (index, run_chunk(texts, plan, to_english, ask).await) }
+                let is_untranslated = &is_untranslated;
+                async move { (index, run_chunk(texts, plan, to_english, is_untranslated, ask).await) }
             })
             .collect();
         // 不用 buffered：它按顺序交出结果，前面一块慢，后面已经完成的也占着名额，新的块发不出去
@@ -803,7 +846,7 @@ async fn translate_all_with_streaming<A: AskStream>(
                     tokio::time::sleep(pause).await;
                 }
                 waited = true;
-                let again = run_chunk(texts, plan, to_english, &ask).await;
+                let again = run_chunk(texts, plan, to_english, &is_untranslated, &ask).await;
                 chunk.requests += again.requests;
                 chunk.retries += again.retries + 1;
                 chunk.items = again.items;
@@ -811,7 +854,7 @@ async fn translate_all_with_streaming<A: AskStream>(
         }
     } else {
         for plan in &plans {
-            chunks.push(run_chunk(texts, plan, to_english, &ask).await);
+            chunks.push(run_chunk(texts, plan, to_english, &is_untranslated, &ask).await);
         }
     }
 
@@ -2254,6 +2297,91 @@ mod tests {
         assert_eq!(outcome.translations, vec![Ok("你好".into()), Ok("世界".into())]);
         let recorded = calls.into_inner().unwrap();
         assert_eq!(recorded, vec![(vec![0, 1], true), (vec![1], false)]);
+    }
+
+    #[test]
+    fn untranslated_prose_triggers_focused_retry_and_flags_failure_if_still_echoed() {
+        let texts = [
+            "Thanks, that helps. Here are ideas tailored to two girls.",
+            "A unicorn, dinosaur, or animal plush she can pick out herself",
+            "cargo test --locked",
+        ];
+        // 1) 首轮把第 1 块原样照抄回来，第 2 块是命令合法原样保留：只重发第 1 块，补问翻出中文即治愈
+        let calls: Mutex<Vec<Vec<usize>>> = Mutex::new(Vec::new());
+        let healed = futures_executor_block_on(translate_all_with_streaming_checked(
+            &texts,
+            false,
+            Direction::ToChinese,
+            Duration::ZERO,
+            |src, dst| src == dst && src.contains("unicorn"),
+            |_msg, want, allow_preview| {
+                calls.lock().unwrap().push(want.clone());
+                let reply = if allow_preview {
+                    r#"[{"i":0,"t":"谢谢，这很有帮助。以下是为两个女孩准备的点子。"},{"i":1,"t":"A unicorn, dinosaur, or animal plush she can pick out herself"},{"i":2,"t":"cargo test --locked"}]"#.into()
+                } else {
+                    r#"[{"i":1,"t":"她可以自己挑选的独角兽、恐龙或动物毛绒玩具"}]"#.into()
+                };
+                ready(Ok(Reply { text: reply, truncated: false }))
+            },
+        ));
+        assert_eq!(healed.retries, 1);
+        assert_eq!(healed.failed(), 0);
+        assert_eq!(calls.into_inner().unwrap(), vec![vec![0, 1, 2], vec![1]]);
+        assert_eq!(healed.translations[1], Ok("她可以自己挑选的独角兽、恐龙或动物毛绒玩具".into()));
+        assert_eq!(healed.translations[2], Ok("cargo test --locked".into()));
+
+        // 2) 重试后模型仍原样返回：不得静默算成功，必须标 Err(Why::Untranslated) 并给出明确原因
+        let persistent = futures_executor_block_on(translate_all_with_streaming_checked(
+            &texts,
+            false,
+            Direction::ToChinese,
+            Duration::ZERO,
+            |src, dst| src == dst && src.contains("unicorn"),
+            |_msg, _want, allow_preview| {
+                let reply = if allow_preview {
+                    r#"[{"i":0,"t":"谢谢，这很有帮助。"},{"i":1,"t":"A unicorn, dinosaur, or animal plush she can pick out herself"},{"i":2,"t":"cargo test --locked"}]"#.into()
+                } else {
+                    r#"[{"i":1,"t":"A unicorn, dinosaur, or animal plush she can pick out herself"}]"#.into()
+                };
+                ready(Ok(Reply { text: reply, truncated: false }))
+            },
+        ));
+        assert_eq!(persistent.retries, 1);
+        assert_eq!(persistent.failed(), 1);
+        assert_eq!(persistent.translations[1], Err(Why::Untranslated));
+        assert_eq!(persistent.main_reason(), Some(&Why::Untranslated));
+        assert!(Why::Untranslated.describe().contains("原样返回"));
+
+        // 3) parallel = true 多分块场景下同样触发定向补问并在持久照抄时标失败
+        let big: Vec<String> = (0..35).map(|i| format!("This is sample English sentence number {i} for testing.")).collect();
+        let big_refs: Vec<&str> = big.iter().map(String::as_str).collect();
+        let par = futures_executor_block_on(translate_all_with_streaming_checked(
+            &big_refs,
+            true,
+            Direction::ToChinese,
+            Duration::ZERO,
+            |src, dst| src == dst,
+            |_msg, want, allow_preview| {
+                let items: Vec<String> = want
+                    .iter()
+                    .map(|&id| {
+                        let t = if allow_preview && (id == 3 || id == 25) {
+                            big_refs[id].to_string()
+                        } else if !allow_preview && id == 25 {
+                            big_refs[id].to_string()
+                        } else {
+                            format!("第 {id} 条中文译文。")
+                        };
+                        format!(r#"{{"i":{id},"t":{}}}"#, serde_json::to_string(&t).unwrap())
+                    })
+                    .collect();
+                ready(Ok(Reply { text: format!("[{}]", items.join(",")), truncated: false }))
+            },
+        ));
+        assert_eq!(par.retries, 2, "两个分块各自针对未译 ID 补问 1 次");
+        assert_eq!(par.failed(), 1, "id=3 补问治愈，id=25 仍照抄标失败");
+        assert_eq!(par.translations[3], Ok("第 3 条中文译文。".into()));
+        assert_eq!(par.translations[25], Err(Why::Untranslated));
     }
 
     fn futures_executor_block_on<F: Future>(fut: F) -> F::Output {

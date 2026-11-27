@@ -31,7 +31,7 @@ import Vision
 // MARK: - 像素分析
 
 /// 整数像素矩形，原点左上。
-struct PixelRect {
+struct PixelRect: Equatable {
     var x: Int
     var y: Int
     var w: Int
@@ -568,7 +568,7 @@ let shortSelectionLines = 10
 /// 漏判的：整张图里只有孤立的单个汉字（按钮、标签页上的一个字）；中文优先什么都没读到；系统词典里没有的两字词
 /// （`日历`、`项目`、`更多`）加图标、又没有置信度 ≥ 0.5 的行；很长的页面里只夹着一两个中文词；竖排文字——这些仍按老办法读，
 /// 中文读不出来，英文页保持原样。
-func pickRecognition<T>(chineseFirst: [T], englishFirst: [T], line: (T) -> PassLine) -> [T] {
+func pickRecognitionChoice<T>(chineseFirst: [T], englishFirst: [T], line: (T) -> PassLine) -> (lines: [T], pickedChinese: Bool) {
     let english = englishFirst.map(line)
     let lines = chineseFirst.map(line)
     let unexplained = lines.filter { hasChineseRun($0.text) && !isAllBoxLike($0.text) && !isExplainedByEnglishPass($0, englishFirst: english) }
@@ -585,18 +585,26 @@ func pickRecognition<T>(chineseFirst: [T], englishFirst: [T], line: (T) -> PassL
             hasChineseRun(candidate.text) && hasRealWord(candidate.text) && unexplained.contains(candidate)
         }
     }
-    return foundChinese ? chineseFirst : englishFirst
+    return foundChinese ? (chineseFirst, true) : (englishFirst, false)
+}
+
+func pickRecognition<T>(chineseFirst: [T], englishFirst: [T], line: (T) -> PassLine) -> [T] {
+    pickRecognitionChoice(chineseFirst: chineseFirst, englishFirst: englishFirst, line: line).lines
 }
 
 /// 两个请求里可能有一个失败（`perform` 会抛出，但另一个请求的结果已经有了）：能用哪一遍就用哪一遍，两遍都没有才算失败（nil）。
-/// `nil` 是「这一遍没跑出来」，空数组是「跑完了、图里没有字」。
-func chooseRecognition<T>(chineseFirst: [T]?, englishFirst: [T]?, line: (T) -> PassLine) -> [T]? {
+/// 同时显式返回是否选中了中文优先遍，避免两遍均为空或碰巧全等时反推失真。
+func chooseRecognitionChoice<T>(chineseFirst: [T]?, englishFirst: [T]?, line: (T) -> PassLine) -> (lines: [T], pickedChinese: Bool)? {
     switch (chineseFirst, englishFirst) {
-    case let (chinese?, english?): return pickRecognition(chineseFirst: chinese, englishFirst: english, line: line)
-    case let (chinese?, nil): return chinese
-    case let (nil, english?): return english
+    case let (chinese?, english?): return pickRecognitionChoice(chineseFirst: chinese, englishFirst: english, line: line)
+    case let (chinese?, nil): return (chinese, true)
+    case let (nil, english?): return (english, false)
     case (nil, nil): return nil
     }
+}
+
+func chooseRecognition<T>(chineseFirst: [T]?, englishFirst: [T]?, line: (T) -> PassLine) -> [T]? {
+    chooseRecognitionChoice(chineseFirst: chineseFirst, englishFirst: englishFirst, line: line)?.lines
 }
 
 // MARK: - 日文、韩文、阿拉伯文、泰文：补第三遍（自动识别语言）
@@ -1969,6 +1977,210 @@ func runSelfTest() -> Never {
         }
     }
 
+    // 大图分带切分、空白栏缝识别、跨区去重合并与漏检集群扫描自检
+    if let marginRaster = makeImage(
+        width: 1600,
+        height: 1000,
+        bg: (255, 255, 255),
+        rects: [
+            (PixelRect(x: 400, y: 200, w: 600, h: 400), (20, 20, 20)),
+        ]
+    ) {
+        let trimmed = trimMargins(marginRaster, in: PixelRect(x: 0, y: 0, w: 1600, h: 1000), pad: 32)
+        check(trimmed == PixelRect(x: 368, y: 168, w: 664, h: 464),
+              "trimMargins：应裁掉四周纯白边距并保留 32px 安全留白，实际 \(trimmed)")
+        let plannedTrim = planOcrRegions(width: 1600, height: 1000, raster: marginRaster)
+        check(plannedTrim.count == 1 && plannedTrim[0].crop == trimmed,
+              "planOcrRegions：裁完边距落入 1280×820 内时应合并为单区，实际 count=\(plannedTrim.count)")
+    } else {
+        check(false, "无法构造 trimMargins 自检图")
+    }
+
+    // [P2-3] trimMargins：pad=0 不得多裁边界 1px，且大图奇数像素 1px 细竖笔绝不跳过
+    if let thinRaster = makeImage(
+        width: 1400,
+        height: 400,
+        bg: (255, 255, 255),
+        rects: [
+            (PixelRect(x: 0, y: 150, w: 1, h: 20), (20, 20, 20)),
+            (PixelRect(x: 1301, y: 150, w: 1, h: 20), (20, 20, 20)),
+        ]
+    ) {
+        let exactTrim = trimMargins(thinRaster, in: PixelRect(x: 0, y: 0, w: 1400, h: 400), pad: 0)
+        check(exactTrim == PixelRect(x: 0, y: 150, w: 1302, h: 20),
+              "[P2-3] trimMargins(pad=0)：必须完整保留左缘 x=0 与奇数位 x=1301 的 1px 细笔，实际 \(exactTrim)")
+    }
+
+    if let blankRaster = makeImage(width: 1600, height: 1000, bg: (240, 240, 240), rects: []) {
+        let trimmedBlank = trimMargins(blankRaster, in: PixelRect(x: 0, y: 0, w: 1600, h: 1000), pad: 32)
+        check(trimmedBlank == PixelRect(x: 0, y: 0, w: 1600, h: 1000),
+              "trimMargins：全纯色图应安全返回整图矩形，实际 \(trimmedBlank)")
+    }
+
+    // findVerticalGutter：双栏文本中间有 100px 空白栏缝（含 2px 横分隔线）必须切在栏缝中心，且 planOcrRegions 带 ±48px 重叠
+    var twoColRects: [(PixelRect, (Int, Int, Int))] = [
+        // 穿过双栏的 2px 横分隔线（允许横线存在，不阻塞栏缝识别）
+        (PixelRect(x: 0, y: 40, w: 1800, h: 2), (180, 180, 180)),
+    ]
+    for rowY in stride(from: 80, to: 820, by: 36) {
+        for x in stride(from: 60, to: 830, by: 10) {
+            twoColRects.append((PixelRect(x: x, y: rowY, w: 4, h: 16), (30, 30, 30)))
+        }
+        for x in stride(from: 950, to: 1740, by: 10) {
+            twoColRects.append((PixelRect(x: x, y: rowY, w: 4, h: 16), (30, 30, 30)))
+        }
+    }
+    if let twoColRaster = makeImage(
+        width: 1800,
+        height: 900,
+        bg: (255, 255, 255),
+        rects: twoColRects
+    ) {
+        let split = findVerticalGutter(twoColRaster, in: PixelRect(x: 0, y: 0, w: 1800, h: 900))
+        check(split != nil && split! >= 850 && split! <= 930,
+              "findVerticalGutter：双栏空白缝应切在 850..930 内，实际 \(String(describing: split))")
+        let twoColRegions = planOcrRegions(width: 1800, height: 900, raster: twoColRaster)
+        let leftPane = twoColRegions.first(where: { !$0.cutsLeft && $0.cutsRight })
+        let rightPane = twoColRegions.first(where: { $0.cutsLeft && !$0.cutsRight })
+        check(leftPane != nil && rightPane != nil && (leftPane!.crop.right - rightPane!.crop.x) == bandedOcrGutterOverlapHalf * 2,
+              "[P1-2] planOcrRegions：纵向分栏必须带 \(bandedOcrGutterOverlapHalf * 2)px 水平重叠防切字")
+    } else {
+        check(false, "无法构造双栏栏缝自检图")
+    }
+
+    // [P1-2] 仅左侧有内容右侧大片留白、或中间被粗实心横条穿过时，findVerticalGutter 不得误拆
+    var leftOnlyRects: [(PixelRect, (Int, Int, Int))] = [
+        (PixelRect(x: 0, y: 0, w: 1800, h: 4), (40, 40, 40)),
+    ]
+    for rowY in stride(from: 80, to: 820, by: 36) {
+        for x in stride(from: 60, to: 620, by: 10) {
+            leftOnlyRects.append((PixelRect(x: x, y: rowY, w: 4, h: 16), (30, 30, 30)))
+        }
+    }
+    if let leftOnlyRaster = makeImage(width: 1800, height: 900, bg: (255, 255, 255), rects: leftOnlyRects) {
+        check(findVerticalGutter(leftOnlyRaster, in: PixelRect(x: 0, y: 0, w: 1800, h: 900)) == nil,
+              "[P1-2] 单栏页右侧大片纯空白不得被误拆成第二栏")
+    }
+    if let solidBarRaster = makeImage(width: 1800, height: 900, bg: (255, 255, 255), rects: twoColRects + [
+        (PixelRect(x: 100, y: 400, w: 1600, h: 12), (25, 25, 25)),
+    ]) {
+        check(findVerticalGutter(solidBarRaster, in: PixelRect(x: 0, y: 0, w: 1800, h: 900)) == nil,
+              "[P1-2] 被 12px 实心横幅/粗笔画横穿的画面不得在实心内部误切纵缝")
+    }
+
+    if let wideTextRaster = makeImage(
+        width: 1800,
+        height: 900,
+        bg: (255, 255, 255),
+        rects: [
+            // 模拟横跨整页中部的连续字符笔画（每 12px 一个 6px×16px 笔画，空隙只有 6px < 24px）
+            (PixelRect(x: 0, y: 0, w: 1800, h: 4), (40, 40, 40)),
+        ] + stride(from: 60, to: 1740, by: 12).map { x in
+            (PixelRect(x: x, y: 420, w: 6, h: 16), (20, 20, 20))
+        }
+    ) {
+        let split = findVerticalGutter(wideTextRaster, in: PixelRect(x: 0, y: 0, w: 1800, h: 900))
+        check(split == nil,
+              "findVerticalGutter：连续横排正文行上绝不能把词间空隙误切成栏缝，实际 \(String(describing: split))")
+    } else {
+        check(false, "无法构造连续正文防误切自检图")
+    }
+
+    // planOcrRegions：小图单区；大屏有边框（不可裁边）时拆重叠横带且 <= 12 区
+    let smallPlan = planOcrRegions(width: 1100, height: 780, raster: nil)
+    check(smallPlan.count == 1 && smallPlan[0].crop == PixelRect(x: 0, y: 0, w: 1100, h: 780),
+          "planOcrRegions：1280×820 以内必须走单区直出")
+    let uhdPlan = planOcrRegions(width: 3840, height: 2160, raster: nil)
+    check(uhdPlan.count >= 3 && uhdPlan.count <= bandedOcrMaxRegions,
+          "planOcrRegions：4K 画面应拆分为 3..12 个重叠横带，实际 \(uhdPlan.count)")
+    if uhdPlan.count >= 2 {
+        let overlap = uhdPlan[0].crop.bottom - uhdPlan[1].crop.y
+        check(overlap == bandedOcrOverlapHalf * 2 && !uhdPlan[0].cutsTop && uhdPlan[0].cutsBottom && uhdPlan[1].cutsTop,
+              "planOcrRegions：相邻横带应重叠 \(bandedOcrOverlapHalf * 2)px 且切边标记准确，实际 overlap=\(overlap)")
+    }
+
+    // mergeRegionLines：丢弃贴内切边残片，优先保留完好版本并按重叠去重；[P1-3] 高置信短片段绝不能吞掉完整长行
+    func cand(_ text: String, x: Double, y: Double, w: Double, h: Double, conf: Float, margin: Double, owner: Bool) -> RegionCandidate {
+        RegionCandidate(
+            line: OcrCandidateLine(
+                text: text,
+                normalizedBox: CGRect(x: x / 1000, y: 1 - (y + h) / 1000, width: w / 1000, height: h / 1000),
+                x: x, y: y, w: w, h: h, confidence: conf, words: []
+            ),
+            interiorMargin: margin,
+            isOwner: owner
+        )
+    }
+    let mergedLines = mergeRegionLines([
+        cand("clipped sliver", x: 50, y: 400, w: 200, h: 20, conf: 1.0, margin: 1.0, owner: true),
+        cand("complete line at seam", x: 50, y: 400, w: 300, h: 20, conf: 0.9, margin: 48.0, owner: false),
+        cand("duplicate lower conf", x: 52, y: 401, w: 295, h: 20, conf: 0.5, margin: 40.0, owner: true),
+        cand("top line", x: 50, y: 80, w: 260, h: 20, conf: 1.0, margin: Double.greatestFiniteMagnitude, owner: true),
+    ])
+    check(mergedLines.map(\.text) == ["top line", "complete line at seam"],
+          "mergeRegionLines：应丢弃切边残片与重叠副本并按阅读序输出，实际 \(mergedLines.map(\.text))")
+
+    let fragmentVsFull = mergeRegionLines([
+        cand("Thanks, that helps.", x: 100, y: 200, w: 220, h: 20, conf: 1.0, margin: 48.0, owner: true),
+        cand("Thanks, that helps. Here are ideas tailored to two girls.", x: 100, y: 200, w: 780, h: 20, conf: 0.5, margin: 48.0, owner: false),
+    ])
+    check(fragmentVsFull.map(\.text) == ["Thanks, that helps. Here are ideas tailored to two girls."],
+          "[P1-3] mergeRegionLines：conf=1.0 的短片段不得吞掉 conf=0.5 的完整长行，实际 \(fragmentVsFull.map(\.text))")
+
+    // [P1-4] chooseRecognitionChoice：两遍均为空或碰巧返回相同英文行时 pickedChinese 必须为 false
+    let emptyChoice = chooseRecognitionChoice(chineseFirst: noLines, englishFirst: noLines, line: { $0 })
+    check(emptyChoice != nil && !emptyChoice!.pickedChinese, "[P1-4] 两遍均为空时 pickedChinese 应为 false")
+    let sameEnChoice = chooseRecognitionChoice(chineseFirst: oneLine, englishFirst: oneLine, line: { $0 })
+    check(sameEnChoice != nil && !sameEnChoice!.pickedChinese, "[P1-4] 两遍返回相同英文行时 pickedChinese 应为 false")
+    let realZhChoice = chooseRecognitionChoice(chineseFirst: [pass("新建任务", row)], englishFirst: [pass("X#51", row)], line: { $0 })
+    check(realZhChoice != nil && realZhChoice!.pickedChinese, "[P1-4] 命中真中文时 pickedChinese 应为 true")
+
+    // findUncoveredTextClusters：识别未覆盖的高密度笔画行，跳过已覆盖行、1px 细分隔线、孤立小方块与大型方形高纹理配图
+    var strokeRects: [(PixelRect, (Int, Int, Int))] = [
+        // 1px 横分隔线（不是文字）
+        (PixelRect(x: 20, y: 30, w: 360, h: 1), (40, 40, 40)),
+        // 孤立 18×18 小方块图标（宽 < 28，不是文字）
+        (PixelRect(x: 20, y: 60, w: 18, h: 18), (40, 40, 40)),
+    ]
+    // 已覆盖行（y=100..116，x=40..300）
+    for x in stride(from: 40, to: 280, by: 6) {
+        strokeRects.append((PixelRect(x: x, y: 100, w: 2, h: 14), (20, 20, 20)))
+    }
+    // 未覆盖的漏检行（y=180..194，x=40..300）
+    for x in stride(from: 40, to: 280, by: 6) {
+        strokeRects.append((PixelRect(x: x, y: 180, w: 2, h: 14), (20, 20, 20)))
+    }
+    // [P2-1] 模拟大型高纹理方形配图（260×260），不得挤掉正文行
+    for py in stride(from: 240, to: 500, by: 8) {
+        for px in stride(from: 40, to: 300, by: 6) {
+            strokeRects.append((PixelRect(x: px, y: py, w: 2, h: 6), (35, 35, 35)))
+        }
+    }
+    if let uncRaster = makeImage(width: 420, height: 540, bg: (255, 255, 255), rects: strokeRects) {
+        let clusters = findUncoveredTextClusters(uncRaster, covered: [PixelRect(x: 38, y: 98, w: 250, h: 18)])
+        check(clusters.count == 1 && clusters[0].y >= 175 && clusters[0].y <= 185 && clusters[0].w >= 200,
+              "findUncoveredTextClusters：应只命中 y≈180 的未覆盖文字行并排除大型方形配图，实际 \(clusters)")
+    } else {
+        check(false, "无法构造 findUncoveredTextClusters 自检图")
+    }
+
+    // upscaleCGImage：2× 放大尺寸精确且像素保真
+    if let spaceUp = CGColorSpace(name: CGColorSpace.sRGB),
+       let ctxUp = CGContext(
+           data: nil, width: 20, height: 10, bitsPerComponent: 8, bytesPerRow: 0, space: spaceUp,
+           bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+       ) {
+        ctxUp.setFillColor(red: 0.2, green: 0.4, blue: 0.8, alpha: 1)
+        ctxUp.fill(CGRect(x: 0, y: 0, width: 20, height: 10))
+        if let src = ctxUp.makeImage(), let up = upscaleCGImage(src, scale: 2), let rUp = Raster(cgImage: up) {
+            let (ur, ug, ub) = rUp.rgb(20, 10)
+            check(up.width == 40 && up.height == 20 && ub > 180 && ur < 80 && ug > 70,
+                  "upscaleCGImage：2× 放大应为 40×20 且保真，实际 \(up.width)x\(up.height) rgb=(\(ur),\(ug),\(ub))")
+        } else {
+            check(false, "upscaleCGImage 自检失败")
+        }
+    }
+
     if failures.isEmpty {
         print("selftest ok")
         exit(0)
@@ -2220,15 +2432,644 @@ func computeSelection(
     )
 }
 
+// MARK: - 大图分带切分与漏检补救（避免 Apple Vision 下采样漏掉正文行）
+
+/// 单行里一个词的全图像素框（原点左上）。
+struct OcrWordBox: Equatable {
+    let text: String
+    let x: Double
+    let w: Double
+}
+
+/// 一条已映射回全图坐标系的 OCR 候选行（既可来自整图，也可来自子区域或补救裁剪）。
+struct OcrCandidateLine: Equatable {
+    let text: String
+    /// 全图归一化坐标（原点左下，[0..1]，供 `pickRecognition` / `hasForeignText` 直接复用）
+    let normalizedBox: CGRect
+    /// 全图像素坐标（原点左上）
+    let x: Double
+    let y: Double
+    let w: Double
+    let h: Double
+    let confidence: Float
+    let words: [OcrWordBox]
+}
+
+/// 一块 OCR 识别区域：`crop` 是送给 Vision 的裁剪框，`owner` 是归属区（无重叠），
+/// `cuts*` 标记该边是否切在画面内容内部（用于识别并丢弃被切边截断的残片）。
+struct OcrRegionSpec: Equatable {
+    let crop: PixelRect
+    let owner: PixelRect
+    let cutsTop: Bool
+    let cutsBottom: Bool
+    let cutsLeft: Bool
+    let cutsRight: Bool
+}
+
+/// 带归属/切边信息的候选行，供跨区域拼接去重排序。
+struct RegionCandidate {
+    let line: OcrCandidateLine
+    let interiorMargin: Double
+    let isOwner: Bool
+}
+
+/// 超过该阈值（宽 > 1280 或高 > 820）时启动内容感知分带，避免 Vision 内部整图下采样导致清晰正文整行漏检；
+/// 1280×820 以内的常规拖框与全部现有夹具走单次整图识别，零额外开销。
+let bandedOcrMaxWidth = 1280
+let bandedOcrMaxHeight = 820
+let bandedOcrOverlapHalf = 64
+let bandedOcrMaxRegions = 12
+
+/// 裁掉四周与外缘同色的纯色空白边距（逐像素 step=1 绝不漏掉 1px 细竖笔，遇到内容立即提前返回；保留 `pad` 像素安全留白）。
+func trimMargins(_ raster: Raster, in full: PixelRect, pad: Int = 32) -> PixelRect {
+    guard full.w > 0, full.h > 0 else { return full }
+    let topAnchor = raster.rgb(full.x, full.y)
+    let botAnchor = raster.rgb(full.x, full.bottom - 1)
+
+    func rowMatches(_ y: Int, anchor: (Int, Int, Int)) -> Bool {
+        for x in full.x..<full.right {
+            if colorDistance(raster.rgb(x, y), anchor) > 24 { return false }
+        }
+        return true
+    }
+
+    func colMatches(_ x: Int, anchor: (Int, Int, Int), top: Int, bottom: Int) -> Bool {
+        for y in top..<bottom {
+            if colorDistance(raster.rgb(x, y), anchor) > 24 { return false }
+        }
+        return true
+    }
+
+    var top = full.y
+    while top < full.bottom && rowMatches(top, anchor: topAnchor) { top += 1 }
+    if top >= full.bottom { return full }
+
+    var bottom = full.bottom - 1
+    while bottom > top && rowMatches(bottom, anchor: botAnchor) { bottom -= 1 }
+
+    // 优先复用已确认的纯色顶/底边距锚色；若上下均无边距，则仅当边缘至少连续 2 列同色时才视作左右留白（绝不裁掉 1px 左/右边框或贴边笔画）
+    let hasVertMargin = top > full.y || bottom < full.bottom - 1
+    let leftAnchor = top > full.y ? topAnchor : (bottom < full.bottom - 1 ? botAnchor : raster.rgb(full.x, top))
+    var left = full.x
+    if hasVertMargin || (full.w >= 2 && colMatches(full.x, anchor: leftAnchor, top: top, bottom: bottom + 1) && colMatches(full.x + 1, anchor: leftAnchor, top: top, bottom: bottom + 1)) {
+        while left < full.right && colMatches(left, anchor: leftAnchor, top: top, bottom: bottom + 1) { left += 1 }
+    }
+    if left >= full.right { return full }
+
+    let rightAnchor = top > full.y
+        ? raster.rgb(full.right - 1, full.y)
+        : (bottom < full.bottom - 1 ? raster.rgb(full.right - 1, full.bottom - 1) : raster.rgb(full.right - 1, top))
+    var right = full.right - 1
+    if hasVertMargin || (full.w >= 2 && colMatches(full.right - 1, anchor: rightAnchor, top: top, bottom: bottom + 1) && colMatches(full.right - 2, anchor: rightAnchor, top: top, bottom: bottom + 1)) {
+        while right > left && colMatches(right, anchor: rightAnchor, top: top, bottom: bottom + 1) { right -= 1 }
+    }
+
+    let x0 = max(full.x, left - pad)
+    let y0 = max(full.y, top - pad)
+    let x1 = min(full.right, right + 1 + pad)
+    let y1 = min(full.bottom, bottom + 1 + pad)
+    return PixelRect(x: x0, y: y0, w: max(1, x1 - x0), h: max(1, y1 - y0))
+}
+
+/// 纵向分栏切分的水平半重叠宽度（双侧共 96px 重叠，防止边界附近文字被切边残片过滤误删）。
+let bandedOcrGutterOverlapHalf = 48
+
+/// 在宽区域（> 1400px）中间 50% 寻找真正空白的纵向栏缝（宽度 >= 24px），绝不拦腰切穿任何正文、1× 细字或粗体实心笔画。
+/// 每列先取众数背景色，检查整列相对背景色的偏离（连续偏离 >= 4px 或总偏离 > 1.5% 即非空白，仅放行 1–3px 水平细分隔线）；
+/// 同时要求切分后左右两栏均存在真实非背景内容，避免把单栏页右侧大片留白误拆成空栏。
+func findVerticalGutter(_ raster: Raster, in rect: PixelRect, minGutterWidth: Int = 24) -> Int? {
+    guard rect.w > 1400, rect.h >= 40 else { return nil }
+    let searchLeft = max(rect.x + 1, rect.x + rect.w / 4)
+    let searchRight = min(rect.right - 1, rect.right - rect.w / 4)
+    guard searchRight - searchLeft >= minGutterWidth else { return nil }
+
+    let maxTotalDiffRows = max(3, rect.h / 65)  // <= ~1.5%
+
+    func columnBackground(_ x: Int) -> (Int, Int, Int)? {
+        let sampleCount = 9
+        var samples: [(Int, Int, Int)] = []
+        samples.reserveCapacity(sampleCount)
+        for i in 0..<sampleCount {
+            let sy = rect.y + (rect.h - 1) * i / (sampleCount - 1)
+            samples.append(raster.rgb(x, sy))
+        }
+        // 至少 6/9 个采样点同色才可能是均匀空白列
+        for cand in samples {
+            var agree = 0
+            for other in samples where colorDistance(cand, other) <= 24 { agree += 1 }
+            if agree >= 6 { return cand }
+        }
+        return nil
+    }
+
+    func isCleanColumn(_ x: Int) -> Bool {
+        guard let colBg = columnBackground(x) else { return false }
+        var totalDiff = 0
+        var run = 0
+        for y in rect.y..<rect.bottom {
+            let cur = raster.rgb(x, y)
+            let bgDiff = colorDistance(cur, colBg)
+            let hDiff = max(
+                colorDistance(cur, raster.rgb(x - 1, y)),
+                colorDistance(cur, raster.rgb(x + 1, y))
+            )
+            // 仅对高度 <= 3px 的细横分隔线放行；任何竖向/字形笔画或实心粗块（偏离背景连续 >= 4px 或带横向跳变）直接拒绝
+            if bgDiff > 24 || hDiff > 24 {
+                totalDiff += 1
+                run += 1
+                if run >= 4 || totalDiff > maxTotalDiffRows { return false }
+            } else {
+                run = 0
+            }
+        }
+        return true
+    }
+
+    /// 校验区间 [x0, x1) 内确实有非单色背景的横向笔画内容（避免把整片空白边距拆成一栏）。
+    func hasVisibleContent(x0: Int, x1: Int) -> Bool {
+        guard x1 - x0 >= 32 else { return false }
+        let stepY = max(2, rect.h / 120)
+        var strokeRows = 0
+        var y = rect.y
+        while y < rect.bottom {
+            var transitions = 0
+            var prev = raster.rgb(x0, y)
+            var x = x0 + 2
+            while x < x1 {
+                let cur = raster.rgb(x, y)
+                if colorDistance(cur, prev) > 28 {
+                    transitions += 1
+                    if transitions >= 6 {
+                        strokeRows += 1
+                        if strokeRows >= 2 { return true }
+                        break
+                    }
+                }
+                prev = cur
+                x += 2
+            }
+            y += stepY
+        }
+        return false
+    }
+
+    let center = rect.x + rect.w / 2
+    var bestStart = -1
+    var bestLen = 0
+    var curStart = -1
+    var curLen = 0
+
+    func finishRun() {
+        guard curLen >= minGutterWidth else { curStart = -1; curLen = 0; return }
+        if curLen > bestLen {
+            bestLen = curLen
+            bestStart = curStart
+        } else if curLen == bestLen && bestStart >= 0 {
+            let curMid = curStart + curLen / 2
+            let bestMid = bestStart + bestLen / 2
+            if abs(curMid - center) < abs(bestMid - center) {
+                bestStart = curStart
+            }
+        }
+        curStart = -1
+        curLen = 0
+    }
+
+    for x in searchLeft..<searchRight {
+        if isCleanColumn(x) {
+            if curStart < 0 { curStart = x }
+            curLen += 1
+        } else {
+            finishRun()
+        }
+    }
+    finishRun()
+
+    guard bestStart >= 0 else { return nil }
+    let splitX = bestStart + bestLen / 2
+    guard hasVisibleContent(x0: rect.x, x1: bestStart),
+          hasVisibleContent(x0: bestStart + bestLen, x1: rect.right) else {
+        return nil
+    }
+    return splitX
+}
+
+/// 规划 OCR 识别区域：小图单区直出；大图先裁纯色边距，再仅沿真实空白栏缝切分（最多 3 栏，带 ±48px 横向重叠），
+/// 较高栏按重叠横带切分（上下各重叠 64px，共 128px），总区域数封顶 12 个。
+func planOcrRegions(width: Int, height: Int, raster: Raster?) -> [OcrRegionSpec] {
+    let full = PixelRect(x: 0, y: 0, w: width, h: height)
+    guard width > 0, height > 0 else { return [] }
+    if width <= bandedOcrMaxWidth && height <= bandedOcrMaxHeight {
+        return [OcrRegionSpec(crop: full, owner: full, cutsTop: false, cutsBottom: false, cutsLeft: false, cutsRight: false)]
+    }
+
+    let content = raster.map { trimMargins($0, in: full, pad: 32) } ?? full
+    if content.w <= bandedOcrMaxWidth && content.h <= bandedOcrMaxHeight {
+        return [OcrRegionSpec(crop: content, owner: content, cutsTop: false, cutsBottom: false, cutsLeft: false, cutsRight: false)]
+    }
+
+    struct PaneSpec {
+        let owner: PixelRect
+        let cropX: Int
+        let cropRight: Int
+        let cutsLeft: Bool
+        let cutsRight: Bool
+    }
+
+    // 仅沿真实空白栏缝拆分横向多栏（最多 3 栏），切分处各向邻栏延伸 ±48px 重叠，彻底避免单边切字
+    var panes: [PaneSpec] = [
+        PaneSpec(owner: content, cropX: content.x, cropRight: content.right, cutsLeft: false, cutsRight: false)
+    ]
+    if let raster = raster {
+        while panes.count < 3 {
+            guard let idx = panes.indices.max(by: { panes[$0].owner.w < panes[$1].owner.w }),
+                  panes[idx].owner.w > 1400,
+                  let splitX = findVerticalGutter(raster, in: panes[idx].owner) else { break }
+            let target = panes[idx]
+            let leftOwner = PixelRect(x: target.owner.x, y: target.owner.y, w: splitX - target.owner.x, h: target.owner.h)
+            let rightOwner = PixelRect(x: splitX, y: target.owner.y, w: target.owner.right - splitX, h: target.owner.h)
+            guard leftOwner.w >= 120, rightOwner.w >= 120 else { break }
+            let leftCropRight = min(content.right, splitX + bandedOcrGutterOverlapHalf)
+            let rightCropX = max(content.x, splitX - bandedOcrGutterOverlapHalf)
+            panes.replaceSubrange(idx...idx, with: [
+                PaneSpec(owner: leftOwner, cropX: target.cropX, cropRight: leftCropRight, cutsLeft: target.cutsLeft, cutsRight: true),
+                PaneSpec(owner: rightOwner, cropX: rightCropX, cropRight: target.cropRight, cutsLeft: true, cutsRight: target.cutsRight),
+            ])
+        }
+    }
+
+    let maxRowsPerPane = max(1, min(5, bandedOcrMaxRegions / max(1, panes.count)))
+    var regions: [OcrRegionSpec] = []
+    for pane in panes {
+        let r = pane.owner
+        let cx = pane.cropX
+        let cw = max(1, pane.cropRight - pane.cropX)
+        if r.h <= bandedOcrMaxHeight || maxRowsPerPane == 1 {
+            regions.append(OcrRegionSpec(
+                crop: PixelRect(x: cx, y: r.y, w: cw, h: r.h),
+                owner: r,
+                cutsTop: false, cutsBottom: false,
+                cutsLeft: pane.cutsLeft, cutsRight: pane.cutsRight
+            ))
+            continue
+        }
+        let targetH = cw > 2400 ? 540 : 640
+        let rows = min(maxRowsPerPane, max(2, Int(ceil(Double(r.h) / Double(targetH)))))
+        for row in 0..<rows {
+            let ownTop = r.y + (r.h * row) / rows
+            let ownBot = r.y + (r.h * (row + 1)) / rows
+            let cropTop = row == 0 ? r.y : max(r.y, ownTop - bandedOcrOverlapHalf)
+            let cropBot = row == rows - 1 ? r.bottom : min(r.bottom, ownBot + bandedOcrOverlapHalf)
+            let ownerRect = PixelRect(x: r.x, y: ownTop, w: r.w, h: max(1, ownBot - ownTop))
+            let cropRect = PixelRect(x: cx, y: cropTop, w: cw, h: max(1, cropBot - cropTop))
+            regions.append(OcrRegionSpec(
+                crop: cropRect, owner: ownerRect,
+                cutsTop: row > 0, cutsBottom: row < rows - 1,
+                cutsLeft: pane.cutsLeft, cutsRight: pane.cutsRight
+            ))
+        }
+    }
+    return regions.isEmpty
+        ? [OcrRegionSpec(crop: full, owner: full, cutsTop: false, cutsBottom: false, cutsLeft: false, cutsRight: false)]
+        : regions
+}
+
+/// 计算一条候选行距离本区域内部切边的最小安全距（外边缘不是切边，返回极大值）。
+func regionInteriorMargin(_ line: OcrCandidateLine, in region: OcrRegionSpec) -> Double {
+    var margin = Double.greatestFiniteMagnitude
+    if region.cutsTop { margin = min(margin, line.y - Double(region.crop.y)) }
+    if region.cutsBottom { margin = min(margin, Double(region.crop.bottom) - (line.y + line.h)) }
+    if region.cutsLeft { margin = min(margin, line.x - Double(region.crop.x)) }
+    if region.cutsRight { margin = min(margin, Double(region.crop.right) - (line.x + line.w)) }
+    return margin
+}
+
+/// 判断两条候选行是否重叠为同一视觉行（用于跨带去重与补救过滤）。
+func linesOverlap(_ a: OcrCandidateLine, _ b: OcrCandidateLine, threshold: Double = 0.45) -> Bool {
+    let vOv = min(a.y + a.h, b.y + b.h) - max(a.y, b.y)
+    let hOv = min(a.x + a.w, b.x + b.w) - max(a.x, b.x)
+    let minH = min(a.h, b.h)
+    let minW = min(a.w, b.w)
+    guard minH > 0, minW > 0 else { return false }
+    return vOv >= threshold * minH && hOv >= threshold * minW
+}
+
+/// 严格传递的阅读顺序比较器（上→下，左→右，再按文案）。
+func readingOrderBefore(_ a: OcrCandidateLine, _ b: OcrCandidateLine) -> Bool {
+    if a.y != b.y { return a.y < b.y }
+    if a.x != b.x { return a.x < b.x }
+    return a.text < b.text
+}
+
+/// 合并多区域识别结果：丢弃被内部切边拦腰截断的残片，优先保留远离切边、达到可靠置信档(>=0.5)、跨度完整、精细置信高、归属本区的版本，并按重叠去重。
+/// 所有排序键均按单元素离散桶化后做严格字典序比较，保证严格弱序（Strict Weak Ordering），且避免高置信短片段吞掉完整长行。
+func mergeRegionLines(_ candidates: [RegionCandidate]) -> [OcrCandidateLine] {
+    let filtered = candidates.filter { !($0.interiorMargin < 3.0 && $0.line.h < 80.0) }
+    func rankKey(_ item: RegionCandidate) -> (Int, Int, Int, Int, Int) {
+        let safe = item.interiorMargin >= 16.0 ? 1 : 0
+        let strongConf = item.line.confidence >= 0.5 ? 1 : 0
+        let widthBucket = Int((item.line.w / 8.0).rounded())
+        let confBucket = Int((item.line.confidence * 20.0).rounded())
+        let owner = item.isOwner ? 1 : 0
+        return (safe, strongConf, widthBucket, confBucket, owner)
+    }
+    let sorted = filtered.sorted { lhs, rhs in
+        let lk = rankKey(lhs)
+        let rk = rankKey(rhs)
+        if lk != rk { return lk > rk }
+        return readingOrderBefore(lhs.line, rhs.line)
+    }
+    var kept: [OcrCandidateLine] = []
+    kept.reserveCapacity(sorted.count)
+    for item in sorted {
+        if !kept.contains(where: { linesOverlap($0, item.line, threshold: 0.45) }) {
+            kept.append(item.line)
+        }
+    }
+    kept.sort(by: readingOrderBefore)
+    return kept
+}
+
+/// 阶段二漏检探测：在像素图里扫描未被任何已识别行覆盖的高对比度横向文字笔画集群（如 Vision 偶发漏掉的整行正文）。
+/// 采用线性扫描活跃表 + 排序单趟合并（避免最坏 O(N³)）并优先返回条状正文集群而非大型方形配图，最多返回 6 个集群。
+func findUncoveredTextClusters(_ raster: Raster, covered: [PixelRect], maxClusters: Int = 6) -> [PixelRect] {
+    let W = raster.width
+    let H = raster.height
+    guard W >= 200, H >= 120 else { return [] }
+
+    // 预扩展已覆盖框（横向 ±4px、纵向 ±3px）
+    let paddedBoxes: [PixelRect] = covered.compactMap { b in
+        raster.clip(PixelRect(x: b.x - 4, y: b.y - 3, w: b.w + 8, h: b.h + 6))
+    }
+
+    // 桶索引：按 32px 行块索引 covered 框，避免每行遍历全量框
+    let bucketShift = 5
+    let bucketCount = (H >> bucketShift) + 1
+    var buckets = [[PixelRect]](repeating: [], count: bucketCount)
+    for box in paddedBoxes {
+        let b0 = max(0, box.y >> bucketShift)
+        let b1 = min(bucketCount - 1, (box.bottom - 1) >> bucketShift)
+        if b0 <= b1 {
+            for b in b0...b1 { buckets[b].append(box) }
+        }
+    }
+
+    struct Cluster {
+        var x0: Int
+        var y0: Int
+        var x1: Int
+        var y1: Int
+        var rowHits: Int
+        var maxSegW: Int
+    }
+
+    let stepY = H > 1200 ? 2 : 1
+    let maxTotalClusters = 512
+    var active: [Cluster] = []
+    var finished: [Cluster] = []
+    var rowSpans: [(Int, Int)] = []
+
+    func pushSegment(y: Int, x0: Int, x1: Int) {
+        let segW = x1 - x0
+        // 找出所有与当前段在水平容差 36px 内相邻的活跃集群并合并（同时把多分支汇合，免除 O(N³) 后处理）
+        var hitIndices: [Int] = []
+        for i in active.indices {
+            if x0 <= active[i].x1 + 36 && x1 >= active[i].x0 - 36 {
+                hitIndices.append(i)
+            }
+        }
+        if let first = hitIndices.first {
+            active[first].x0 = min(active[first].x0, x0)
+            active[first].y0 = min(active[first].y0, y)
+            active[first].x1 = max(active[first].x1, x1)
+            active[first].y1 = max(active[first].y1, y)
+            active[first].rowHits += 1
+            active[first].maxSegW = max(active[first].maxSegW, segW)
+            if hitIndices.count > 1 {
+                for idx in hitIndices.dropFirst().reversed() {
+                    let other = active.remove(at: idx)
+                    active[first].x0 = min(active[first].x0, other.x0)
+                    active[first].y0 = min(active[first].y0, other.y0)
+                    active[first].x1 = max(active[first].x1, other.x1)
+                    active[first].y1 = max(active[first].y1, other.y1)
+                    active[first].rowHits += other.rowHits
+                    active[first].maxSegW = max(active[first].maxSegW, other.maxSegW)
+                }
+            }
+        } else if active.count + finished.count < maxTotalClusters {
+            active.append(Cluster(x0: x0, y0: y, x1: x1, y1: y, rowHits: 1, maxSegW: segW))
+        }
+    }
+
+    var y = 1
+    while y < H - 1 {
+        // 离开 16px 竖向合并窗口的集群立即归档，保持活跃表极小
+        if !active.isEmpty {
+            var keptActive: [Cluster] = []
+            keptActive.reserveCapacity(active.count)
+            for c in active {
+                if y - c.y1 > 16 {
+                    finished.append(c)
+                } else {
+                    keptActive.append(c)
+                }
+            }
+            active = keptActive
+        }
+
+        rowSpans.removeAll(keepingCapacity: true)
+        for box in buckets[y >> bucketShift] where y >= box.y && y < box.bottom {
+            rowSpans.append((box.x, box.right))
+        }
+        if rowSpans.count > 1 {
+            rowSpans.sort { $0.0 < $1.0 }
+        }
+        var mergedCov: [(Int, Int)] = []
+        for span in rowSpans {
+            if let last = mergedCov.last, span.0 <= last.1 {
+                mergedCov[mergedCov.count - 1].1 = max(last.1, span.1)
+            } else {
+                mergedCov.append(span)
+            }
+        }
+
+        // 仅在未覆盖 x 区间内扫描横向笔画跳变（diff > 36）
+        var uncX = 1
+        var covIdx = 0
+        while uncX < W - 1 {
+            var spanEnd = W - 1
+            if covIdx < mergedCov.count {
+                let cov = mergedCov[covIdx]
+                if uncX >= cov.0 && uncX < cov.1 {
+                    uncX = max(uncX + 1, cov.1)
+                    covIdx += 1
+                    continue
+                }
+                if cov.0 > uncX {
+                    spanEnd = min(spanEnd, cov.0)
+                } else {
+                    covIdx += 1
+                    continue
+                }
+            }
+            if spanEnd - uncX >= 24 {
+                var segStart = -1
+                var segLast = -1
+                var transitions = 0
+                var prev = raster.rgb(uncX, y)
+                var x = uncX + 1
+                while x < spanEnd {
+                    let cur = raster.rgb(x, y)
+                    if colorDistance(cur, prev) > 36 {
+                        if segStart < 0 {
+                            segStart = x
+                            segLast = x
+                            transitions = 1
+                        } else if x - segLast <= 24 {
+                            segLast = x
+                            transitions += 1
+                        } else {
+                            if transitions >= 8 && (segLast - segStart) >= 24 {
+                                pushSegment(y: y, x0: segStart, x1: segLast)
+                            }
+                            segStart = x
+                            segLast = x
+                            transitions = 1
+                        }
+                    }
+                    prev = cur
+                    x += 1
+                }
+                if segStart >= 0 && transitions >= 8 && (segLast - segStart) >= 24 {
+                    pushSegment(y: y, x0: segStart, x1: segLast)
+                }
+            }
+            uncX = spanEnd
+        }
+        y += stepY
+    }
+
+    finished.append(contentsOf: active)
+    guard !finished.isEmpty else { return [] }
+
+    let minHits = stepY == 1 ? 3 : 2
+    let valid: [(rect: PixelRect, textLike: Bool)] = finished.compactMap { c in
+        let cw = c.x1 - c.x0 + 1
+        let ch = c.y1 - c.y0 + 1
+        guard ch >= 6, cw >= 28, c.rowHits >= minHits else { return nil }
+        // 拒绝大型接近方形的高纹理配图/缩略图块，防止挤占正文补救名额
+        let aspect = Double(cw) / Double(ch)
+        if cw > 220 && ch > 220 && aspect < 1.35 { return nil }
+        // 单行形态应宽于高，避免孤立方形图标触发无谓重扫
+        guard cw >= 48 || c.maxSegW >= Int(Double(ch) * 1.2) else { return nil }
+        let isTextBand = aspect >= 1.5 || ch <= 120
+        return (PixelRect(x: c.x0, y: c.y0, w: cw, h: ch), isTextBand)
+    }
+
+    // 条状正文集群严格排在方形图形之前，同档内优先宽度更大者
+    let ranked = valid.sorted { lhs, rhs in
+        if lhs.textLike != rhs.textLike { return lhs.textLike }
+        if lhs.rect.w != rhs.rect.w { return lhs.rect.w > rhs.rect.w }
+        return (lhs.rect.w * lhs.rect.h) > (rhs.rect.w * rhs.rect.h)
+    }
+    return Array(ranked.prefix(maxClusters).map(\.rect))
+}
+
+/// 将小裁剪图放大整数倍（如 2×），仅用于阶段二小字补救，提升 Vision 对小字号行的召回。
+/// 先铺白底再绘制，保证透明底黑字 PNG 放大后不会因零填充成纯黑底而被吞掉笔画。
+func upscaleCGImage(_ cg: CGImage, scale: Int) -> CGImage? {
+    guard scale >= 2 else { return cg }
+    let w = cg.width * scale
+    let h = cg.height * scale
+    guard w > 0, h > 0, w <= 6000, h <= 6000,
+          let space = CGColorSpace(name: CGColorSpace.sRGB),
+          let ctx = CGContext(
+              data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0, space: space,
+              bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+          ) else { return nil }
+    ctx.setFillColor(red: 1, green: 1, blue: 1, alpha: 1)
+    ctx.fill(CGRect(x: 0, y: 0, width: w, height: h))
+    ctx.interpolationQuality = .high
+    ctx.draw(cg, in: CGRect(x: 0, y: 0, width: w, height: h))
+    return ctx.makeImage()
+}
+
+/// 从单次 Vision 请求提取候选行并映射回全图坐标（含逐词框与归一化框）。
+func extractCandidateLines(
+    from request: VNRecognizeTextRequest,
+    crop: PixelRect,
+    fullWidth: Double,
+    fullHeight: Double,
+    minConfidence: Float
+) -> [OcrCandidateLine] {
+    guard let results = request.results, fullWidth > 0, fullHeight > 0 else { return [] }
+    let rx = Double(crop.x)
+    let ry = Double(crop.y)
+    let rw = Double(crop.w)
+    let rh = Double(crop.h)
+    let isFull = crop.x == 0 && crop.y == 0 && rw == fullWidth && rh == fullHeight
+
+    var lines: [OcrCandidateLine] = []
+    lines.reserveCapacity(results.count)
+    for observation in results {
+        guard let candidate = observation.topCandidates(1).first,
+              candidate.confidence >= minConfidence else { continue }
+        let box = observation.boundingBox
+        let x = rx + Double(box.origin.x) * rw
+        let y = ry + Double(1.0 - box.origin.y - box.size.height) * rh
+        let w = Double(box.size.width) * rw
+        let h = Double(box.size.height) * rh
+        guard [x, y, w, h, Double(candidate.confidence)].allSatisfy({ $0.isFinite }) else { continue }
+
+        let normBox = isFull
+            ? box
+            : CGRect(x: x / fullWidth, y: 1.0 - (y + h) / fullHeight, width: w / fullWidth, height: h / fullHeight)
+
+        var words: [OcrWordBox] = []
+        let text = candidate.string
+        var cursor = text.startIndex
+        while cursor < text.endIndex {
+            var end = cursor
+            while end < text.endIndex && !text[end].isWhitespace { end = text.index(after: end) }
+            if end > cursor, let wordBox = try? candidate.boundingBox(for: cursor..<end) {
+                let rect = wordBox.boundingBox
+                let wordX = rx + Double(rect.origin.x) * rw
+                let wordW = Double(rect.size.width) * rw
+                if wordX.isFinite && wordW.isFinite {
+                    words.append(OcrWordBox(text: String(text[cursor..<end]), x: wordX, w: wordW))
+                }
+            }
+            cursor = end < text.endIndex ? text.index(after: end) : end
+        }
+        lines.append(OcrCandidateLine(
+            text: text,
+            normalizedBox: normBox,
+            x: x, y: y, w: w, h: h,
+            confidence: candidate.confidence,
+            words: words
+        ))
+    }
+    return lines
+}
+
 // MARK: - OCR 识别（内存 CGImage 并发多遍）
 
+private final class AtomicCancelFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var cancelled = false
+    func cancel() { lock.lock(); cancelled = true; lock.unlock() }
+    var isCancelled: Bool { lock.lock(); defer { lock.unlock() }; return cancelled }
+}
+
 private final class ConcurrentOcrState: @unchecked Sendable {
-    var chineseReq: VNRecognizeTextRequest?
+    let lock = NSLock()
+    var chineseUsable: [OcrCandidateLine]?
+    var chineseAll: [OcrCandidateLine]?
     var chineseErr: Error?
-    var englishReq: VNRecognizeTextRequest?
+    var englishUsable: [OcrCandidateLine]?
     var englishErr: Error?
     var raster: Raster?
-    var autoReq: VNRecognizeTextRequest?
+    var autoUsable: [OcrCandidateLine]?
     var autoPerformed = false
 }
 
@@ -2245,80 +3086,301 @@ struct OcrFailure: Error {
     let message: String
 }
 
+/// 在一组区域上执行指定语言的 Vision 识别，返回 `.success((usable, all, firstError))`；全部区域均抛错时透传底层 `Error`。
+private func runVisionPass(
+    cg: CGImage,
+    regions: [OcrRegionSpec],
+    languages: [String],
+    automatic: Bool,
+    semaphore: DispatchSemaphore,
+    cancelFlag: AtomicCancelFlag? = nil
+) -> Result<(usable: [OcrCandidateLine], all: [OcrCandidateLine], firstError: Error?), Error> {
+    let fullW = Double(cg.width)
+    let fullH = Double(cg.height)
+    guard !regions.isEmpty else { return .success(([], [], nil)) }
+
+    // 单区且等于整图：直接跑原图，保持与旧路径逐字段、逐顺序一致
+    if regions.count == 1 {
+        let region = regions[0]
+        let isFull = region.crop.x == 0 && region.crop.y == 0 && region.crop.w == cg.width && region.crop.h == cg.height
+        let subCG: CGImage
+        if isFull {
+            subCG = cg
+        } else if let cropped = cg.cropping(to: CGRect(x: region.crop.x, y: region.crop.y, width: region.crop.w, height: region.crop.h)) {
+            subCG = cropped
+        } else {
+            return .failure(OcrFailure(message: "子区域裁剪失败"))
+        }
+        semaphore.wait()
+        defer { semaphore.signal() }
+        if cancelFlag?.isCancelled == true { return .failure(OcrFailure(message: "识别已取消")) }
+        let req = makeTextRequest(languages: languages, automatic: automatic)
+        let handler = VNImageRequestHandler(cgImage: subCG, options: [:])
+        do {
+            try handler.perform([req])
+            let all = extractCandidateLines(from: req, crop: region.crop, fullWidth: fullW, fullHeight: fullH, minConfidence: 0.0)
+            let usable = all.filter { $0.confidence >= 0.3 }
+            return .success((usable, all, nil))
+        } catch {
+            return .failure(error)
+        }
+    }
+
+    final class RegionPassCollector: @unchecked Sendable {
+        let lock = NSLock()
+        var succeeded = 0
+        var firstErr: Error?
+        var usableCandidates: [RegionCandidate] = []
+        var allCandidates: [RegionCandidate] = []
+    }
+
+    let collector = RegionPassCollector()
+    let group = DispatchGroup()
+    let queue = DispatchQueue.global(qos: .userInitiated)
+
+    for region in regions {
+        group.enter()
+        queue.async {
+            defer { group.leave() }
+            semaphore.wait()
+            defer { semaphore.signal() }
+            if cancelFlag?.isCancelled == true { return }
+            let cropCGRect = CGRect(x: region.crop.x, y: region.crop.y, width: region.crop.w, height: region.crop.h)
+            guard let subCG = cg.cropping(to: cropCGRect) else { return }
+            let req = makeTextRequest(languages: languages, automatic: automatic)
+            let handler = VNImageRequestHandler(cgImage: subCG, options: [:])
+            do {
+                try handler.perform([req])
+                let all = extractCandidateLines(from: req, crop: region.crop, fullWidth: fullW, fullHeight: fullH, minConfidence: 0.0)
+                let wrappedAll = all.map { line -> RegionCandidate in
+                    let cx = line.x + line.w * 0.5
+                    let cy = line.y + line.h * 0.5
+                    let owner = cx >= Double(region.owner.x) && cx < Double(region.owner.right)
+                        && cy >= Double(region.owner.y) && cy < Double(region.owner.bottom)
+                    return RegionCandidate(line: line, interiorMargin: regionInteriorMargin(line, in: region), isOwner: owner)
+                }
+                let wrappedUsable = wrappedAll.filter { $0.line.confidence >= 0.3 }
+                collector.lock.lock()
+                collector.succeeded += 1
+                collector.allCandidates.append(contentsOf: wrappedAll)
+                collector.usableCandidates.append(contentsOf: wrappedUsable)
+                collector.lock.unlock()
+            } catch {
+                collector.lock.lock()
+                if collector.firstErr == nil { collector.firstErr = error }
+                collector.lock.unlock()
+            }
+        }
+    }
+    group.wait()
+
+    if cancelFlag?.isCancelled == true { return .failure(OcrFailure(message: "识别已取消")) }
+    guard collector.succeeded > 0 else {
+        return .failure(collector.firstErr ?? OcrFailure(message: "多区识别无结果"))
+    }
+    let mergedUsable = mergeRegionLines(collector.usableCandidates)
+    let mergedAll = mergeRegionLines(collector.allCandidates)
+    return .success((mergedUsable, mergedAll, collector.firstErr))
+}
+
+@inline(__always)
+private func clampPixel(_ value: Double) -> Int {
+    Int(max(-1e7, min(1e7, value)))
+}
+
+/// 阶段二漏检补救：仅使用已选定的识别语言，对像素扫描发现的未覆盖文字集群做定向裁剪识别，并严格过滤重叠与低质量噪点。
+private func rescueMissedLines(
+    cg: CGImage,
+    raster: Raster,
+    existing: [OcrCandidateLine],
+    languages: [String],
+    automatic: Bool,
+    chosenIsEnglishOnly: Bool,
+    startedAt: Date
+) -> [OcrCandidateLine] {
+    guard Date().timeIntervalSince(startedAt) < 15.0 else { return [] }
+    let fullW = Double(cg.width)
+    let fullH = Double(cg.height)
+    let covered = existing.map { line in
+        PixelRect(
+            x: clampPixel(line.x.rounded(.down)),
+            y: clampPixel(line.y.rounded(.down)),
+            w: max(1, clampPixel(line.w.rounded(.up))),
+            h: max(1, clampPixel(line.h.rounded(.up)))
+        )
+    }
+    let clusters = findUncoveredTextClusters(raster, covered: covered, maxClusters: 6)
+    guard !clusters.isEmpty else { return [] }
+
+    var rescued: [OcrCandidateLine] = []
+    for cluster in clusters {
+        if Date().timeIntervalSince(startedAt) >= 20.0 { break }
+        guard let crop = raster.clip(PixelRect(
+            x: cluster.x - 28, y: cluster.y - 18,
+            w: cluster.w + 56, h: cluster.h + 36
+        )) else { continue }
+        guard let rawSub = cg.cropping(to: CGRect(x: crop.x, y: crop.y, width: crop.w, height: crop.h)) else { continue }
+        let shouldUpscale = crop.h < 140 && crop.w <= 2800
+        let inputCG = shouldUpscale ? (upscaleCGImage(rawSub, scale: 2) ?? rawSub) : rawSub
+
+        let req = makeTextRequest(languages: languages, automatic: automatic)
+        let handler = VNImageRequestHandler(cgImage: inputCG, options: [:])
+        guard (try? handler.perform([req])) != nil else { continue }
+
+        let found = extractCandidateLines(from: req, crop: crop, fullWidth: fullW, fullHeight: fullH, minConfidence: 0.3)
+        let regionSpec = OcrRegionSpec(
+            crop: crop, owner: crop,
+            cutsTop: crop.y > 0, cutsBottom: crop.bottom < cg.height,
+            cutsLeft: crop.x > 0, cutsRight: crop.right < cg.width
+        )
+        for line in found {
+            // 丢弃紧贴裁剪内边缘被截断的残片
+            if regionInteriorMargin(line, in: regionSpec) < 2.0 && line.h < 80.0 { continue }
+            // 不能与已有行或刚补救出的行重叠
+            if existing.contains(where: { linesOverlap($0, line, threshold: 0.35) }) { continue }
+            if rescued.contains(where: { linesOverlap($0, line, threshold: 0.35) }) { continue }
+            // 质量门槛：拒绝图标符号噪点与整行方框字
+            if isAllBoxLike(line.text) { continue }
+            if chosenIsEnglishOnly && hasChineseRun(line.text) { continue }
+            let counts = letterCounts(line.text)
+            let strongEnough = (line.confidence >= 0.5 && counts.all >= 2) || (line.confidence >= 0.3 && counts.all >= 4)
+            guard strongEnough else { continue }
+            rescued.append(line)
+        }
+    }
+    return rescued
+}
+
 func recognizeImage(_ cg: CGImage, startedAt: Date, environment: [String: String]) -> Result<[[String: Any]], OcrFailure> {
     let width = CGFloat(cg.width)
     let height = CGFloat(cg.height)
     let megapixels = Double(width * height) / 1_000_000
     let thirdPassAllowed = environment["SENSE_OCR_PASSES"] != "2"
     let thirdPassBudgetOverride = environment["SENSE_OCR_THIRD_PASS_BUDGET_MS"].flatMap(Double.init).map { $0 / 1000 }
-    // ≤0.25MP 小选区原规则本来就一律触发第三遍；无超时覆写时直接并发预跑，省掉一次串行等待
-    let canPreflightAutomatic = thirdPassAllowed && megapixels <= tinyImageMaxMegapixels && thirdPassBudgetOverride == nil
+    let needsLargePartition = cg.width > bandedOcrMaxWidth || cg.height > bandedOcrMaxHeight
+    // 仅在非分带小选区（<=1280×820 且 <=0.25MP 且无超时覆写）时并发预跑第三遍；扁长/细高选区（如 1400×160）必须走标准第三遍分支
+    let canPreflightAutomatic = !needsLargePartition && thirdPassAllowed && megapixels <= tinyImageMaxMegapixels && thirdPassBudgetOverride == nil
 
     let state = ConcurrentOcrState()
+    let semaphore = DispatchSemaphore(value: 4)
+    let regions: [OcrRegionSpec]
     let firstPassStarted = Date()
-    DispatchQueue.concurrentPerform(iterations: canPreflightAutomatic ? 4 : 3) { idx in
-        let localHandler = VNImageRequestHandler(cgImage: cg, options: [:])
-        switch idx {
-        case 0:
-            let req = makeTextRequest(languages: ["zh-Hans", "en-US"])
-            do {
-                try localHandler.perform([req])
-                state.chineseReq = req
-            } catch {
-                state.chineseErr = error
-                state.chineseReq = req
+
+    if needsLargePartition {
+        // 大图先构建一次 Raster（<15ms），供内容感知分带、漏检扫描与最终样式分析全程共用
+        let preRaster = Raster(cgImage: cg)
+        state.raster = preRaster
+        regions = planOcrRegions(width: cg.width, height: cg.height, raster: preRaster)
+
+        let group = DispatchGroup()
+        let queue = DispatchQueue.global(qos: .userInitiated)
+        group.enter()
+        queue.async {
+            defer { group.leave() }
+            switch runVisionPass(cg: cg, regions: regions, languages: ["zh-Hans", "en-US"], automatic: false, semaphore: semaphore) {
+            case .success(let res):
+                state.lock.lock()
+                state.chineseUsable = res.usable
+                state.chineseAll = res.all
+                if let err = res.firstError { state.chineseErr = err }
+                state.lock.unlock()
+            case .failure(let err):
+                state.lock.lock()
+                state.chineseErr = err
+                state.lock.unlock()
             }
-        case 1:
-            let req = makeTextRequest(languages: ["en-US", "zh-Hans"])
-            do {
-                try localHandler.perform([req])
-                state.englishReq = req
-            } catch {
-                state.englishErr = error
-                state.englishReq = req
+        }
+        group.enter()
+        queue.async {
+            defer { group.leave() }
+            switch runVisionPass(cg: cg, regions: regions, languages: ["en-US", "zh-Hans"], automatic: false, semaphore: semaphore) {
+            case .success(let res):
+                state.lock.lock()
+                state.englishUsable = res.usable
+                if let err = res.firstError { state.englishErr = err }
+                state.lock.unlock()
+            case .failure(let err):
+                state.lock.lock()
+                state.englishErr = err
+                state.lock.unlock()
             }
-        case 2:
-            state.raster = Raster(cgImage: cg)
-        case 3:
-            let req = makeTextRequest(languages: ["en-US", "zh-Hans"], automatic: true)
-            state.autoPerformed = (try? localHandler.perform([req])) != nil
-            state.autoReq = req
-        default:
-            break
+        }
+        group.wait()
+    } else {
+        let full = PixelRect(x: 0, y: 0, w: cg.width, h: cg.height)
+        regions = [OcrRegionSpec(crop: full, owner: full, cutsTop: false, cutsBottom: false, cutsLeft: false, cutsRight: false)]
+        let fullW = Double(cg.width)
+        let fullH = Double(cg.height)
+        DispatchQueue.concurrentPerform(iterations: canPreflightAutomatic ? 4 : 3) { idx in
+            let localHandler = VNImageRequestHandler(cgImage: cg, options: [:])
+            switch idx {
+            case 0:
+                let req = makeTextRequest(languages: ["zh-Hans", "en-US"])
+                do {
+                    try localHandler.perform([req])
+                    let all = extractCandidateLines(from: req, crop: full, fullWidth: fullW, fullHeight: fullH, minConfidence: 0.0)
+                    let usable = all.filter { $0.confidence >= 0.3 }
+                    state.lock.lock()
+                    state.chineseAll = all
+                    state.chineseUsable = usable
+                    state.lock.unlock()
+                } catch {
+                    state.lock.lock()
+                    state.chineseErr = error
+                    state.lock.unlock()
+                }
+            case 1:
+                let req = makeTextRequest(languages: ["en-US", "zh-Hans"])
+                do {
+                    try localHandler.perform([req])
+                    let usable = extractCandidateLines(from: req, crop: full, fullWidth: fullW, fullHeight: fullH, minConfidence: 0.3)
+                    state.lock.lock()
+                    state.englishUsable = usable
+                    state.lock.unlock()
+                } catch {
+                    state.lock.lock()
+                    state.englishErr = error
+                    state.lock.unlock()
+                }
+            case 2:
+                let r = Raster(cgImage: cg)
+                state.lock.lock()
+                state.raster = r
+                state.lock.unlock()
+            case 3:
+                let req = makeTextRequest(languages: ["en-US", "zh-Hans"], automatic: true)
+                let ok = (try? localHandler.perform([req])) != nil
+                let usable = ok ? extractCandidateLines(from: req, crop: full, fullWidth: fullW, fullHeight: fullH, minConfidence: 0.3) : nil
+                state.lock.lock()
+                state.autoPerformed = ok
+                state.autoUsable = usable
+                state.lock.unlock()
+            default:
+                break
+            }
         }
     }
     let firstPassSeconds = Date().timeIntervalSince(firstPassStarted)
 
-    guard let chineseFirst = state.chineseReq, let englishFirst = state.englishReq else {
-        return .failure(OcrFailure(message: "OCR 失败: 内部识别任务未完成"))
-    }
     let performError = state.chineseErr ?? state.englishErr
     let raster = state.raster
+    let chineseLines = state.chineseUsable
+    let englishLines = state.englishUsable
 
-    func usableLines(_ request: VNRecognizeTextRequest) -> [(VNRecognizedTextObservation, VNRecognizedText)]? {
-        request.results?.compactMap { observation in
-            guard let candidate = observation.topCandidates(1).first, candidate.confidence >= 0.3 else { return nil }
-            return (observation, candidate)
-        }
+    func passLine(_ item: OcrCandidateLine) -> PassLine {
+        PassLine(text: item.text, box: item.normalizedBox, confidence: item.confidence)
     }
 
-    typealias RecognizedLine = (VNRecognizedTextObservation, VNRecognizedText)
-    func passLine(_ item: RecognizedLine) -> PassLine {
-        PassLine(text: item.1.string, box: item.0.boundingBox, confidence: item.1.confidence)
-    }
-
-    let chineseLines = usableLines(chineseFirst)
-    let englishLines = usableLines(englishFirst)
-    guard var chosen = chooseRecognition(chineseFirst: chineseLines, englishFirst: englishLines, line: passLine) else {
+    guard let choice = chooseRecognitionChoice(chineseFirst: chineseLines, englishFirst: englishLines, line: passLine) else {
         return .failure(OcrFailure(message: "OCR 失败: \(performError.map { "\($0)" } ?? "没有识别结果")"))
     }
+    var chosen = choice.lines
+    let chosenIsChinese = choice.pickedChinese
 
     let chineseForTrigger = chineseLines.map { $0.map(passLine) }
     let englishForTrigger = englishLines.map { $0.map(passLine) }
     let chosenForTrigger = chosen.map(passLine)
-    let chineseEverything: [PassLine] = (chineseFirst.results ?? []).compactMap { observation in
-        observation.topCandidates(1).first.map { PassLine(text: $0.string, box: observation.boundingBox, confidence: $0.confidence) }
-    }
+    let chineseEverything: [PassLine] = (state.chineseAll ?? []).map(passLine)
 
     var detectedRectCount = -1
     func detectTextRects() -> [CGRect] {
@@ -2330,7 +3392,7 @@ func recognizeImage(_ cg: CGImage, startedAt: Date, environment: [String: String
     }
 
     final class AutomaticPassOutcome: @unchecked Sendable {
-        var performed = false
+        var lines: [OcrCandidateLine]?
     }
 
     var usedAutomatic = false
@@ -2338,83 +3400,89 @@ func recognizeImage(_ cg: CGImage, startedAt: Date, environment: [String: String
     let triedAutomatic = thirdPassAllowed && canAffordAutomaticPass(firstPassSeconds: firstPassSeconds)
         && shouldTryAutomaticLanguage(
             chineseFirst: chineseForTrigger, englishFirst: englishForTrigger,
-            chosen: chosenForTrigger, chosenIsChinese: chineseForTrigger == chosenForTrigger,
+            chosen: chosenForTrigger, chosenIsChinese: chosenIsChinese,
             megapixels: megapixels, textRects: detectTextRects
         )
     if triedAutomatic {
-        if canPreflightAutomatic, let automatic = state.autoReq {
+        if canPreflightAutomatic && (state.autoPerformed || state.autoUsable != nil) {
             if state.autoPerformed,
-               let lines = usableLines(automatic),
+               let lines = state.autoUsable,
                hasForeignText(lines.map(passLine), imageHeight: Double(height), tiny: megapixels <= tinyImageMaxMegapixels, chineseFirst: chineseEverything, englishFirst: englishForTrigger ?? []) {
                 chosen = lines
                 usedAutomatic = true
             }
         } else {
-            let automatic = makeTextRequest(languages: ["en-US", "zh-Hans"], automatic: true)
             let outcome = AutomaticPassOutcome()
+            let cancelFlag = AtomicCancelFlag()
             let budget = thirdPassBudgetOverride ?? max(0, automaticPassDeadlineSeconds - Date().timeIntervalSince(startedAt))
             if finishesWithin(budget, {
-                let autoHandler = VNImageRequestHandler(cgImage: cg, options: [:])
-                outcome.performed = (try? autoHandler.perform([automatic])) != nil
+                let autoSem = DispatchSemaphore(value: 4)
+                if case .success(let res) = runVisionPass(cg: cg, regions: regions, languages: ["en-US", "zh-Hans"], automatic: true, semaphore: autoSem, cancelFlag: cancelFlag) {
+                    outcome.lines = res.usable
+                }
             }) {
-                if outcome.performed,
-                   let lines = usableLines(automatic),
+                if let lines = outcome.lines,
                    hasForeignText(lines.map(passLine), imageHeight: Double(height), tiny: megapixels <= tinyImageMaxMegapixels, chineseFirst: chineseEverything, englishFirst: englishForTrigger ?? []) {
                     chosen = lines
                     usedAutomatic = true
                 }
             } else {
+                cancelFlag.cancel()
                 automaticTimedOut = true
             }
         }
     }
+
+    // 阶段二漏检补救：仅用已选定语言补查未覆盖文字区，避免单行偶发漏检
+    var rescuedCount = 0
+    if let raster = raster {
+        let rescueLanguages = (!usedAutomatic && chosenIsChinese) ? ["zh-Hans", "en-US"] : ["en-US", "zh-Hans"]
+        let rescued = rescueMissedLines(
+            cg: cg,
+            raster: raster,
+            existing: chosen,
+            languages: rescueLanguages,
+            automatic: usedAutomatic,
+            chosenIsEnglishOnly: !usedAutomatic && !chosenIsChinese,
+            startedAt: startedAt
+        )
+        if !rescued.isEmpty {
+            rescuedCount = rescued.count
+            chosen.append(contentsOf: rescued)
+            chosen.sort(by: readingOrderBefore)
+        }
+    }
+
     if environment["SENSE_OCR_TRACE"] != nil {
-        FileHandle.standardError.write("trace: rects=\(detectedRectCount) triedAutomatic=\(triedAutomatic) usedAutomatic=\(usedAutomatic) timedOut=\(automaticTimedOut)\n".data(using: .utf8)!)
+        FileHandle.standardError.write("trace: rects=\(detectedRectCount) triedAutomatic=\(triedAutomatic) usedAutomatic=\(usedAutomatic) timedOut=\(automaticTimedOut) regions=\(regions.count) rescued=\(rescuedCount)\n".data(using: .utf8)!)
     }
 
     var out: [[String: Any]] = []
-    for (observation, candidate) in chosen {
-        let box = observation.boundingBox
-        let x = Double(box.origin.x * width)
-        let y = Double((1 - box.origin.y - box.size.height) * height)
-        let w = Double(box.size.width * width)
-        let h = Double(box.size.height * height)
-        guard [x, y, w, h, Double(candidate.confidence)].allSatisfy({ $0.isFinite }) else { continue }
+    for item in chosen {
+        let x = item.x
+        let y = item.y
+        let w = item.w
+        let h = item.h
+        guard [x, y, w, h, Double(item.confidence)].allSatisfy({ $0.isFinite }) else { continue }
         var line: [String: Any] = [
-            "text": candidate.string,
+            "text": item.text,
             "x": x,
             "y": y,
             "w": w,
             "h": h,
-            "conf": Double(candidate.confidence),
+            "conf": Double(item.confidence),
         ]
 
-        var words: [[String: Any]] = []
-        let text = candidate.string
-        var cursor = text.startIndex
-        while cursor < text.endIndex {
-            var end = cursor
-            while end < text.endIndex && !text[end].isWhitespace { end = text.index(after: end) }
-            if end > cursor, let wordBox = try? candidate.boundingBox(for: cursor..<end) {
-                let rect = wordBox.boundingBox
-                let wordX = Double(rect.origin.x * width)
-                let wordW = Double(rect.size.width * width)
-                guard wordX.isFinite, wordW.isFinite else { cursor = end < text.endIndex ? text.index(after: end) : end; continue }
-                words.append([
-                    "t": String(text[cursor..<end]),
-                    "x": wordX,
-                    "w": wordW,
-                ])
+        if !item.words.isEmpty {
+            line["words"] = item.words.map { word -> [String: Any] in
+                ["t": word.text, "x": word.x, "w": word.w]
             }
-            cursor = end < text.endIndex ? text.index(after: end) : end
         }
-        if !words.isEmpty { line["words"] = words }
 
-        func pixel(_ value: Double) -> Int { Int(max(-1e7, min(1e7, value))) }
         if let raster = raster,
            let style = analyzeLine(raster, box: PixelRect(
-               x: pixel(x.rounded(.down)), y: pixel(y.rounded(.down)),
-               w: pixel(w.rounded(.up)), h: pixel(h.rounded(.up))
+               x: clampPixel(x.rounded(.down)), y: clampPixel(y.rounded(.down)),
+               w: clampPixel(w.rounded(.up)), h: clampPixel(h.rounded(.up))
            )) {
             line["bg"] = [style.bg.0, style.bg.1, style.bg.2]
             if let fg = style.fg { line["fg"] = [fg.0, fg.1, fg.2] }

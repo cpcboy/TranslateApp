@@ -318,6 +318,11 @@ fn weak_prose(text: &str, min_words: usize) -> bool {
 /// 代码里常见的符号（圆括号、逗号、句点、冒号、连字符、百分号不算：论文和正文里到处是）。
 const CODE_SYMBOLS: &str = "{}[]<>=_;|\\^~`@#$";
 
+/// 单个已清洗英文词是否属于常见功能词（代词、介词、连词、助动词等），供同模块在过滤掉技术词后判断英文正文。
+pub(super) fn is_prose_stop_word(word: &str) -> bool {
+    !word.is_empty() && STOP_WORDS.contains(&word.to_ascii_lowercase().as_str())
+}
+
 /// 像代码 / 命令 / 路径：符号密度超过 5%，或者有 `->` `::` `=>` `()` `a_b` `--x`，或者以 `$ ` `# ` `> ` 开头。
 /// 引用编号 `[12]` `[1, 2]` `[3–5]` 和 `[CLS]` 这种全大写的记号不算符号。
 fn codeish(text: &str) -> bool {
