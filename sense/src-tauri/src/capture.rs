@@ -3401,10 +3401,48 @@ fn starts_with_call_syntax(tok: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.' || c == ':')
 }
 
+/// 剥离空格包围的短 UI 按钮/键帽方括号标注（如 `Click [Save] to keep...` 中的 `[Save]`），避免短句超 5% 符号阈值，同时保留数组下标 `arr[i]` 与 JSON `[{"i":0}]`。
+fn strip_ui_bracket_labels(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.char_indices().peekable();
+    let mut prev_space_or_start = true;
+    while let Some((idx, ch)) = chars.next() {
+        if ch == '[' && prev_space_or_start {
+            if let Some(close_rel) = text[idx + 1..].find(']') {
+                let inner = &text[idx + 1..idx + 1 + close_rel];
+                let after_idx = idx + 1 + close_rel + 1;
+                let after_ok = text[after_idx..]
+                    .chars()
+                    .next()
+                    .map_or(true, |c| c.is_whitespace() || matches!(c, '.' | ',' | ';' | ':' | '!' | '?'));
+                let inner_ok = !inner.is_empty()
+                    && inner.len() <= 20
+                    && inner.chars().any(|c| c.is_ascii_alphabetic())
+                    && inner.chars().all(|c| c.is_ascii_alphabetic() || c == ' ' || c == '-');
+                if inner_ok && after_ok {
+                    out.push_str(inner);
+                    while let Some(&(next_i, _)) = chars.peek() {
+                        if next_i < after_idx {
+                            chars.next();
+                        } else {
+                            break;
+                        }
+                    }
+                    prev_space_or_start = false;
+                    continue;
+                }
+            }
+        }
+        out.push(ch);
+        prev_space_or_start = ch.is_whitespace();
+    }
+    out
+}
+
 /// 专用于「未翻译正文检测」的代码/SQL/命令行排除判据（独立于 PDF 折行 `en_wrap::codeish`：
-/// 采用句法结构判定而非单一符号一票否决，避免把含 `->`/`max_tokens`/`@support`/`--flag`/`render()`/`>=`/`[1][2]`/反引号
-/// 或日常英文动词（`Select an image from your library`、`let me know`、`export all your notes`）的句子误杀成代码，
-/// 同时精准排除真实代码语句、函数/宏调用、`await`、赋值语句、抛错、SQL、CLI 命令与高密度代码符号行）。
+/// 采用句法结构判定而非单一符号一票否决，避免把含 `->`/`max_tokens`/`@support`/`--flag`/`render()`/`>=`/`[1][2]`/`[Save]`/反引号
+/// 或日常英文动词（`Select an image from your library`、`let me know`、`export all your notes`、`node in the graph`、`go get some fresh air`）的句子误杀成代码，
+/// 同时精准排除真实代码语句、带访问修饰符声明、函数/宏调用、`await`、赋值语句、抛错、SQL、CLI 命令与高密度代码符号行）。
 fn looks_like_code_or_command(trimmed: &str) -> bool {
     if is_non_prose_whole_line(trimmed) {
         return true;
@@ -3421,8 +3459,12 @@ fn looks_like_code_or_command(trimmed: &str) -> bool {
         return true;
     }
 
-    // [P2-2] 先剥离学术引用编号 `[1][2]` 与菜单箭头 `->`；不把 `_` / `@` / 反引号计入 5% 整行一票否决（交由逐词技术占比判据处理）
-    let cleaned = en_wrap::strip_bracketed_markers(trimmed).replace("->", " ");
+    // [P2-2 / R2-P2-6] 先剥离学术引用编号 `[1][2]`、菜单箭头 `->`、空格包围的比较符 ` >= `/` <= ` 与 UI 按钮 `[Save]`；
+    // 不把 `_` / `@` / 反引号计入 5% 整行一票否决（交由逐词技术占比判据处理）
+    let cleaned = strip_ui_bracket_labels(&en_wrap::strip_bracketed_markers(trimmed))
+        .replace("->", " ")
+        .replace(" >= ", " ")
+        .replace(" <= ", " ");
     let nonspace = cleaned.chars().filter(|c| !c.is_whitespace()).count();
     if nonspace > 0 {
         let hard_code_syms = cleaned
@@ -3487,6 +3529,40 @@ fn looks_like_code_or_command(trimmed: &str) -> bool {
     ) {
         return true;
     }
+    // [R2-P2-6] 带访问/存储修饰符的代码声明（如 `private let msg = "..."`、`static const char *msg = "..."`、`public static void ...`）
+    if matches!(
+        first_tok,
+        "private" | "public" | "protected" | "static" | "internal" | "readonly" | "final"
+    ) && (matches!(
+        second_tok,
+        "let"
+            | "var"
+            | "const"
+            | "fn"
+            | "func"
+            | "def"
+            | "class"
+            | "struct"
+            | "enum"
+            | "interface"
+            | "type"
+            | "async"
+            | "static"
+            | "readonly"
+            | "final"
+            | "void"
+            | "int"
+            | "char"
+            | "bool"
+            | "string"
+            | "float"
+            | "double"
+    ) || trimmed.contains('=')
+        || trimmed.ends_with('{')
+        || trimmed.ends_with(';'))
+    {
+        return true;
+    }
     // 有英文歧义的声明/跳转关键字：必须具备代码句法特征，避免误杀折行小写英文续句
     if matches!(first_tok, "const" | "var")
         && (trimmed.contains('=') || trimmed.contains(':') || tokens.len() <= 5)
@@ -3526,6 +3602,9 @@ fn looks_like_code_or_command(trimmed: &str) -> bool {
     if first_tok == "return"
         && (trimmed.ends_with(';')
             || tokens.len() <= 3
+            || second_tok.starts_with('"')
+            || second_tok.starts_with('\'')
+            || second_tok.starts_with('`')
             || trimmed.contains('(')
             || trimmed.contains('=')
             || trimmed.contains('{')
@@ -3643,15 +3722,10 @@ fn looks_like_code_or_command(trimmed: &str) -> bool {
         "git"
             | "npm"
             | "pnpm"
-            | "yarn"
             | "npx"
-            | "cargo"
             | "rustc"
             | "docker"
             | "kubectl"
-            | "helm"
-            | "brew"
-            | "curl"
             | "wget"
             | "ssh"
             | "scp"
@@ -3672,9 +3746,7 @@ fn looks_like_code_or_command(trimmed: &str) -> bool {
             | "python3"
             | "pip"
             | "pip3"
-            | "node"
             | "deno"
-            | "bun"
             | "swiftc"
             | "cmake"
             | "xcodebuild"
@@ -3714,7 +3786,112 @@ fn looks_like_code_or_command(trimmed: &str) -> bool {
                 || has_cli_arg
         }
         "defaults" => matches!(second_tok, "read" | "write" | "delete" | "domains" | "find") || has_cli_arg,
-        "go" => matches!(second_tok, "run" | "build" | "test" | "mod" | "get" | "fmt" | "vet"),
+        "go" => match second_tok {
+            "mod" | "fmt" | "vet" => true,
+            "run" | "build" | "test" => {
+                tokens.len() <= 4
+                    || has_cli_arg
+                    || tokens.get(2).is_some_and(|t| t.starts_with('.') || t.contains('/'))
+            }
+            "get" => {
+                has_cli_arg
+                    || tokens
+                        .get(2)
+                        .is_some_and(|t| t.contains('/') || t.contains('.') || t.contains('@'))
+            }
+            _ => false,
+        },
+        "node" | "bun" => {
+            has_cli_arg
+                || second_tok.ends_with(".js")
+                || second_tok.ends_with(".mjs")
+                || second_tok.ends_with(".cjs")
+                || second_tok.ends_with(".ts")
+        }
+        "cargo" => {
+            matches!(
+                second_tok,
+                "build"
+                    | "test"
+                    | "run"
+                    | "check"
+                    | "clippy"
+                    | "fmt"
+                    | "add"
+                    | "install"
+                    | "update"
+                    | "publish"
+                    | "bench"
+                    | "doc"
+                    | "clean"
+                    | "init"
+                    | "new"
+                    | "tree"
+                    | "metadata"
+            ) || has_cli_arg
+        }
+        "brew" => {
+            matches!(
+                second_tok,
+                "install"
+                    | "uninstall"
+                    | "upgrade"
+                    | "update"
+                    | "search"
+                    | "info"
+                    | "list"
+                    | "tap"
+                    | "untap"
+                    | "doctor"
+                    | "cleanup"
+                    | "services"
+                    | "cask"
+                    | "reinstall"
+            ) || has_cli_arg
+        }
+        "yarn" => {
+            matches!(
+                second_tok,
+                "add"
+                    | "remove"
+                    | "install"
+                    | "run"
+                    | "build"
+                    | "test"
+                    | "dev"
+                    | "start"
+                    | "upgrade"
+                    | "dlx"
+                    | "workspace"
+                    | "workspaces"
+                    | "create"
+            ) || has_cli_arg
+        }
+        "curl" => {
+            has_cli_arg
+                || tokens
+                    .iter()
+                    .skip(1)
+                    .any(|t| t.starts_with("http://") || t.starts_with("https://"))
+        }
+        "helm" => {
+            matches!(
+                second_tok,
+                "install"
+                    | "upgrade"
+                    | "uninstall"
+                    | "list"
+                    | "repo"
+                    | "template"
+                    | "lint"
+                    | "package"
+                    | "status"
+                    | "rollback"
+                    | "search"
+                    | "pull"
+                    | "push"
+            ) || has_cli_arg
+        }
         "find" | "tar" | "cat" | "tail" | "head" | "sort" | "diff" | "env" => has_cli_arg,
         "make" => has_cli_arg || tokens.iter().skip(1).any(|t| t.contains('=')),
         _ => false,
@@ -3892,7 +4069,31 @@ fn is_untranslated_prose(source: &str, translated: &str, target_code: &str) -> b
             dst_hist.non_latin_foreign() >= 8
                 || looks_like_untranslated_latin_prose(dst_trimmed, dst_hist.accented_latin, target_code, false)
         }
-        "ko" | "ru" | "uk" | "ar" | "he" | "th" | "hi" | "el" => {
+        "ru" | "uk" => {
+            // [R2-P3-2 / R3-P1-1] 仅对实质西里尔正文（>=8 个西里尔字母）用 lang::detect 检出俄↔乌原样回显，
+            // 绝不绕过 URL/文件路径/Title Case 专名/单符号/单汉字的既有保护
+            let other_cyrillic = if target_code == "ru" { "uk" } else { "ru" };
+            if dst_hist.cyrillic >= 8 {
+                let detected = lang::detect(dst_trimmed);
+                if detected.confident && detected.lang.is_some_and(|l| l.code == other_cyrillic) {
+                    return true;
+                }
+            }
+            let src_t = src_hist.count_for_target(target_code);
+            let dst_t = dst_hist.count_for_target(target_code);
+            if dst_t > src_t {
+                return false;
+            }
+            if dst_t > 0 {
+                return dst_t <= 4
+                    && dst_hist.latin >= dst_t * 6
+                    && looks_like_untranslated_latin_prose(dst_trimmed, dst_hist.accented_latin, target_code, false);
+            }
+            dst_hist.han >= 6
+                || dst_hist.non_latin_foreign() >= 8
+                || looks_like_untranslated_latin_prose(dst_trimmed, dst_hist.accented_latin, target_code, false)
+        }
+        "ko" | "ar" | "he" | "th" | "hi" | "el" => {
             let src_t = src_hist.count_for_target(target_code);
             let dst_t = dst_hist.count_for_target(target_code);
             if dst_t > src_t {
@@ -7142,5 +7343,294 @@ guard let img5 = c5.makeImage(), savePNG(img5, to: enBannerZhOut) else { exit(6)
                 mixed_card_lines.len()
             );
         }
+    }
+
+    #[test]
+    fn r2_qc_code_command_and_cyrillic_echo_boundaries() {
+        // [R2-P2-6] 英文普通词起手自然句不得误判为 CLI 命令；含 `>=` / `[Save]` 短句不得超 5% 符号阈值
+        for prose in [
+            "node in the graph has three outgoing edges.",
+            "cargo ship arrived at the harbor this morning.",
+            "brew coffee slowly for a cleaner flavor.",
+            "yarn colors match the autumn collection nicely.",
+            "curl your fingers gently around the handle.",
+            "go get some fresh air after work.",
+            "Requires version >= 2.0 to continue.",
+            "Click [Save] to keep your changes.",
+            "Public beta testing starts in the next week.",
+            "Private messages are encrypted from end to end.",
+            "return the item within thirty days of purchase.",
+        ] {
+            assert!(
+                !looks_like_code_or_command(prose),
+                "[R2-P2-6] 自然语言正文不得误判为代码/命令：{prose}"
+            );
+            assert!(
+                is_untranslated_prose(prose, prose, "zh"),
+                "[R2-P2-6] 原样回显的自然语言正文必须判为未翻译：{prose}"
+            );
+        }
+
+        // [R2-P2-6] 真代码与真 CLI 仍须精确排除，绝不误报未翻译
+        for code in [
+            "private let msg = \"failed to connect to the remote server\"",
+            "static const char *msg = \"failed to connect\"",
+            "public static void main(String[] args) {",
+            "return \"failed to connect to the remote server\"",
+            "return 'not found'",
+            "node tools/mock-provider.mjs",
+            "cargo test --locked",
+            "brew install jq",
+            "yarn build --production",
+            "curl -s https://api.example.com/v1/health",
+            "go get github.com/pkg/errors",
+            "go test ./...",
+            "helm upgrade sense ./chart",
+        ] {
+            assert!(
+                looks_like_code_or_command(code),
+                "[R2-P2-6] 真实代码/命令必须判为代码：{code}"
+            );
+            assert!(
+                !is_untranslated_prose(code, code, "zh"),
+                "[R2-P2-6] 真实代码/命令原样保留不得误报未翻译：{code}"
+            );
+        }
+
+        // [R2-P3-2] 同西里尔书写系统的俄↔乌原样回显必须检出
+        let uk_prose = "Налаштування конфіденційності дозволяють керувати доступом до екрана.";
+        assert!(
+            is_untranslated_prose(uk_prose, uk_prose, "ru"),
+            "[R2-P3-2] 乌克兰语译成俄语时原样回显必须判为未翻译"
+        );
+        let ru_prose = "Настройки конфиденциальности позволяют управлять доступом к экрану.";
+        assert!(
+            is_untranslated_prose(ru_prose, ru_prose, "uk"),
+            "[R2-P3-2] 俄语译成乌克兰语时原样回显必须判为未翻译"
+        );
+        assert!(
+            !is_untranslated_prose(uk_prose, ru_prose, "ru"),
+            "[R2-P3-2] 乌克兰语已正确译成俄语时不得误报未翻译"
+        );
+        // [R3-P1-1] ru/uk 分支不得把 URL、路径、Title Case 专名、单符号、短汉字或短西里尔专名误判为未翻译
+        for safe in [
+            "https://the.new.example.com/about/this",
+            "/Users/the/new/first/file.txt",
+            "The Lord of the Rings",
+            "The New York Times",
+            "About This Mac",
+            "Sign in with Apple",
+            "Ω",
+            "2026年",
+            "Bonjour",
+            "Київ",
+        ] {
+            for target in ["ru", "uk"] {
+                assert!(
+                    !is_untranslated_prose(safe, safe, target),
+                    "[R3-P1-1] 目标语={target} 时不得把「{safe}」误判为未翻译"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn real_ocr_r2_qc_sigbus_false_kill_mixed_thai_and_small_transparent() {
+        let Some(binary) = real_sidecar() else {
+            return;
+        };
+        if Command::new("swift").arg("--version").output().map(|o| !o.status.success()).unwrap_or(true) {
+            return;
+        }
+        let page2k = temp_png("r2-page-2560x1440");
+        let page4k = temp_png("r2-page-3840x2160");
+        let multi_real = temp_png("r2-multi-1500x1400-real");
+        let mixed_zh_th = temp_png("r2-mixed-en-zh-th-2560x1440");
+        let small_trans = temp_png("r2-small-transparent-800x400-bw");
+        let gen_script = temp_png("gen-r2-qc").with_extension("swift");
+        let _g1 = TempFileGuard(page2k.clone());
+        let _g2 = TempFileGuard(page4k.clone());
+        let _g3 = TempFileGuard(multi_real.clone());
+        let _g4 = TempFileGuard(mixed_zh_th.clone());
+        let _g5 = TempFileGuard(small_trans.clone());
+        let _g6 = TempFileGuard(gen_script.clone());
+
+        let swift_gen = r#"
+import Foundation
+import CoreGraphics
+import CoreText
+import ImageIO
+import UniformTypeIdentifiers
+
+let args = CommandLine.arguments
+let out2k = args[1]
+let out4k = args[2]
+let outMulti = args[3]
+let outZhTh = args[4]
+let outSmallTrans = args[5]
+
+func makeCtx(_ w: Int, _ h: Int, transparent: Bool = false) -> CGContext {
+    let space = CGColorSpace(name: CGColorSpace.sRGB)!
+    let alpha: CGImageAlphaInfo = transparent ? .premultipliedLast : .noneSkipLast
+    let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4, space: space, bitmapInfo: alpha.rawValue | CGBitmapInfo.byteOrder32Big.rawValue)!
+    if transparent {
+        ctx.clear(CGRect(x: 0, y: 0, width: w, height: h))
+    } else {
+        ctx.setFillColor(red: 1, green: 1, blue: 1, alpha: 1)
+        ctx.fill(CGRect(x: 0, y: 0, width: w, height: h))
+    }
+    return ctx
+}
+
+func drawText(_ ctx: CGContext, _ text: String, x: CGFloat, y: CGFloat, fontName: String, size: CGFloat, r: CGFloat = 0.08, g: CGFloat = 0.08, b: CGFloat = 0.08) {
+    let font = CTFontCreateWithName(fontName as CFString, size, nil)
+    let color = CGColor(srgbRed: r, green: g, blue: b, alpha: 1)
+    let attr = NSAttributedString(string: text, attributes: [
+        NSAttributedString.Key(kCTFontAttributeName as String): font,
+        NSAttributedString.Key(kCTForegroundColorAttributeName as String): color,
+    ])
+    let line = CTLineCreateWithAttributedString(attr)
+    ctx.textPosition = CGPoint(x: x, y: y)
+    CTLineDraw(line, ctx)
+}
+
+func savePNG(_ img: CGImage, to path: String) -> Bool {
+    guard let dest = CGImageDestinationCreateWithURL(URL(fileURLWithPath: path) as CFURL, UTType.png.identifier as CFString, 1, nil) else { return false }
+    CGImageDestinationAddImage(dest, img, nil)
+    return CGImageDestinationFinalize(dest)
+}
+
+// 1) 2560×1440 页对齐图，右底放清晰文字验证 --capture 选区 (1783,885,777,555) 零 SIGBUS
+let c2k = makeCtx(2560, 1440)
+drawText(c2k, "RIGHT_BOTTOM_2K_OK: Page-aligned capture works cleanly", x: 1820, y: 260, fontName: "Helvetica", size: 22)
+guard let i2k = c2k.makeImage(), savePNG(i2k, to: out2k) else { exit(2) }
+
+// 2) 3840×2160 页对齐图，右底放清晰文字验证 --capture 小/大右底选区均零 SIGBUS
+let c4k = makeCtx(3840, 2160)
+drawText(c4k, "RIGHT_BOTTOM_4K_OK: No CoreImage SurfaceApplyPlaneBlock SIGBUS", x: 3100, y: 260, fontName: "Helvetica", size: 22)
+drawText(c4k, "LARGE_4K_RB_OK: Full right-bottom large selection passes", x: 2300, y: 600, fontName: "Helvetica", size: 24)
+guard let i4k = c4k.makeImage(), savePNG(i4k, to: out4k) else { exit(3) }
+
+// 3) [R2-P1-2] 1500×1400 多区清晰文字图：所有 9 条曾被 isLikelyGibberishRescue 误杀的真实文字必须 100% 保留
+let cMulti = makeCtx(1500, 1400)
+let realLines = [
+    "bilibili.com",
+    "1111 1111 1111",
+    "ID: 1111111111",
+    "load_all_data",
+    "Hallelujah",
+    "Oh, Hallelujah!",
+    "Ballladung",
+    "Alındı, halloldu",
+    "Adalı halı buldu",
+    "Regular heading line one for verification",
+    "Regular heading line two for verification",
+]
+for (idx, line) in realLines.enumerated() {
+    drawText(cMulti, line, x: 80, y: CGFloat(1280 - idx * 110), fontName: "Helvetica", size: 24)
+}
+guard let iMulti = cMulti.makeImage(), savePNG(iMulti, to: outMulti) else { exit(4) }
+
+// 4) [R2-P2-3] 2560×1440 上英文顶栏 + 1 行中文 + 11 行泰文 13px 卡片：不得因 1 行中文锁死丢光泰文
+let cZhTh = makeCtx(2560, 1440)
+drawText(cZhTh, "MULTILINGUAL RELEASE DASHBOARD", x: 100, y: 1320, fontName: "Helvetica-Bold", size: 28)
+drawText(cZhTh, "第一条中文摘要说明信息", x: 960, y: 820, fontName: "PingFangSC-Regular", size: 14)
+let thaiRows = [
+    "การตั้งค่าระบบและเครือข่าย",
+    "ความเป็นส่วนตัวและความปลอดภัย",
+    "การแจ้งเตือนข้อความใหม่ทั้งหมด",
+    "จัดการบัญชีผู้ใช้และรหัสผ่าน",
+    "อัปเดตซอฟต์แวร์เวอร์ชันล่าสุด",
+    "การสำรองข้อมูลและกู้คืนระบบ",
+    "ตั้งค่าภาษาและแป้นพิมพ์หลัก",
+    "ประสิทธิภาพและการใช้พลังงาน",
+    "พื้นที่จัดเก็บข้อมูลบนเครื่อง",
+    "การเชื่อมต่ออุปกรณ์เสริมภายนอก",
+    "ตรวจสอบสถานะการทำงานทั้งหมด",
+]
+for (i, t) in thaiRows.enumerated() {
+    drawText(cZhTh, t, x: 960, y: CGFloat(796 - i * 20), fontName: "Thonburi", size: 14)
+}
+guard let iZhTh = cZhTh.makeImage(), savePNG(iZhTh, to: outZhTh) else { exit(5) }
+
+// 5) [R2-P3-1] 800×400 小图透明底 PNG：同时绘制纯黑字与纯白字，必须两条全部识别
+let cTr = makeCtx(800, 400, transparent: true)
+drawText(cTr, "BLACK_ON_TRANSPARENT_SMALL", x: 60, y: 260, fontName: "Helvetica-Bold", size: 28, r: 0, g: 0, b: 0)
+drawText(cTr, "WHITE_ON_TRANSPARENT_SMALL", x: 60, y: 120, fontName: "Helvetica-Bold", size: 28, r: 1, g: 1, b: 1)
+guard let iTr = cTr.makeImage(), savePNG(iTr, to: outSmallTrans) else { exit(6) }
+"#;
+        std::fs::write(&gen_script, swift_gen).expect("写 Round 2 QC 回归图脚本");
+        let st = Command::new("swift")
+            .arg(&gen_script)
+            .arg(&page2k)
+            .arg(&page4k)
+            .arg(&multi_real)
+            .arg(&mixed_zh_th)
+            .arg(&small_trans)
+            .status()
+            .expect("执行 swift 生成 Round 2 QC 图");
+        assert!(st.success(), "生成 Round 2 QC 图失败");
+
+        // 1) [R2-P1-1] 3 组页对齐右底 --capture 选区必须全部退出码 0（绝不 SIGBUS -10）并识别出目标行
+        for (label, png, rect, needle) in [
+            ("2k_rb_small", &page2k, "1783,885,777,555", "RIGHT_BOTTOM_2K_OK"),
+            ("4k_rb_small", &page4k, "3063,1605,777,555", "RIGHT_BOTTOM_4K_OK"),
+            ("4k_rb_large", &page4k, "2239,1259,1601,901", "LARGE_4K_RB_OK"),
+        ] {
+            let out = Command::new(&binary)
+                .arg("--capture")
+                .env("SENSE_OCR_TEST_CAPTURE_PNG", png)
+                .env("SENSE_OCR_TEST_CAPTURE_RECT", rect)
+                .output()
+                .expect("运行 --capture 右底防 SIGBUS 测试");
+            assert!(
+                out.status.success(),
+                "[R2-P1-1] --capture {label} ({rect}) 不得 SIGBUS，实际 status={:?} stderr={}",
+                out.status,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                stdout.contains(needle),
+                "[R2-P1-1] --capture {label} 应识别「{needle}」，实际 stdout:\n{stdout}"
+            );
+        }
+
+        // 2) [R2-P1-2] 1500×1400 多区图上 9 条真实高置信文字不得被误删
+        let multi_lines = run_ocr(&multi_real).expect("1500×1400 多区真实文字 OCR");
+        let multi_text = joined(&multi_lines);
+        for needle in [
+            "bilibili.com",
+            "1111",
+            "load_all_data",
+            "Hallelujah",
+            "Ballladung",
+            "halloldu",
+            "buldu",
+        ] {
+            assert!(
+                multi_text.contains(needle),
+                "[R2-P1-2] 多区图不得误删真实文本「{needle}」（共 {} 行）：\n{multi_text}",
+                multi_lines.len()
+            );
+        }
+
+        // 3) [R2-P2-3] 英文顶栏 + 1 行中文 + 11 行泰文卡片：中文与泰文均须救回
+        let zh_th_lines = run_ocr(&mixed_zh_th).expect("混排中+泰卡片 OCR");
+        let zh_th_text = joined(&zh_th_lines);
+        let thai_chars = zh_th_text.chars().filter(|c| ('\u{0E00}'..='\u{0E7F}').contains(c)).count();
+        assert!(
+            zh_th_text.contains("第一条中文") && thai_chars >= 40,
+            "[R2-P2-3] 混排卡片不得因 1 行中文锁死丢光泰文（thai_chars={thai_chars}，共 {} 行）：\n{zh_th_text}",
+            zh_th_lines.len()
+        );
+
+        // 4) [R2-P3-1] 小图（800×400）透明底 PNG 黑字与白字均须识别
+        let tr_lines = run_ocr(&small_trans).expect("小图透明底黑白字 OCR");
+        let tr_text = joined(&tr_lines);
+        assert!(
+            tr_text.contains("BLACK_ON_TRANSPARENT") && tr_text.contains("WHITE_ON_TRANSPARENT"),
+            "[R2-P3-1] 小图透明底必须同时识别黑字与白字，实际：\n{tr_text}"
+        );
     }
 }

@@ -3191,4 +3191,137 @@ describe("TranslateOverlay 运行时状态机与工具条回归测试", () => {
     const smallNoticeEl = findElement(smallChromeTree, (el) => el.props["data-testid"] === "capture-notice")!;
     expect(Number(smallNoticeEl.props["data-notice-bottom"])).toBe(4);
   });
+
+  it("[R2-P2-7 / R2-P3-3] top 停靠子栏下翻时顶部错误/空结果横幅自动下移 8px 避让，且单行超矮选区 notice 不被过度夹紧或高度塌陷", async () => {
+    // 场景 A（[R2-P2-7]）：选区贴底且上方仅留出工具条高度（54px），点开矩形工具后二级属性条下翻（subbarAbove === false），
+    // 顶部 error 横幅必须下移至属性条底缘之下 >= 8px，绝不被遮挡
+    windowState.innerWidth = 640;
+    windowState.innerHeight = 320;
+    const topDockErrorView: CaptureView = {
+      generation: 10,
+      revision: 1,
+      stage: "done",
+      blocks: [],
+      error: "请求超时，请检查网络",
+      notice: null,
+      bounds: { w: 640, h: 320 },
+      image_rect: { x: 0, y: 54, w: 640, h: 256 },
+      target_lang: "zh",
+      has_image: true,
+    };
+    ipcMock.captureBlocks.mockResolvedValue(topDockErrorView);
+    renderOverlay();
+    await flush();
+    let root = renderOverlay();
+
+    // 默认未开工具：顶部 error 横幅紧贴 top=4
+    const chromeBefore = findElement(root, (el) => el.props["data-testid"] === "capture-chrome")!;
+    const chromeCompBefore = findElement(chromeBefore, (el) => typeof el.type === "function")!;
+    const chromeTreeBefore = (chromeCompBefore.type as (props: unknown) => El)(chromeCompBefore.props);
+    const errBefore = findElement(chromeTreeBefore, (el) => el.props["data-testid"] === "capture-error-banner")!;
+    expect(Number(errBefore.props["data-top-banner-offset"])).toBe(4);
+
+    // 点开矩形批注工具：spaceAboveBar=8 < subbarNeedSpace=37 → subbarAbove=false 下翻侵入图内顶边
+    (findToolbarProps(root)!.onSelectTool as (tool: "rect") => void)("rect");
+    root = renderOverlay();
+    expect(findToolbarProps(root)!.subbarAbove).toBe(false);
+    const chromeAfter = findElement(root, (el) => el.props["data-testid"] === "capture-chrome")!;
+    const chromeCompAfter = findElement(chromeAfter, (el) => typeof el.type === "function")!;
+    const chromeTreeAfter = (chromeCompAfter.type as (props: unknown) => El)(chromeCompAfter.props);
+    const errAfter = findElement(chromeTreeAfter, (el) => el.props["data-testid"] === "capture-error-banner")!;
+    const toolbarAnchor = findElement(root, (el) => el.props["data-testid"] === "capture-toolbar-anchor")!;
+    const toolbarTop = (toolbarAnchor.props.style as { top: number }).top;
+    // 工具条底 = toolbarTop + 40，下翻子栏底 = toolbarTop + 40 + 6 + 31 = toolbarTop + 77
+    const subbarBottomY = toolbarTop + 40 + 6 + 31;
+    const bannerTopY = topDockErrorView.image_rect!.y + Number(errAfter.props["data-top-banner-offset"]);
+    expect(bannerTopY).toBeGreaterThanOrEqual(subbarBottomY + 8);
+
+    // 场景 B（[R2-P3-3]）：单行超矮选区（stageRect.h = 24）上方借高（stageRect.y = 200），下方停靠工具条且子栏上翻
+    resetHooks();
+    setupMockGlobals();
+    windowState.innerWidth = 640;
+    windowState.innerHeight = 296;
+    const ultraShortView: CaptureView = {
+      generation: 11,
+      revision: 1,
+      stage: "done",
+      blocks: [
+        {
+          text: "单行原文",
+          x: 20,
+          y: 2,
+          w: 120,
+          h: 20,
+          line_h: 20,
+          lines: 1,
+          translated: false,
+          unchanged: false,
+        },
+      ],
+      error: null,
+      notice: "有 1 块没能译出：模型原样返回了原文",
+      bounds: { w: 640, h: 296 },
+      image_rect: { x: 0, y: 200, w: 640, h: 24 },
+      target_lang: "zh",
+      has_image: true,
+    };
+    ipcMock.captureBlocks.mockResolvedValue(ultraShortView);
+    renderOverlay();
+    await flush();
+    let shortRoot = renderOverlay();
+    (findToolbarProps(shortRoot)!.onSelectTool as (tool: "rect") => void)("rect");
+    shortRoot = renderOverlay();
+    expect(findToolbarProps(shortRoot)!.subbarAbove).toBe(true);
+    const shortChrome = findElement(shortRoot, (el) => el.props["data-testid"] === "capture-chrome")!;
+    const shortChromeStyle = shortChrome.props.style as { top: number; minHeight: number };
+    const shortChromeComp = findElement(shortChrome, (el) => typeof el.type === "function")!;
+    const shortChromeTree = (shortChromeComp.type as (props: unknown) => El)(shortChromeComp.props);
+    const shortNotice = findElement(shortChromeTree, (el) => el.props["data-testid"] === "capture-notice")!;
+    const shortToolbar = findElement(shortRoot, (el) => el.props["data-testid"] === "capture-toolbar-anchor")!;
+    const shortToolbarTop = (shortToolbar.props.style as { top: number }).top;
+    const subbarTopY = shortToolbarTop - (31 + 6);
+    const noticeBottomY = shortChromeStyle.top + shortChromeStyle.minHeight - Number(shortNotice.props["data-notice-bottom"]);
+    expect(noticeBottomY).toBeLessThanOrEqual(subbarTopY - 8);
+    expect(Number(shortNotice.props["data-notice-max-height"])).toBeGreaterThanOrEqual(48);
+
+    // 场景 C（[R3-P2-5]）：toolbarDock === "top" 时不向 notice 传递越出选区的像素 noticeMaxHeight，防止长告警上溢撞到顶部工具条
+    resetHooks();
+    setupMockGlobals();
+    windowState.innerWidth = 640;
+    windowState.innerHeight = 430;
+    const topDockNoticeView: CaptureView = {
+      generation: 12,
+      revision: 1,
+      stage: "done",
+      blocks: [
+        {
+          text: "原文行",
+          x: 20,
+          y: 20,
+          w: 180,
+          h: 22,
+          line_h: 22,
+          lines: 1,
+          translated: false,
+          unchanged: false,
+        },
+      ],
+      error: null,
+      notice: "有 3 块没能译出：模型原样返回了原文，请查看虚线标注",
+      bounds: { w: 640, h: 430 },
+      image_rect: { x: 100, y: 300, w: 300, h: 120 },
+      target_lang: "zh",
+      has_image: true,
+    };
+    ipcMock.captureBlocks.mockResolvedValue(topDockNoticeView);
+    renderOverlay();
+    await flush();
+    const topNoticeRoot = renderOverlay();
+    const topNoticeChrome = findElement(topNoticeRoot, (el) => el.props["data-testid"] === "capture-chrome")!;
+    const topNoticeComp = findElement(topNoticeChrome, (el) => typeof el.type === "function")!;
+    const topNoticeTree = (topNoticeComp.type as (props: unknown) => El)(topNoticeComp.props);
+    const topNoticeEl = findElement(topNoticeTree, (el) => el.props["data-testid"] === "capture-notice")!;
+    expect(topNoticeEl.props["data-notice-max-height"]).toBeUndefined();
+    expect((topNoticeEl.props.style as { maxHeight: string }).maxHeight).toBe("calc(100% - 12px)");
+  });
 });

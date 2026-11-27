@@ -1330,8 +1330,10 @@ export function TranslateOverlay() {
     Math.min(4, maxToolbarLeft),
     Math.min(maxToolbarLeft, stageRect.x + stageRect.w / 2 - measuredBarW / 2),
   );
-  // [P2-1] 大窗/全屏（inside-bottom）或底部工具条展开的属性子栏上翻侵入图内底边时，
-  // 把 capture-chrome 里的 notice 告警条上移到工具条/属性条顶缘之上，彻底避免遮挡。
+  // [P2-1 / R2-P2-7 / R2-P3-3]
+  // 1) inside-bottom 或 bottom 子栏上翻侵入图内底边时，把 notice 抬升至工具条/属性条顶缘之上 8px；
+  //    上限按视口总可用高度 (chromeBottom - 36) 计算并显式传递像素 noticeMaxHeight，避免单行超矮选区被错误夹紧重叠或塌陷。
+  // 2) toolbarDock === "top" 且子栏下翻（subbarAbove === false）侵入图内顶边时，对称将顶部 error/empty/nothingToReplace 横幅下移 8px。
   const chromeBottom = stageRect.y + chromeMinHeight;
   const toolbarTopEdge = hasSubbarVisible && subbarAbove ? toolbarTop - (effectiveSubbarH + 6) : toolbarTop;
   const toolbarInvadesChromeBottom =
@@ -1339,7 +1341,26 @@ export function TranslateOverlay() {
   const noticeBottomOffset = toolbarInvadesChromeBottom
     ? Math.min(
         Math.max(4, Math.ceil(chromeBottom - toolbarTopEdge) + 8),
-        Math.max(4, Math.floor(chromeMinHeight - 40)),
+        Math.max(4, Math.floor(chromeBottom - 36)),
+      )
+    : 4;
+  // [R3-P2-5] 仅当底部侵入将 capture-chrome 内部余高压到 <48px（如单行超矮选区向上借高）时才传递像素 noticeMaxHeight，
+  // 且严禁超过视口顶部余高（chromeBottom - noticeBottomOffset），其余场景保持 undefined 走 `calc(100% - ...)` 约束在选区框内
+  const interiorNoticeHeadroom = Math.floor(chromeMinHeight - noticeBottomOffset - 8);
+  const availableViewportHeadroom = Math.max(0, Math.floor(chromeBottom - noticeBottomOffset));
+  const noticeMaxHeight =
+    toolbarInvadesChromeBottom && interiorNoticeHeadroom < 48
+      ? Math.min(availableViewportHeadroom, Math.max(24, availableViewportHeadroom - 8))
+      : undefined;
+
+  const toolbarBottomEdge =
+    hasSubbarVisible && !subbarAbove ? toolbarTop + effectiveBarH + 6 + effectiveSubbarH : toolbarTop + effectiveBarH;
+  const toolbarInvadesChromeTop =
+    showToolbar && toolbarDock === "top" && toolbarBottomEdge > stageRect.y;
+  const topBannerOffset = toolbarInvadesChromeTop
+    ? Math.min(
+        Math.max(4, Math.ceil(toolbarBottomEdge - stageRect.y) + 8),
+        Math.max(4, Math.floor(chromeMinHeight - 28)),
       )
     : 4;
 
@@ -2016,6 +2037,8 @@ export function TranslateOverlay() {
             hideTranslation={showOriginal}
             hideFloatingEsc={showToolbar}
             noticeBottomOffset={noticeBottomOffset}
+            noticeMaxHeight={noticeMaxHeight}
+            topBannerOffset={topBannerOffset}
           />
         </div>
       </OverlayBoundary>
@@ -2173,6 +2196,8 @@ export function OverlayChrome({
   hideTranslation = false,
   hideFloatingEsc = false,
   noticeBottomOffset = 4,
+  noticeMaxHeight,
+  topBannerOffset = 4,
 }: {
   blocks: OverlayBlock[] | null;
   error: string | null;
@@ -2182,16 +2207,22 @@ export function OverlayChrome({
   hideTranslation?: boolean;
   hideFloatingEsc?: boolean;
   noticeBottomOffset?: number;
+  noticeMaxHeight?: number;
+  topBannerOffset?: number;
 }) {
   const nothingToReplace = stage === "done" && isNothingToReplace(blocks);
   const statusText = stage === "ocr" ? "识别中… · Esc 取消" : stage === "translating" && !error ? "翻译中… · Esc 取消" : null;
+  const topOffset = topBannerOffset ?? 4;
 
   return (
     <>
       {statusText && (
         <div
           role="status"
-          className="pointer-events-none absolute left-2 top-2 z-10 whitespace-nowrap rounded-full bg-[rgba(14,14,18,0.9)] px-3 py-1 text-[12px] text-[#f6f3ed]"
+          data-testid="capture-status-pill"
+          data-status-top={Math.max(8, topOffset)}
+          className="pointer-events-none absolute left-2 z-10 whitespace-nowrap rounded-full bg-[rgba(14,14,18,0.9)] px-3 py-1 text-[12px] text-[#f6f3ed]"
+          style={{ top: Math.max(8, topOffset) }}
         >
           {statusText}
         </div>
@@ -2200,8 +2231,11 @@ export function OverlayChrome({
       {nothingToReplace && !error && !hideTranslation && (
         <div
           role="status"
+          data-testid="capture-nothing-to-replace"
           data-hit-rect="true"
-          className="pointer-events-auto absolute inset-x-1 top-1 z-10 rounded bg-[rgba(14,14,18,0.95)] px-2.5 py-1.5 text-[12.5px] leading-snug text-[#f6f3ed]"
+          data-top-banner-offset={topOffset}
+          className="pointer-events-auto absolute inset-x-1 z-10 rounded bg-[rgba(14,14,18,0.95)] px-2.5 py-1.5 text-[12.5px] leading-snug text-[#f6f3ed]"
+          style={{ top: topOffset }}
         >
           译文和原文一样，没有要替换的内容。点击关闭按钮或 Esc 退出。
         </div>
@@ -2210,8 +2244,11 @@ export function OverlayChrome({
       {stage === "done" && blocks !== null && blocks.length === 0 && !error && (
         <div
           role="status"
+          data-testid="capture-empty-banner"
           data-hit-rect="true"
-          className="pointer-events-auto absolute inset-x-1 top-1 z-10 rounded bg-[rgba(14,14,18,0.95)] px-2.5 py-1.5 text-[12.5px] leading-snug text-[#f6f3ed]"
+          data-top-banner-offset={topOffset}
+          className="pointer-events-auto absolute inset-x-1 z-10 rounded bg-[rgba(14,14,18,0.95)] px-2.5 py-1.5 text-[12.5px] leading-snug text-[#f6f3ed]"
+          style={{ top: topOffset }}
         >
           没识别到文字，仍可在工具条里标注或保存原图 · Esc 关闭
         </div>
@@ -2220,8 +2257,14 @@ export function OverlayChrome({
       {error && (
         <div
           role="alert"
+          data-testid="capture-error-banner"
           data-hit-rect="true"
-          className="pointer-events-auto absolute inset-x-1 top-1 z-10 max-h-[calc(100%-8px)] overflow-y-auto rounded border border-[rgba(255,107,74,0.6)] bg-[rgba(48,14,10,0.97)] px-2.5 py-1.5 text-[12.5px] leading-snug text-[#ffd8cc]"
+          data-top-banner-offset={topOffset}
+          className="pointer-events-auto absolute inset-x-1 z-10 overflow-y-auto rounded border border-[rgba(255,107,74,0.6)] bg-[rgba(48,14,10,0.97)] px-2.5 py-1.5 text-[12.5px] leading-snug text-[#ffd8cc]"
+          style={{
+            top: topOffset,
+            maxHeight: `calc(100% - ${topOffset + 8}px)`,
+          }}
         >
           翻译失败：{error.replace(/[。.\s]+$/, "")}。
           {blocks && blocks.length > 0 ? "下面是识别出的原文，" : ""}可在工具条切换目标语言重试，或按 Esc 关闭。
@@ -2234,10 +2277,14 @@ export function OverlayChrome({
           data-testid="capture-notice"
           data-hit-rect="true"
           data-notice-bottom={noticeBottomOffset}
+          data-notice-max-height={noticeMaxHeight}
           className="pointer-events-auto absolute inset-x-1 z-10 overflow-y-auto rounded border border-[rgba(240,180,94,0.6)] bg-[rgba(44,32,10,0.97)] px-2.5 py-1.5 text-[12.5px] leading-snug text-[#f6e3bd]"
           style={{
             bottom: noticeBottomOffset,
-            maxHeight: `calc(100% - ${noticeBottomOffset + 8}px)`,
+            maxHeight:
+              noticeMaxHeight !== undefined
+                ? `${noticeMaxHeight}px`
+                : `calc(100% - ${noticeBottomOffset + 8}px)`,
           }}
         >
           {notice}

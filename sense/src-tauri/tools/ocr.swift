@@ -50,59 +50,89 @@ func cgHasAlpha(_ cg: CGImage) -> Bool {
     }
 }
 
-/// `[P1-4]` 快速检测带 alpha 通道的 PNG（macOS 常规 RGBA 截图均为 `.last` 但实际全不透明）是否**真的存在半透明/全透明像素**。
-/// 对真实透明底 PNG 仅采样极少像素即在 <0.2ms 内检出 `true`；对全不透明 RGBA 4K/5K/6K 截图返回 `false`，避免无谓整图拷贝与 6K 超限。
+/// `[P1-4 / R2-P2-1]` 快速检测带 alpha 通道的 PNG 是否**真的存在半透明/全透明像素**。
+/// 大图（>4MP，如 6K XDR）采用 64×64（16KB）RGBA 采样上下文，避免 `CGDataProviderCopyData` 复制 81MB 整图放大峰值内存；
+/// 小/中图在 `autoreleasepool` 内直接稀疏采样四角与网格（<0.2ms），并兼容 big/little-endian 字节序。
 func cgHasTransparentPixels(_ cg: CGImage) -> Bool {
     guard cgHasAlpha(cg) else { return false }
     let w = cg.width
     let h = cg.height
     guard w > 0, h > 0 else { return false }
-    if cg.bitsPerComponent == 8 && cg.bitsPerPixel == 32,
-       let provider = cg.dataProvider,
-       let cfData = provider.data,
-       let ptr = CFDataGetBytePtr(cfData) {
-        let len = CFDataGetLength(cfData)
-        let bpr = cg.bytesPerRow
-        let alphaOffset: Int?
-        switch cg.byteOrderInfo {
-        case .orderDefault, .order32Big:
-            switch cg.alphaInfo {
-            case .first, .premultipliedFirst: alphaOffset = 0
-            case .last, .premultipliedLast: alphaOffset = 3
-            default: alphaOffset = nil
+    return autoreleasepool {
+        if w * h > 4_000_000, let space = CGColorSpace(name: CGColorSpace.sRGB) {
+            let sw = min(w, 64)
+            let sh = min(h, 64)
+            var rgbaBuf = [UInt8](repeating: 0, count: sw * sh * 4)
+            let ok = rgbaBuf.withUnsafeMutableBytes { raw -> Bool in
+                guard let ctx = CGContext(
+                    data: raw.baseAddress,
+                    width: sw,
+                    height: sh,
+                    bitsPerComponent: 8,
+                    bytesPerRow: sw * 4,
+                    space: space,
+                    bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+                ) else { return false }
+                ctx.interpolationQuality = .none
+                ctx.draw(cg, in: CGRect(x: 0, y: 0, width: sw, height: sh))
+                return true
             }
-        case .order32Little:
-            switch cg.alphaInfo {
-            case .first, .premultipliedFirst: alphaOffset = 3
-            case .last, .premultipliedLast: alphaOffset = 0
-            default: alphaOffset = nil
-            }
-        default:
-            alphaOffset = nil
-        }
-        if let aOff = alphaOffset, bpr >= w * 4, len >= (h - 1) * bpr + w * 4 {
-            // 先查四角（透明底 PNG 几乎 100% 首像素命中）
-            let corners = [(0, 0), (w - 1, 0), (0, h - 1), (w - 1, h - 1)]
-            for (cx, cy) in corners {
-                if ptr[cy * bpr + cx * 4 + aOff] < 250 { return true }
-            }
-            // 再按稀疏网格采样内部（步长使采样总量 ~4096 像素，<0.1ms）
-            let stepX = max(1, w / 64)
-            let stepY = max(1, h / 64)
-            var y = 0
-            while y < h {
-                let rowBase = y * bpr + aOff
-                var x = 0
-                while x < w {
-                    if ptr[rowBase + x * 4] < 250 { return true }
-                    x += stepX
+            if ok {
+                var idx = 3
+                while idx < rgbaBuf.count {
+                    if rgbaBuf[idx] < 250 { return true }
+                    idx += 4
                 }
-                y += stepY
+                return false
             }
-            return false
         }
+        if cg.bitsPerComponent == 8 && cg.bitsPerPixel == 32,
+           let provider = cg.dataProvider,
+           let cfData = provider.data,
+           let ptr = CFDataGetBytePtr(cfData) {
+            let len = CFDataGetLength(cfData)
+            let bpr = cg.bytesPerRow
+            let alphaOffset: Int?
+            switch cg.byteOrderInfo {
+            case .orderDefault, .order32Big:
+                switch cg.alphaInfo {
+                case .first, .premultipliedFirst: alphaOffset = 0
+                case .last, .premultipliedLast: alphaOffset = 3
+                default: alphaOffset = nil
+                }
+            case .order32Little:
+                switch cg.alphaInfo {
+                case .first, .premultipliedFirst: alphaOffset = 3
+                case .last, .premultipliedLast: alphaOffset = 0
+                default: alphaOffset = nil
+                }
+            default:
+                alphaOffset = nil
+            }
+            if let aOff = alphaOffset, bpr >= w * 4, len >= (h - 1) * bpr + w * 4 {
+                // 先查四角（透明底 PNG 几乎 100% 首像素命中）
+                let corners = [(0, 0), (w - 1, 0), (0, h - 1), (w - 1, h - 1)]
+                for (cx, cy) in corners {
+                    if ptr[cy * bpr + cx * 4 + aOff] < 250 { return true }
+                }
+                // 再按稀疏网格采样内部（步长使采样总量 ~4096 像素，<0.1ms）
+                let stepX = max(1, w / 64)
+                let stepY = max(1, h / 64)
+                var y = 0
+                while y < h {
+                    let rowBase = y * bpr + aOff
+                    var x = 0
+                    while x < w {
+                        if ptr[rowBase + x * 4] < 250 { return true }
+                        x += stepX
+                    }
+                    y += stepY
+                }
+                return false
+            }
+        }
+        return true
     }
-    return true
 }
 
 /// 一张图的 RGB 像素（sRGB，每像素 4 字节，第 4 字节不用），第 0 行在最上面。
@@ -114,7 +144,7 @@ struct Raster {
     let height: Int
     let bytes: [UInt8]
 
-    init?(cgImage: CGImage) {
+    init?(cgImage: CGImage, hasTransparency: Bool? = nil) {
         let width = cgImage.width
         let height = cgImage.height
         // 像素数封顶：一张图要占 4 字节 × 像素数的内存，分配失败会让整个 OCR 进程崩掉。
@@ -122,7 +152,7 @@ struct Raster {
         guard width > 0, height > 0, width <= 20_000, height <= 20_000, width * height <= 40_000_000,
               let space = CGColorSpace(name: CGColorSpace.sRGB) else { return nil }
         var buffer = [UInt8](repeating: 0, count: width * height * 4)
-        let hasTransparent = cgHasTransparentPixels(cgImage)
+        let hasTransparent = hasTransparency ?? cgHasTransparentPixels(cgImage)
         let drawn = buffer.withUnsafeMutableBytes { raw -> Bool in
             guard let context = CGContext(
                 data: raw.baseAddress,
@@ -2304,6 +2334,172 @@ func runSelfTest() -> Never {
     check(farTheMerged == nil,
           "[R2-P2-1] 相距 220px 的两个孤立 'the' 不得在 k==1 下误拼，实际 \(String(describing: farTheMerged?.text))")
 
+    // [R2-P1-3] 阶段一纵带 98% 重叠抖动（行首/行尾各偏 15px 且中段 1 字 OCR 差异）绝不能留下两条重复行
+    let jitterDup = mergeRegionLines([
+        cand("The quick br0wn fox jumps over the lazy dog across the entire wide line.", x: 100, y: 200, w: 800, h: 20, conf: 0.9, margin: 48.0, owner: true),
+        cand("The quick brown fox jumps over the lazy dog across the entire wide line.", x: 115, y: 200, w: 800, h: 20, conf: 1.0, margin: 48.0, owner: false),
+    ], fullWidth: 1600, fullHeight: 1200, allowGeometricFallback: false)
+    check(jitterDup.count == 1,
+          "[R2-P1-3] 98% 重叠抖动重复行必须去重为 1 条，实际 \(jitterDup.map(\.text))")
+
+    // [R2-P1-3] 73% 重叠但因中段差异无法拼合的残留对，也必须经二次去重兜底合并为 1 条
+    let residualDup = mergeRegionLines([
+        cand("alpha beta br0wn gamma delta epsilon", x: 100, y: 240, w: 500, h: 20, conf: 0.8, margin: 48.0, owner: true),
+        cand("beta brown gamma delta epsilon zeta", x: 235, y: 240, w: 500, h: 20, conf: 0.95, margin: 48.0, owner: false),
+    ], fullWidth: 1600, fullHeight: 1200, allowGeometricFallback: false)
+    check(residualDup.count == 1,
+          "[R2-P1-3] 73% 不可拼合残留对必须经二次去重兜底为 1 条，实际 \(residualDup.map(\.text))")
+
+    // [R2-P2-4] 策略 2 中英混排相距 240px 同词不得绕过几何位置检验错拼
+    let mixedFarL = OcrCandidateLine(
+        text: "中文标题 alpha beta the",
+        normalizedBox: CGRect(x: 0.05, y: 0.5, width: 0.4, height: 0.04),
+        x: 80, y: 200, w: 600, h: 20, confidence: 0.9,
+        words: [OcrWordBox(text: "中文标题", x: 80, w: 120), OcrWordBox(text: "alpha", x: 210, w: 90), OcrWordBox(text: "beta", x: 310, w: 80), OcrWordBox(text: "the", x: 620, w: 60)]
+    )
+    let mixedFarR = OcrCandidateLine(
+        text: "the gamma delta 中文结尾",
+        normalizedBox: CGRect(x: 0.25, y: 0.5, width: 0.4, height: 0.04),
+        x: 400, y: 200, w: 600, h: 20, confidence: 0.9,
+        words: [OcrWordBox(text: "the", x: 400, w: 60), OcrWordBox(text: "gamma", x: 480, w: 90), OcrWordBox(text: "delta", x: 580, w: 90), OcrWordBox(text: "中文结尾", x: 860, w: 140)]
+    )
+    let mixedFarMerged = stitchHorizontalPair(mixedFarL, mixedFarR, fullWidth: 1600, fullHeight: 600, allowGeometricFallback: false)
+    check(mixedFarMerged == nil,
+          "[R2-P2-4] 策略 2 不得错拼相距 >200px 的混排同词，实际 \(String(describing: mixedFarMerged?.text))")
+
+    // [R2-P2-4] 策略 3 含空格 CJK 跨 seamX 重叠词框必须走字符比例切分且不得输出重叠双词框
+    let spacedCjkL = OcrCandidateLine(
+        text: "第一段 甲乙丙丁戊己庚辛壬癸",
+        normalizedBox: CGRect(x: 0.05, y: 0.5, width: 0.45, height: 0.04),
+        x: 80, y: 200, w: 700, h: 22, confidence: 0.8,
+        words: [OcrWordBox(text: "第一段", x: 80, w: 100), OcrWordBox(text: "甲乙丙丁戊己庚辛壬癸", x: 200, w: 580)]
+    )
+    let spacedCjkR = OcrCandidateLine(
+        text: "一二三四五六七八九十 结尾段",
+        normalizedBox: CGRect(x: 0.30, y: 0.5, width: 0.45, height: 0.04),
+        x: 480, y: 200, w: 700, h: 22, confidence: 0.8,
+        words: [OcrWordBox(text: "一二三四五六七八九十", x: 480, w: 580), OcrWordBox(text: "结尾段", x: 1080, w: 100)]
+    )
+    let spacedCjkMerged = stitchHorizontalPair(spacedCjkL, spacedCjkR, fullWidth: 1600, fullHeight: 600, allowGeometricFallback: true)
+    check(spacedCjkMerged != nil && spacedCjkMerged!.words.count == 1 && spacedCjkMerged!.text.count < 24,
+          "[R2-P2-4] 策略 3 含空格 CJK 跨缝不得重复重叠区或保留重叠双盒，实际 \(String(describing: spacedCjkMerged))")
+
+    // [R2-P2-5] planOcrRegions：3840×2800 与 1800×821 不切细条，3840×3600 与 1800×1800 每带纵横比严格 <= 2.2
+    let p3840x2800 = planOcrRegions(width: 3840, height: 2800, raster: nil)
+    check(p3840x2800.count == 1, "[R2-P2-5] 3840×2800 应保持 1 区（防 2.62 细条），实际 \(p3840x2800.count)")
+    let p3840x3600 = planOcrRegions(width: 3840, height: 3600, raster: nil)
+    check(p3840x3600.count == 2 && p3840x3600.allSatisfy({ Double($0.crop.w) / Double($0.crop.h) <= 2.2 }),
+          "[R2-P2-5] 3840×3600 应切 2 带且纵横比 <=2.2，实际 \(p3840x3600.map(\.crop))")
+    let p1800x821 = planOcrRegions(width: 1800, height: 821, raster: nil)
+    check(p1800x821.count == 1, "[R2-P2-5] 1800×821 应保持 1 区（防 3.80 细条），实际 \(p1800x821.count)")
+    let p1800x1200 = planOcrRegions(width: 1800, height: 1200, raster: nil)
+    check(p1800x1200.count == 1 && p1800x1200.allSatisfy({ Double($0.crop.w) / Double($0.crop.h) <= 2.2 }),
+          "[R3-P2-3] 1800×1200 不得切出 2.71 细条，实际 \(p1800x1200.map(\.crop))")
+    let p1600x1200 = planOcrRegions(width: 1600, height: 1200, raster: nil)
+    check(p1600x1200.count == 1, "[R3-P2-3] 1600×1200 不得切出 2.41 细条，实际 \(p1600x1200.map(\.crop))")
+    let p1800x1600 = planOcrRegions(width: 1800, height: 1600, raster: nil)
+    check(p1800x1600.count == 2 && p1800x1600.allSatisfy({ Double($0.crop.w) / Double($0.crop.h) <= 2.2 }),
+          "[R3-P2-3] 1800×1600 切 2 带后每带纵横比严格 <=2.2，实际 \(p1800x1600.map(\.crop))")
+
+    // [R3-P2-4] 策略 2 视觉宽度加权：100 ASCII + 12 CJK 重叠 + 100 ASCII 必须无损精确拼出全部 12 汉字
+    let ascii100L = String(repeating: "a", count: 100)
+    let cjk12 = "甲乙丙丁戊己庚辛壬癸子丑"
+    let ascii100R = String(repeating: "b", count: 100)
+    let mixWeightL = OcrCandidateLine(
+        text: ascii100L + cjk12,
+        normalizedBox: CGRect(x: 0.0, y: 0.5, width: 0.5, height: 0.04),
+        x: 0, y: 200, w: 942, h: 16, confidence: 0.9,
+        words: [OcrWordBox(text: ascii100L + cjk12, x: 0, w: 942)]
+    )
+    let mixWeightR = OcrCandidateLine(
+        text: cjk12 + ascii100R,
+        normalizedBox: CGRect(x: 0.4, y: 0.5, width: 0.5, height: 0.04),
+        x: 750, y: 200, w: 942, h: 16, confidence: 0.9,
+        words: [OcrWordBox(text: cjk12 + ascii100R, x: 750, w: 942)]
+    )
+    let mixWeightMerged = stitchHorizontalPair(mixWeightL, mixWeightR, fullWidth: 1800, fullHeight: 400, allowGeometricFallback: true)
+    check(mixWeightMerged?.text == ascii100L + cjk12 + ascii100R,
+          "[R3-P2-4] 中英混排 12 汉字精确重合不得因未加权被策略 2 误拒丢字，实际 \(String(describing: mixWeightMerged?.text.count))")
+
+    // [R3-P3-3] 补充乱码与合法词边界：4 组 Stage 1 图表伪字及带点乱码拦截，连字符标识符与 Bilibili 重复词保留
+    for extraJunk in ["dolaoaohoh.", "lahanoollhh", "dabohohnhohholhı", "badodolhalohnh", "allahbbhbb.lhlbh"] {
+        check(isLikelyGibberishRescue(extraJunk), "[R3-P3-3] 柱状图乱码必须被拒绝：\(extraJunk)")
+    }
+    for extraExtreme in ["dolaoaohoh.", "lahanoollhh", "dabohohnhohholhı", "badodolhalohnh"] {
+        check(isExtremeBarChartGibberish(extraExtreme), "[R2-P1-2] 极端柱状图乱码高置信仍须拦截：\(extraExtreme)")
+    }
+    for extraValid in ["load-all-audio", "Bilibili Bilibili", "bilibili.com", "Hallelujah", "Ballladung", "Alındı, halloldu"] {
+        check(!isLikelyGibberishRescue(extraValid) && !isExtremeBarChartGibberish(extraValid),
+              "[R3-P3-3] 合法词/标识符/品牌不得误判为乱码：\(extraValid)")
+    }
+
+    // [R2-P2-5] batchUncoveredClusters：30 条宽（2400px）窄（600px）左对齐交替行应合并为 <=10 批，不触及 24 片截断
+    let alternatingClusters = (0..<30).map { i in PixelRect(x: 80, y: 60 + i * 48, w: i % 2 == 0 ? 2400 : 600, h: 16) }
+    let altBatched = batchUncoveredClusters(alternatingClusters, maxGapY: 64, maxBatchH: 180)
+    check(altBatched.count <= 10 && altBatched.last!.bottom >= alternatingClusters.last!.bottom,
+          "[R2-P2-5] 30 条宽窄交替行应左对齐合批不丢尾部，实际 count=\(altBatched.count)")
+
+    // [R2-P1-1] materializeCaptureCrop 与 materializeCrop 紧致步长守卫：非紧致 cropping 视图必须重拷为紧致缓冲
+    if let bigSpace = CGColorSpace(name: CGColorSpace.sRGB),
+       let bigCtx = CGContext(data: nil, width: 2560, height: 1440, bitsPerComponent: 8, bytesPerRow: 2560 * 4, space: bigSpace, bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue),
+       let bigCG = bigCtx.makeImage() {
+        let subRect = CGRect(x: 1783, y: 885, width: 777, height: 555)
+        if let rawCropped = bigCG.cropping(to: subRect) {
+            check(!cgIsTightlyPacked(rawCropped), "[R2-P1-1] raw cropping 视图应识别为非紧致步长")
+            let mat = materializeCrop(rawCropped, rect: PixelRect(x: 0, y: 0, w: rawCropped.width, h: rawCropped.height), scale: 1, hasTransparency: false)
+            check(mat != nil && cgIsTightlyPacked(mat!), "[R2-P1-1] materializeCrop 对非紧致全图必须拷贝为紧致步长")
+        }
+        // [R2-P3-2] 5 列带竖框线的方形表格卡片（6 条竖分隔线 = 12 次跳变）必须识别出行谷，不被当配图过滤
+        var fiveColTable: [(PixelRect, (Int, Int, Int))] = []
+        for vx in [40, 120, 200, 280, 360, 440] {
+            fiveColTable.append((PixelRect(x: vx, y: 40, w: 1, h: 280), (60, 60, 60)))
+        }
+        for rowIdx in 0..<14 {
+            let py = 50 + rowIdx * 20
+            for px in stride(from: 50, to: 430, by: 10) {
+                fiveColTable.append((PixelRect(x: px, y: py, w: 3, h: 10), (20, 20, 20)))
+            }
+        }
+        if let tableRaster = makeImage(width: 500, height: 360, bg: (255, 255, 255), rects: fiveColTable) {
+            let tValleys = horizontalTextValleys(tableRaster, in: PixelRect(x: 40, y: 40, w: 401, h: 280))
+            check(tValleys.count >= 5, "[R2-P3-2] 5 列带竖框线方形表格应检出多道行谷，实际 \(tValleys.count)")
+        }
+
+        // [R2-P2-1] 大于 4MP（>400 万像素）透明检测路径必须区分全不透明 RGBA 与真透明 RGBA
+        if let s6k = CGColorSpace(name: CGColorSpace.sRGB),
+           let opCtx = CGContext(data: nil, width: 2200, height: 2000, bitsPerComponent: 8, bytesPerRow: 2200 * 4, space: s6k, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue),
+           let trCtx = CGContext(data: nil, width: 2200, height: 2000, bitsPerComponent: 8, bytesPerRow: 2200 * 4, space: s6k, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue) {
+            opCtx.setFillColor(red: 1, green: 1, blue: 1, alpha: 1)
+            opCtx.fill(CGRect(x: 0, y: 0, width: 2200, height: 2000))
+            trCtx.clear(CGRect(x: 0, y: 0, width: 2200, height: 2000))
+            trCtx.setFillColor(red: 0, green: 0, blue: 0, alpha: 1)
+            trCtx.fill(CGRect(x: 100, y: 100, width: 200, height: 40))
+            if let opCG = opCtx.makeImage(), let trCG = trCtx.makeImage() {
+                check(!cgHasTransparentPixels(opCG), "[R2-P2-1] >4MP 全不透明 RGBA 必须返回 false")
+                check(cgHasTransparentPixels(trCG), "[R2-P2-1] >4MP 真透明底 RGBA 必须返回 true")
+            }
+        }
+
+        let capMat = materializeCaptureCrop(bigCG, cropRect: subRect)
+        check(capMat != nil && capMat!.width == 777 && capMat!.height == 555 && cgIsTightlyPacked(capMat!),
+              "[R2-P1-1] materializeCaptureCrop 必须产出精准尺寸且紧致步长 CGImage")
+    }
+
+    // [R2-P1-1 / R2-P1-2] 补齐外部 QC Round 2 检出的 9 条真实高置信文本，全部不得误判为乱码
+    for validR2 in [
+        "bilibili.com",
+        "1111 1111 1111",
+        "ID: 1111111111",
+        "load_all_data",
+        "Hallelujah",
+        "Oh, Hallelujah!",
+        "Ballladung",
+        "Alındı, halloldu",
+        "Adalı halı buldu",
+    ] {
+        check(!isLikelyGibberishRescue(validR2), "[R2-P1-2] 真实文本/域名/编号/标识符/德土语不得误判为乱码：\(validR2)")
+    }
+
     // [R2-P2-4] batchUncoveredClusters：30 条宽松行距单行集群应合批成少量 <=240px 批次，不丢尾部短行
     let looseClusters = (0..<30).map { i in PixelRect(x: 80, y: 60 + i * 50, w: i < 24 ? 900 : 300, h: 16) }
     let batched = batchUncoveredClusters(looseClusters, maxGapY: 64, maxBatchH: 240)
@@ -3039,6 +3235,11 @@ func planOcrRegions(width: Int, height: Int, raster: Raster?) -> [OcrRegionSpec]
 
     let content = raster.map { trimMargins($0, in: full, pad: 32) } ?? full
     if content.w <= bandedOcrMaxWidth && content.h <= bandedOcrMaxHeight {
+        let trimmedArea = Double(content.w) * Double(content.h)
+        let fullArea = Double(width) * Double(height)
+        if trimmedArea >= fullArea * 0.96 {
+            return [OcrRegionSpec(crop: full, owner: full, cutsTop: false, cutsBottom: false, cutsLeft: false, cutsRight: false)]
+        }
         return [OcrRegionSpec(crop: content, owner: content, cutsTop: false, cutsBottom: false, cutsLeft: false, cutsRight: false)]
     }
 
@@ -3082,10 +3283,10 @@ func planOcrRegions(width: Int, height: Int, raster: Raster?) -> [OcrRegionSpec]
         let cx = pane.cropX
         let cw = max(1, pane.cropRight - pane.cropX)
         if cw > 1800 {
-            // [P0-1] 超宽单栏严禁切成宽高比 > 2.2 的细长全景带：常规 2K/3K/4K/5K 16:9/16:10 及宽矮选区保持单幅基线，
-            // 仅对真正超高（如 2560×5000 长截屏）按 minBandH（aspect <= 2.2）做健康纵切
+            // [P0-1 / R2-P2-5] 超宽单栏严禁切成宽高比 > 2.2 的细长全景带：
+            // 仅当 r.h >= minBandH * 2（确保每带高度 >= minBandH + overlap，纵横比严格 <= 2.2）时做健康纵切
             let minBandH = max(1200, (cw * 5) / 11)
-            if r.h < Int(Double(minBandH) * 1.6) || maxRowsPerPane == 1 {
+            if r.h < minBandH * 2 || maxRowsPerPane == 1 {
                 regions.append(OcrRegionSpec(
                     crop: PixelRect(x: cx, y: r.y, w: cw, h: r.h),
                     owner: r,
@@ -3111,7 +3312,10 @@ func planOcrRegions(width: Int, height: Int, raster: Raster?) -> [OcrRegionSpec]
             continue
         }
 
-        if r.h <= bandedOcrMaxHeight || maxRowsPerPane == 1 {
+        // [R2-P2-5 / R3-P2-3] 中宽栏（1401..1800）同样严格保证每带纵横比 <= 2.2（r.h > (targetH - overlap)*2 时才切 2 带）
+        let targetH = cw > 1400 ? max(820, (cw * 5) / 11) : 640
+        let minSplitH = cw > 1400 ? max(bandedOcrMaxHeight, (targetH - bandedOcrOverlapHalf) * 2) : bandedOcrMaxHeight
+        if r.h <= minSplitH || maxRowsPerPane == 1 {
             regions.append(OcrRegionSpec(
                 crop: PixelRect(x: cx, y: r.y, w: cw, h: r.h),
                 owner: r,
@@ -3120,8 +3324,9 @@ func planOcrRegions(width: Int, height: Int, raster: Raster?) -> [OcrRegionSpec]
             ))
             continue
         }
-        let targetH = 640
-        let rows = min(maxRowsPerPane, max(2, Int(ceil(Double(r.h) / Double(targetH)))))
+        let rows = cw > 1400
+            ? min(maxRowsPerPane, max(2, r.h / targetH))
+            : min(maxRowsPerPane, max(2, Int(ceil(Double(r.h) / Double(targetH)))))
         for row in 0..<rows {
             let ownTop = r.y + (r.h * row) / rows
             let ownBot = r.y + (r.h * (row + 1)) / rows
@@ -3134,6 +3339,15 @@ func planOcrRegions(width: Int, height: Int, raster: Raster?) -> [OcrRegionSpec]
                 cutsTop: row > 0, cutsBottom: row < rows - 1,
                 cutsLeft: pane.cutsLeft, cutsRight: pane.cutsRight
             ))
+        }
+    }
+    // [R2-P3-3] 若最终归于单区且 trimMargins 仅裁掉不足 4% 的极窄边，直接保留整图 full 零拷贝直通；
+    // 保留对 8%–15% 深色窗框/侧栏的裁边以维持 4K 细小中文的 Vision 分辨率精度
+    if regions.count == 1 && regions[0].crop != full {
+        let trimmedArea = Double(regions[0].crop.w) * Double(regions[0].crop.h)
+        let fullArea = Double(width) * Double(height)
+        if trimmedArea >= fullArea * 0.96 {
+            return [OcrRegionSpec(crop: full, owner: full, cutsTop: false, cutsBottom: false, cutsLeft: false, cutsRight: false)]
         }
     }
     return regions.isEmpty
@@ -3220,8 +3434,21 @@ func stitchHorizontalPair(
     func geometricWords() -> [OcrWordBox] {
         if left.words.isEmpty && right.words.isEmpty { return [] }
         let lw = left.words.filter { $0.x + $0.w * 0.5 < seamX }
-        let rw = right.words.filter { $0.x + $0.w * 0.5 >= seamX }
+        var rw = right.words.filter { $0.x + $0.w * 0.5 >= seamX }
+        // [R2-P2-4] 清理横跨 seamX 严重重叠的边界词框，杜绝拼接后词框重叠
+        if let lastL = lw.last, let firstR = rw.first {
+            let boxOv = (lastL.x + lastL.w) - firstR.x
+            if boxOv > maxH * 0.8 {
+                rw = rw.filter { $0.x >= lastL.x + lastL.w - maxH * 0.5 }
+            }
+        }
         return lw + rw
+    }
+    func hasStraddlingWordBoxOverlap() -> Bool {
+        let lw = left.words.filter { $0.x + $0.w * 0.5 < seamX }
+        let rw = right.words.filter { $0.x + $0.w * 0.5 >= seamX }
+        guard let lastL = lw.last, let firstR = rw.first else { return false }
+        return ((lastL.x + lastL.w) - firstR.x) > maxH * 0.8
     }
 
     // 策略 1：空格分词前后缀对齐（英文/拉丁语系，允许跳过接缝边缘最多 1 个可能被腰斩的残词）
@@ -3285,6 +3512,20 @@ func stitchHorizontalPair(
     // 策略 2：逐字符前后缀对齐（仅用于中文/日文/韩文或无空格长串，绝不绕过策略 1 对英文多词行的几何位置检验）
     let lChars = Array(left.text)
     let rChars = Array(right.text)
+    // [R3-P2-4] 按视觉宽度加权（CJK 宽字 2.0、ASCII/窄字 1.0），避免中英混排长行因等宽估算偏差误拒精确长重合或错切重叠区
+    func visualPrefix(_ chars: [Character]) -> [Double] {
+        var pref = [Double](repeating: 0.0, count: chars.count + 1)
+        for i in 0..<chars.count {
+            let w: Double = (chars[i].unicodeScalars.first?.value ?? 0) >= 0x2E80 ? 2.0 : 1.0
+            pref[i + 1] = pref[i] + w
+        }
+        return pref
+    }
+    let lVis = visualPrefix(lChars)
+    let rVis = visualPrefix(rChars)
+    let lVisTotal = max(1.0, lVis.last ?? 1.0)
+    let rVisTotal = max(1.0, rVis.last ?? 1.0)
+
     let allowCharStitch = lToks.count < 2 || rToks.count < 2 || hasChineseRun(left.text) || hasChineseRun(right.text)
     if allowCharStitch && lChars.count >= 2 && rChars.count >= 2 {
         var bestChar: (dropL: Int, dropR: Int, k: Int)?
@@ -3301,6 +3542,14 @@ func stitchHorizontalPair(
                         if effL[effL.count - k + i] != effR[i] { ok = false; break }
                     }
                     if !ok { continue }
+                    // [R2-P2-4 / R3-P2-4] 按视觉宽度加权估算重合区间中心位置，杜绝相距 200+px 同词错拼，同时保护中英混排精确长重合
+                    let lStartIdx = lChars.count - dl - k
+                    let lEndIdx = lChars.count - dl
+                    let leftCenterX = left.x + left.w * ((lVis[lStartIdx] + lVis[lEndIdx]) * 0.5 / lVisTotal)
+                    let rightCenterX = right.x + right.w * ((rVis[dr] + rVis[dr + k]) * 0.5 / rVisTotal)
+                    let baseGap = max(maxH * 5.0, min(hOv * 0.45, 160.0))
+                    let maxAllowedGap = (dl == 0 && dr == 0 && k >= 6) ? max(baseGap, hOv * 0.8) : baseGap
+                    if abs(leftCenterX - rightCenterX) > maxAllowedGap { continue }
                     if let prev = bestChar {
                         if k > prev.k || (k == prev.k && (dl + dr) < (prev.dropL + prev.dropR)) {
                             bestChar = (dl, dr, k)
@@ -3316,10 +3565,10 @@ func stitchHorizontalPair(
             let effL = lChars.dropLast(m.dropL)
             let effR = rChars.dropFirst(m.dropR + m.k)
             let mergedText = String(effL) + String(effR)
-            // [P2-1] 无空格中文整行词框不直接叠加两段重叠 280px 的单盒，改为重建精准全宽单盒
+            // [P2-1 / R2-P2-4] 无空格中文或存在跨 seamX 重叠词框时重建精准全宽单盒，避免 280px 重叠词框残留
             let nx = min(left.x, right.x)
             let nw = max(1.0, max(leftRight, rightRight) - nx)
-            let stitchedWords: [OcrWordBox] = (left.words.count <= 1 && right.words.count <= 1)
+            let stitchedWords: [OcrWordBox] = ((left.words.count <= 1 && right.words.count <= 1) || hasStraddlingWordBoxOverlap())
                 ? [OcrWordBox(text: mergedText, x: nx, w: nw)]
                 : geometricWords()
             return makeMerged(text: mergedText, words: stitchedWords)
@@ -3328,18 +3577,23 @@ func stitchHorizontalPair(
 
     // 策略 3：仅限显式水平重叠分块（allowGeometricFallback == true）且重叠宽 >= 40px 时，按重叠区中线几何拼接
     guard allowGeometricFallback, hOv >= 40.0 else { return nil }
-    // [P2-1] 仅对多词空格文本走逐词中线切分；中文/单词行（words.count <= 1）直接走下方字符比例中线切分，绝不重复整段 280px 重叠区
-    if left.words.count >= 2 && right.words.count >= 2 {
+    // [P2-1 / R2-P2-4] 仅对无 CJK 且边界词框未跨 seamX 重叠的多词空格文本走逐词中线切分；
+    // 含空格 CJK 或宽跨缝词框直接走下方视觉宽度加权中线切分，绝不重复整段 280px 重叠区
+    if left.words.count >= 2 && right.words.count >= 2
+        && !hasChineseRun(left.text) && !hasChineseRun(right.text)
+        && !hasStraddlingWordBoxOverlap() {
         let mergedWords = geometricWords()
         if !mergedWords.isEmpty {
             let mergedText = mergedWords.map(\.text).joined(separator: " ")
             return makeMerged(text: mergedText, words: mergedWords)
         }
     }
-    let lFrac = max(0.1, min(0.95, (seamX - left.x) / max(1.0, left.w)))
-    let rFrac = max(0.05, min(0.9, (seamX - right.x) / max(1.0, right.w)))
-    let lCut = max(1, min(lChars.count, Int((Double(lChars.count) * lFrac).rounded())))
-    let rCut = max(0, min(rChars.count, Int((Double(rChars.count) * rFrac).rounded())))
+    let lTargetVis = max(0.1, min(0.95, (seamX - left.x) / max(1.0, left.w))) * lVisTotal
+    let rTargetVis = max(0.05, min(0.9, (seamX - right.x) / max(1.0, right.w))) * rVisTotal
+    var lCut = 1
+    while lCut < lChars.count && lVis[lCut] < lTargetVis { lCut += 1 }
+    var rCut = 0
+    while rCut < rChars.count && rVis[rCut] < rTargetVis { rCut += 1 }
     let mergedText = String(lChars.prefix(lCut)) + String(rChars.dropFirst(rCut))
     guard !mergedText.trimmingCharacters(in: .whitespaces).isEmpty else { return nil }
     let nx = min(left.x, right.x)
@@ -3398,12 +3652,13 @@ func stitchHorizontalLines(
     return working
 }
 
-/// 判断两条同视觉行候选框是否为「互不包含的交错跨缝续段」（一方在左侧伸出 >12px、另一方在右侧伸出 >12px 且中间重叠）。
-/// 这类跨瓦片/跨带拆行片段不得在 `mergeRegionLines` 去重阶段被丢弃，而应留给 `stitchHorizontalLines` 无重复拼接。
-private func isStaggeredHorizontalOverlap(_ a: OcrCandidateLine, _ b: OcrCandidateLine) -> Bool {
+/// 判断两条同视觉行候选框是否为「互不包含的交错跨缝续段」（一方在左侧伸出 >12px、另一方在右侧伸出 >12px 且中间重叠不超过上限）。
+/// `[R2-P1-3]` 增加最大水平重叠比上限（纵带合并 `<=0.75`，水平瓦片 `<=0.85`），避免同正文行跨纵带抖动 15px（98% 重叠）逃逸主去重。
+private func isStaggeredHorizontalOverlap(_ a: OcrCandidateLine, _ b: OcrCandidateLine, maxOverlapRatio: Double = 0.75) -> Bool {
     let minH = min(a.h, b.h)
     let maxH = max(a.h, b.h)
-    guard minH > 0, maxH > 0 else { return false }
+    let minW = min(a.w, b.w)
+    guard minH > 0, maxH > 0, minW > 0 else { return false }
     let vOv = min(a.y + a.h, b.y + b.h) - max(a.y, b.y)
     let aMidY = a.y + a.h * 0.5
     let bMidY = b.y + b.h * 0.5
@@ -3411,13 +3666,13 @@ private func isStaggeredHorizontalOverlap(_ a: OcrCandidateLine, _ b: OcrCandida
     let aRight = a.x + a.w
     let bRight = b.x + b.w
     let hOv = min(aRight, bRight) - max(a.x, b.x)
-    guard hOv > 0 else { return false }
+    guard hOv > 0, hOv / minW <= maxOverlapRatio else { return false }
     return (a.x < b.x - 12.0 && bRight > aRight + 12.0) || (b.x < a.x - 12.0 && aRight > bRight + 12.0)
 }
 
 /// 合并多区域识别结果：丢弃被内部切边拦腰截断的残片，优先保留远离切边、达到可靠置信档、跨度完整、精细置信高、归属本区的版本；
 /// - `[P2-4]` 若低置信完整长行（`conf >= 0.3`, 远离切边）完全覆盖已保留的高置信短片段（宽 >= 1.4× 且多 >= 3 字符），用完整长行替换短片段；
-/// - `[P1-2]` 同视觉行互不包含的交错跨缝片段保留至 `stitchHorizontalLines` 做前后缀/中线无缝拼接，绝不因重叠比例 >= 0.45 被提前吞掉行头/行尾。
+/// - `[P1-2 / R2-P1-3]` 仅对水平重叠不超过上限的互不包含交错片段保留至 `stitchHorizontalLines`，并在拼接后对未拼合且重叠 `>= 0.70` 的残留对做二次去重兜底。
 func mergeRegionLines(
     _ candidates: [RegionCandidate],
     fullWidth: Double = 0,
@@ -3440,12 +3695,13 @@ func mergeRegionLines(
         if lk != rk { return lk > rk }
         return readingOrderBefore(lhs.line, rhs.line)
     }
+    let staggerMaxRatio = allowGeometricFallback ? 0.85 : 0.75
     var kept: [OcrCandidateLine] = []
     kept.reserveCapacity(sorted.count)
     for item in sorted {
         let overlapping = kept.indices.filter { idx in
             linesOverlap(kept[idx], item.line, threshold: 0.45)
-                && !isStaggeredHorizontalOverlap(kept[idx], item.line)
+                && !isStaggeredHorizontalOverlap(kept[idx], item.line, maxOverlapRatio: staggerMaxRatio)
         }
         if overlapping.isEmpty {
             kept.append(item.line)
@@ -3466,7 +3722,23 @@ func mergeRegionLines(
             }
         }
     }
-    return stitchHorizontalLines(kept, fullWidth: fullWidth, fullHeight: fullHeight, allowGeometricFallback: allowGeometricFallback)
+    let stitched = stitchHorizontalLines(kept, fullWidth: fullWidth, fullHeight: fullHeight, allowGeometricFallback: allowGeometricFallback)
+    // [R2-P1-3] 二次去重兜底：未能拼合且重叠 >= 0.70 的残留对（如纵带抖动 + 中段 1 字差异），按强置信/宽度/精细置信择优去重
+    guard stitched.count >= 2 else { return stitched }
+    let ranked = stitched.sorted { a, b in
+        let aKey = (a.confidence >= 0.5 ? 1 : 0, Int((a.w / 8.0).rounded()), Int((a.confidence * 20.0).rounded()), a.text.count)
+        let bKey = (b.confidence >= 0.5 ? 1 : 0, Int((b.w / 8.0).rounded()), Int((b.confidence * 20.0).rounded()), b.text.count)
+        if aKey != bKey { return aKey > bKey }
+        return readingOrderBefore(a, b)
+    }
+    var finalKept: [OcrCandidateLine] = []
+    finalKept.reserveCapacity(ranked.count)
+    for line in ranked {
+        if finalKept.contains(where: { linesOverlap($0, line, threshold: 0.70) }) { continue }
+        finalKept.append(line)
+    }
+    finalKept.sort(by: readingOrderBefore)
+    return finalKept
 }
 
 /// 检测矩形内部干净的水平行间空白谷（返回每道谷的中心 y 坐标）。
@@ -3482,6 +3754,7 @@ func horizontalTextValleys(_ raster: Raster, in rect: PixelRect) -> [Int] {
     let rh = y1 - y0
     guard rw >= 28, rh >= 24 else { return [] }
 
+    let maxBlankTransitions = min(14, max(6, rw / 32))
     var isBlank = [Bool](repeating: false, count: rh)
     for dy in 0..<rh {
         let y = y0 + dy
@@ -3493,7 +3766,7 @@ func horizontalTextValleys(_ raster: Raster, in rect: PixelRect) -> [Int] {
             let cur = raster.rgb(x, y)
             if colorDistance(cur, prev) > 26 {
                 trans += 1
-                if trans > 6 { blank = false; break }
+                if trans > maxBlankTransitions { blank = false; break }
             }
             prev = cur
             x += 1
@@ -3737,26 +4010,34 @@ func findUncoveredTextClusters(_ raster: Raster, covered: [PixelRect], maxCluste
     return Array(ranked.prefix(maxClusters).map(\.rect))
 }
 
+/// 判断 `CGImage` 的每行步长是否紧密排布（非父大图的零拷贝 `cropping(to:)` 视图）。
+@inline(__always)
+func cgIsTightlyPacked(_ cg: CGImage) -> Bool {
+    let bytesPerPixel = max(1, (cg.bitsPerPixel + 7) / 8)
+    return cg.bytesPerRow <= cg.width * bytesPerPixel + 64
+}
+
 /// 安全地将 `cg` 中顶左坐标 `rect` 区域拷贝到独立紧致像素缓冲（可选整数倍放大，真实透明 PNG 统一铺中性灰底）。
-/// - `[P0-SIGBUS]` 不向 Vision / CoreImage 传递 `crop.x > 0` 的 `CGImage.cropping(to:)` 零拷贝视图（防 2K/4K 页对齐图末行步长越界 SIGBUS）；
-/// - `[P1-4]` `scale == 1` 与 `Raster` 共享 20000×20000 / 40MP 上限（完整支持 6K Pro Display XDR `6016×3384`），`scale > 1` 超出 6000 时安全降回 `scale = 1` 而非返回 `nil`；全不透明 RGBA 整图零拷贝直返。
+/// - `[P0-SIGBUS / R2-P1-1]` 不向 Vision / CoreImage 传递非紧密步长的 `CGImage.cropping(to:)` 零拷贝视图（防 2K/4K 页对齐图末行步长越界 SIGBUS）；
+/// - `[P1-4]` `scale == 1` 与 `Raster` 共享 20000×20000 / 40MP 上限（完整支持 6K Pro Display XDR `6016×3384`），`scale > 1` 超出 6000 时安全降回 `scale = 1` 而非返回 `nil`；全不透明紧致整图零拷贝直返。
 func materializeCrop(_ cg: CGImage, rect: PixelRect, scale: Int = 1, hasTransparency: Bool? = nil) -> CGImage? {
     var effScale = max(1, scale)
     let needsAlphaComposite = hasTransparency ?? cgHasTransparentPixels(cg)
+    let isTightlyPacked = cgIsTightlyPacked(cg)
     let isFull = rect.x == 0 && rect.y == 0 && rect.w == cg.width && rect.h == cg.height
-    if isFull && effScale == 1 && !needsAlphaComposite {
+    if isFull && effScale == 1 && !needsAlphaComposite && isTightlyPacked {
         return cg
     }
     if effScale > 1 && (rect.w * effScale > 6000 || rect.h * effScale > 6000) {
         effScale = 1
-        if isFull && !needsAlphaComposite { return cg }
+        if isFull && !needsAlphaComposite && isTightlyPacked { return cg }
     }
     let outW = rect.w * effScale
     let outH = rect.h * effScale
     guard outW > 0, outH > 0, outW <= 20_000, outH <= 20_000, outW * outH <= 40_000_000,
           let space = CGColorSpace(name: CGColorSpace.sRGB),
           let ctx = CGContext(
-              data: nil, width: outW, height: outH, bitsPerComponent: 8, bytesPerRow: 0, space: space,
+              data: nil, width: outW, height: outH, bitsPerComponent: 8, bytesPerRow: outW * 4, space: space,
               bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
           ) else { return nil }
     if needsAlphaComposite {
@@ -3772,6 +4053,43 @@ func materializeCrop(_ cg: CGImage, rect: PixelRect, scale: Int = 1, hasTranspar
         height: cg.height * effScale
     )
     ctx.draw(cg, in: drawRect)
+    return ctx.makeImage()
+}
+
+/// `[R2-P1-1 / R3-P3-2]` 将 `--capture` 选区（顶左像素 `CGRect`）裁剪为独立紧密排布的 `CGImage`（`bytesPerRow == w * 4`），
+/// 保留原显示器色彩空间与 alpha 供 PNG 落盘和 OCR 共用，彻底消除 2K/4K/5K 页对齐屏幕右底选区的 CoreImage `SIGBUS`。
+func materializeCaptureCrop(_ screenImage: CGImage, cropRect: CGRect) -> CGImage? {
+    guard cropRect.origin.x.isFinite, cropRect.origin.y.isFinite,
+          cropRect.size.width.isFinite, cropRect.size.height.isFinite,
+          cropRect.size.width > 0, cropRect.size.height > 0 else { return nil }
+    let x = max(0, min(screenImage.width, Int(cropRect.origin.x.rounded(.down))))
+    let y = max(0, min(screenImage.height, Int(cropRect.origin.y.rounded(.down))))
+    let x2 = max(x, min(screenImage.width, Int(cropRect.maxX.rounded(.up))))
+    let y2 = max(y, min(screenImage.height, Int(cropRect.maxY.rounded(.up))))
+    let w = x2 - x
+    let h = y2 - y
+    guard w > 0, h > 0, w <= 20_000, h <= 20_000, w * h <= 40_000_000 else { return nil }
+    let keepAlpha = cgHasAlpha(screenImage)
+    let alphaBits: UInt32 = (keepAlpha ? CGImageAlphaInfo.premultipliedLast : CGImageAlphaInfo.noneSkipLast).rawValue
+    let bitmapInfo = alphaBits | CGBitmapInfo.byteOrder32Big.rawValue
+    let preferredSpace = (screenImage.colorSpace?.model == .rgb ? screenImage.colorSpace : nil)
+        ?? CGColorSpace(name: CGColorSpace.sRGB)
+    guard let space = preferredSpace else { return nil }
+    let ctx = CGContext(
+        data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4,
+        space: space, bitmapInfo: bitmapInfo
+    ) ?? CGColorSpace(name: CGColorSpace.sRGB).flatMap {
+        CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4, space: $0, bitmapInfo: bitmapInfo)
+    }
+    guard let ctx else { return nil }
+    ctx.interpolationQuality = .none
+    let drawRect = CGRect(
+        x: -x,
+        y: -(screenImage.height - (y + h)),
+        width: screenImage.width,
+        height: screenImage.height
+    )
+    ctx.draw(screenImage, in: drawRect)
     return ctx.makeImage()
 }
 
@@ -3881,6 +4199,7 @@ private func runVisionPass(
     languages: [String],
     automatic: Bool,
     operationQueue: OperationQueue,
+    hasTransparency: Bool = false,
     cancelFlag: AtomicCancelFlag? = nil
 ) -> Result<(usable: [OcrCandidateLine], all: [OcrCandidateLine], firstError: Error?), Error> {
     let fullW = Double(cg.width)
@@ -3890,7 +4209,7 @@ private func runVisionPass(
     // 单区且等于整图：直接跑原图，保持与旧路径逐字段、逐顺序一致
     if regions.count == 1 {
         let region = regions[0]
-        guard let subCG = materializeCrop(cg, rect: region.crop, scale: 1) else {
+        guard let subCG = materializeCrop(cg, rect: region.crop, scale: 1, hasTransparency: hasTransparency) else {
             return .failure(OcrFailure(message: "子区域裁剪失败"))
         }
         final class SingleResultBox: @unchecked Sendable {
@@ -3934,7 +4253,7 @@ private func runVisionPass(
         operationQueue.addOperation {
             defer { group.leave() }
             if cancelFlag?.isCancelled == true { return }
-            guard let subCG = materializeCrop(cg, rect: region.crop, scale: 1) else { return }
+            guard let subCG = materializeCrop(cg, rect: region.crop, scale: 1, hasTransparency: hasTransparency) else { return }
             let req = makeTextRequest(languages: languages, automatic: automatic)
             let handler = VNImageRequestHandler(cgImage: subCG, options: [:])
             do {
@@ -3967,7 +4286,12 @@ private func runVisionPass(
         return .failure(collector.firstErr ?? OcrFailure(message: "多区识别无结果"))
     }
     let mergedUsable = mergeRegionLines(collector.usableCandidates, fullWidth: fullW, fullHeight: fullH).filter { line in
-        if isLikelyGibberishRescue(line.text) { return false }
+        // [R2-P1-2] 阶段一多区：低置信行（<0.85）走完整乱码过滤；高置信行（>=0.85）仅拦截极端柱状图伪字（如 >=90% 竖笔字母且 <=6 种字母的 10+ 串或 4 连同字），绝不误杀真实正文
+        if line.confidence < 0.85 {
+            if isLikelyGibberishRescue(line.text) { return false }
+        } else if isExtremeBarChartGibberish(line.text) {
+            return false
+        }
         let trimmed = line.text.trimmingCharacters(in: .whitespacesAndNewlines)
         // [P1-1] 仅过滤纯标点/圆点杂点（如角标 `•`），绝不误删独立 1–2 位数字行（如 `1`/`42`/`$9`/`8%`）
         if trimmed.count <= 2 && letterCounts(trimmed).all == 0 && !trimmed.contains(where: \.isNumber) { return false }
@@ -4017,12 +4341,25 @@ func isLikelyGibberishRescue(_ text: String) -> Bool {
         "lbd", "lbh", "ldb", "lhb", "lhl", "bhh", "dhh", "bbh", "bho", "hhb",
     ]
 
+    func isBareDomainOrFile(_ raw: String) -> Bool {
+        let stripped = raw.trimmingCharacters(in: CharacterSet.punctuationCharacters)
+        guard let dotIdx = stripped.lastIndex(of: ".") else { return false }
+        let left = stripped[..<dotIdx]
+        let right = stripped[stripped.index(after: dotIdx)...]
+        guard !left.isEmpty, (2...6).contains(right.count),
+              left.last?.isLetter == true,
+              right.allSatisfy({ $0.isASCII && $0.isLetter }) else { return false }
+        let folded = String(stripped.lowercased().map(foldBarLetter))
+        return !hasBarChartGibberishCluster(folded)
+    }
+
     func isGibberishWord(_ raw: String) -> Bool {
         let low = raw.lowercased()
         if low.hasPrefix("http://") || low.hasPrefix("https://") || low.hasPrefix("www.") || isHexColor(low) {
             return false
         }
-        // 含数字的代码/版本/十六进制词不按柱状图乱码拦截
+        // [R2-P1-2 / R3-P3-3] 豁免裸域名/文件名（如 `bilibili.com`）、代码/路径标识符（`_`/`-`/`/`）与含数字词
+        if raw.contains("_") || raw.contains("-") || raw.contains("/") || isBareDomainOrFile(raw) { return false }
         if raw.contains(where: \.isNumber) { return false }
         let letters = raw.unicodeScalars.filter { CharacterSet.letters.contains($0) }
         let n = letters.count
@@ -4032,7 +4369,7 @@ func isLikelyGibberishRescue(_ text: String) -> Bool {
         let lowerLetters = Array(pure.lowercased()).map(foldBarLetter)
         let barAlpha = lowerLetters.filter { "abdhloui".contains($0) }.count
 
-        // 规则 1：4+ 个连续相同字母必为非自然词（`llll`/`oooo`）；3 个连续相同字母仅当字符属柱图竖笔 `bhlod` 且整词 >= 75% 属柱图字母集时拦截（放行德语 `Bestellliste`/`Schifffahrt`）
+        // 规则 1：4+ 个连续相同字母必为非自然词（`llll`/`oooo`）；3 个连续相同字母须同时属柱图竖笔 `bhlod` 且整词 >= 85% 属柱图字母集（放行德语 `Bestellliste`/`Schifffahrt`/`Ballladung`）
         var run = 1
         var maxRun = 1
         var maxRunChar: Character = lowerLetters[0]
@@ -4048,15 +4385,23 @@ func isLikelyGibberishRescue(_ text: String) -> Bool {
             }
         }
         if maxRun >= 4 { return true }
-        if maxRun == 3 && "bhlod".contains(maxRunChar) && barAlpha * 4 >= n * 3 {
+        if maxRun == 3 && "bhlod".contains(maxRunChar) && barAlpha * 20 >= n * 17 {
             return true
         }
 
         var freq: [Character: Int] = [:]
         for ch in lowerLetters { freq[ch, default: 0] += 1 }
-        // 规则 2：10+ 字母低熵单串（<=6 种字母），且 >=80% 字母落入 Vision 竖条柱状图幻觉字母集 `{a,b,d,h,l,o,u,i}`
-        // （精准拦截 `allahbbhbb...`/`balaholhoaalohnh`/`dolohnhohahnh`/`allahabadhool`，放行 `assassinations`/`defenselessness`/`engineering`/`documentation`）
-        if n >= 10 && freq.count <= 6 && barAlpha * 5 >= n * 4 {
+        // 规则 2：低熵竖条柱状图幻觉单串：
+        // - 10+ 字母、<=5 种字母且 >=90% 属 `{a,b,d,h,l,o,u,i}`（拦截 `dolaoaohoh.`/`lahanoollhh`，放行 `Hallelujah` 80%/6种）；
+        // - 或 12+ 字母、<=6 种字母且 >=84% 属 `{a,b,d,h,l,o,u,i}`（拦截 `balaholhoaalohnh`/`dolohnhohahnh`/`allahabadhool`）；
+        // - 或 10+ 字母、>=85% 属 `{a,b,d,h,l,o,u,i}` 且含不可能柱图辅音簇（拦截 `dabohohnhohholhı`/`badodolhalohnh`）
+        if n >= 10 && freq.count <= 5 && barAlpha * 10 >= n * 9 {
+            return true
+        }
+        if n >= 12 && freq.count <= 6 && barAlpha * 25 >= n * 21 {
+            return true
+        }
+        if n >= 10 && barAlpha * 20 >= n * 17 && hasBarChartGibberishCluster(String(lowerLetters)) {
             return true
         }
         // 规则 3：6+ 字母词仅含 <=3 种字母，且主导竖笔画字符（l/i/b/h/d）占比 >= 60%（如 `lulell`）
@@ -4081,17 +4426,20 @@ func isLikelyGibberishRescue(_ text: String) -> Bool {
     }
     let compact = trimmed.filter { !$0.isWhitespace }
     if compact.count >= 12 {
-        let barChars = compact.filter { "lIi|1!bh".contains($0) }.count
-        let distinct = Set(compact.lowercased()).count
-        if barChars * 10 >= compact.count * 7 && distinct <= 4 {
-            return true
+        // [R2-P1-2 / R3-P3-3] 豁免纯数字/编号串（`1111 1111 1111`）且不把小写 `i` 算进竖条符（放行 `Bilibili Bilibili`）
+        let digitCount = compact.filter(\.isNumber).count
+        if digitCount * 4 < compact.count {
+            let barChars = compact.filter { "lI|1!bh".contains($0) }.count
+            let distinct = Set(compact.lowercased()).count
+            if barChars * 10 >= compact.count * 7 && distinct <= 4 {
+                return true
+            }
         }
     }
-    // 规则 4：2–3 词短串须同时满足「>=85% 柱图竖条字母 + 含不可能柱图辅音簇或点无点 `ı`」（精准拦截 `dolabdh nahı`，绝不误杀 `Cloud Build`/`Upload Audio`/`Load All Audio`/`Hello Abdullah`）
+    // 规则 4：2–3 词短串须同时满足「>=85% 柱图竖条字母 + 含不可能柱图辅音簇」（精准拦截 `dolabdh nahı`，绝不因土耳其语合法字母 `ı` 误杀 `Alındı, halloldu`/`Adalı halı buldu`）
     if tokens.count <= 3 {
         let foldedLower = String(trimmed.lowercased().map(foldBarLetter))
-        let hasAlienSignal = trimmed.contains("ı") || hasBarChartGibberishCluster(foldedLower)
-        if hasAlienSignal {
+        if hasBarChartGibberishCluster(foldedLower) {
             let allLetters = Array(foldedLower).filter { ch in
                 ch.unicodeScalars.allSatisfy { CharacterSet.letters.contains($0) }
             }
@@ -4104,6 +4452,59 @@ func isLikelyGibberishRescue(_ text: String) -> Bool {
         }
     }
     return false
+}
+
+/// `[R2-P1-2]` 阶段一高置信（`confidence >= 0.85`）专用极端柱状图乱码拦截：
+/// 仅拦截极高重复度 / `>=90%` 竖条字母单串（如 `dolaoaohoh.`、`lahanoollhh`、`dabohohnhohholhı`、`badodolhalohnh`、`kullullll`），
+/// 绝不误杀正常词、域名、数字编号、下划线/连字符标识符或任何常规多词标题。
+func isExtremeBarChartGibberish(_ text: String) -> Bool {
+    let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else { return true }
+    let tokens = trimmed.split(whereSeparator: { $0.isWhitespace }).map(String.init)
+    guard tokens.count == 1 else { return false }
+    let raw = tokens[0]
+    let low = raw.lowercased()
+    if low.hasPrefix("http://") || low.hasPrefix("https://") || low.hasPrefix("www.") || raw.hasPrefix("#")
+        || raw.contains("_") || raw.contains("-") || raw.contains("/") || raw.contains(where: \.isNumber) {
+        return false
+    }
+    // 排除裸域名（`bilibili.com`）
+    let stripped = raw.trimmingCharacters(in: CharacterSet.punctuationCharacters)
+    if let dotIdx = stripped.lastIndex(of: ".") {
+        let left = stripped[..<dotIdx]
+        let right = stripped[stripped.index(after: dotIdx)...]
+        if !left.isEmpty && (2...6).contains(right.count) && left.last?.isLetter == true && right.allSatisfy({ $0.isASCII && $0.isLetter }) {
+            return false
+        }
+    }
+    for scalar in trimmed.unicodeScalars {
+        if scalar.value >= 0x0370 && CharacterSet.letters.contains(scalar) { return false }
+    }
+    let letters = raw.unicodeScalars.filter { CharacterSet.letters.contains($0) }
+    let n = letters.count
+    guard n >= 8 else { return false }
+    let pure = String(String.UnicodeScalarView(letters))
+    let lowerLetters: [Character] = Array(pure.lowercased()).map { ($0 == "ı" || $0 == "İ") ? "i" : $0 }
+    let barAlpha = lowerLetters.filter { "abdhloui".contains($0) }.count
+    var run = 1
+    var maxRun = 1
+    for i in 1..<lowerLetters.count {
+        if lowerLetters[i] == lowerLetters[i - 1] {
+            run += 1
+            if run > maxRun { maxRun = run }
+        } else {
+            run = 1
+        }
+    }
+    if maxRun >= 4 { return true }
+    let distinct = Set(lowerLetters).count
+    if n >= 10 && distinct <= 6 && barAlpha * 10 >= n * 9 { return true }
+    let foldedStr = String(lowerLetters)
+    let extremeClusters = [
+        "bdh", "bhb", "dlb", "hbh", "hbl", "hdb", "hdh", "hlb", "hlh", "hnh",
+        "lbd", "lbh", "ldb", "lhb", "lhl", "bhh", "dhh", "bbh", "bho", "hhb",
+    ]
+    return n >= 10 && barAlpha * 20 >= n * 17 && extremeClusters.contains { foldedStr.contains($0) }
 }
 
 /// `[P2-4]` 将垂直相邻且水平范围重叠的宽松行距未覆盖集群合批为 `<= maxBatchH` 的批次，
@@ -4124,8 +4525,9 @@ func batchUncoveredClusters(_ clusters: [PixelRect], maxGapY: Int = 64, maxBatch
             let newTop = min(b.y, c.y)
             let newBot = max(b.bottom, c.bottom)
             guard newBot - newTop <= maxBatchH else { continue }
-            // 不把窄簇（<=1800）和超宽簇（>1800）混批，以免强行触发水平瓦片切分
-            guard (b.w > 1800) == (c.w > 1800) else { continue }
+            // [R2-P2-5] 宽窄混批仅在左缘对齐（<=80px）时放行，既允许超宽段落吸收段末短行防 24 片截断，又不把全宽顶栏与远端侧栏卡片错并
+            let crossWideNarrow = (b.w > 1800) != (c.w > 1800)
+            if crossWideNarrow && abs(b.x - c.x) > 80 { continue }
             let hOv = min(b.right, c.right) - max(b.x, c.x)
             let minW = min(b.w, c.w)
             guard hOv > 0 && (hOv * 4 >= minW || abs(b.x - c.x) <= 80) else { continue }
@@ -4180,7 +4582,8 @@ private func recognizeRescueSlice(
     automatic: Bool,
     fullW: Double,
     fullH: Double,
-    operationQueue: OperationQueue
+    operationQueue: OperationQueue,
+    hasTransparency: Bool = false
 ) -> [OcrCandidateLine] {
     guard let crop = raster.clip(PixelRect(
         x: slice.x - 28, y: slice.y - 18,
@@ -4189,7 +4592,7 @@ private func recognizeRescueSlice(
 
     func runSingleCrop(_ rect: PixelRect, allowUpscale: Bool) -> [OcrCandidateLine] {
         let scale = (allowUpscale && rect.h < 280 && rect.w <= 2800) ? 2 : 1
-        guard let inputCG = materializeCrop(cg, rect: rect, scale: scale) else { return [] }
+        guard let inputCG = materializeCrop(cg, rect: rect, scale: scale, hasTransparency: hasTransparency) else { return [] }
         let req = makeTextRequest(languages: languages, automatic: automatic)
         let handler = VNImageRequestHandler(cgImage: inputCG, options: [:])
         guard (try? handler.perform([req])) != nil else { return [] }
@@ -4247,7 +4650,7 @@ private func recognizeRescueSlice(
         operationQueue.addOperation {
             defer { group.leave() }
             let scale = (tile.crop.h < 280 && tile.crop.w <= 1800) ? 2 : 1
-            guard let inputCG = materializeCrop(cg, rect: tile.crop, scale: scale) else { return }
+            guard let inputCG = materializeCrop(cg, rect: tile.crop, scale: scale, hasTransparency: hasTransparency) else { return }
             let req = makeTextRequest(languages: languages, automatic: automatic)
             let handler = VNImageRequestHandler(cgImage: inputCG, options: [:])
             guard (try? handler.perform([req])) != nil else { return }
@@ -4279,8 +4682,8 @@ private func recognizeRescueSlice(
 /// 阶段二漏检补救（仅在大图且允许完整多遍时启用）：
 /// - `[P2-4]` 先将相邻宽松行距集群合批，再按水平空白谷拆成 `<= 240px` 可 2× 放大的子条；
 /// - 超宽漏检块走水平重叠瓦片并行识别 + 跨缝拼接；
-/// - `[P1-3]` 当阶段一尚未确认中文且未使用自动语言（含阶段一为空，或阶段一仅读出 1 条英文顶栏而漏掉下方全部中文正文）时，
-///   双语并行重跑补救切片并由 `chooseRecognitionChoice` 择优（同时必要时尝试 `auto: true`），绝不锁死英文删光中文；
+/// - `[P1-3 / R2-P2-2 / R2-P2-3]` 双语并行择优，并在图表零有效产出且已有充足正文时跳过无谓 `auto: true`，
+///   同时对「混排卡片中仅命中少数中文行而大部切片仍未覆盖」的情形定向补跑 `auto: true` 并合并新增外文行；
 /// - 全程过滤 `isLikelyGibberishRescue` 乱码幻觉与已有行重叠。
 private func rescueMissedLines(
     cg: CGImage,
@@ -4290,7 +4693,8 @@ private func rescueMissedLines(
     automatic: Bool,
     allowBilingualSelection: Bool,
     thirdPassAllowed: Bool,
-    startedAt: Date
+    startedAt: Date,
+    hasTransparency: Bool = false
 ) -> [OcrCandidateLine] {
     guard Date().timeIntervalSince(startedAt) < 15.0 else { return [] }
     let fullW = Double(cg.width)
@@ -4328,14 +4732,20 @@ private func rescueMissedLines(
     tileQueue.maxConcurrentOperationCount = 4
     tileQueue.qualityOfService = .userInitiated
 
-    func runAllSlices(langs: [String], auto: Bool) -> [OcrCandidateLine] {
+    struct SliceStat {
+        var rawMultiLetter: Int = 0
+        var rejectedGibberish: Int = 0
+    }
+
+    func runSlices(_ targetSlices: [PixelRect], langs: [String], auto: Bool) -> (kept: [OcrCandidateLine], stats: [SliceStat]) {
         final class SliceCollector: @unchecked Sendable {
             let lock = NSLock()
-            var lines: [OcrCandidateLine] = []
+            var perSlice: [[OcrCandidateLine]]
+            init(count: Int) { self.perSlice = Array(repeating: [], count: count) }
         }
-        let collector = SliceCollector()
+        let collector = SliceCollector(count: targetSlices.count)
         let group = DispatchGroup()
-        for slice in slices {
+        for (idx, slice) in targetSlices.enumerated() {
             if Date().timeIntervalSince(startedAt) >= 20.0 { break }
             group.enter()
             sliceQueue.addOperation {
@@ -4344,17 +4754,38 @@ private func rescueMissedLines(
                 let found = recognizeRescueSlice(
                     cg: cg, slice: slice, raster: raster,
                     languages: langs, automatic: auto,
-                    fullW: fullW, fullH: fullH, operationQueue: tileQueue
+                    fullW: fullW, fullH: fullH, operationQueue: tileQueue,
+                    hasTransparency: hasTransparency
                 )
                 collector.lock.lock()
-                collector.lines.append(contentsOf: found)
+                collector.perSlice[idx] = found
                 collector.lock.unlock()
             }
         }
         group.wait()
 
+        // [R3-P2-1 / R3-P2-2] 按切片独立统计多字母非乱码产出与乱码拒收数：
+        // - 纯数字刻度（`0`/`25`/`100`）与单字符杂点不计入 rawMultiLetter，避免图表刻度触发慢速 auto: true；
+        // - 某一张图表切片产生乱码拒收，绝不全局否决同页另一张外文/混排卡片切片的 auto: true 补救。
+        var stats = Array(repeating: SliceStat(), count: targetSlices.count)
+        var allLines: [OcrCandidateLine] = []
+        for (idx, sliceLines) in collector.perSlice.enumerated() {
+            allLines.append(contentsOf: sliceLines)
+            for line in sliceLines {
+                if existing.contains(where: { linesOverlap($0, line, threshold: 0.35) }) { continue }
+                if isAllBoxLike(line.text) { continue }
+                if isLikelyGibberishRescue(line.text) {
+                    stats[idx].rejectedGibberish += 1
+                    continue
+                }
+                if letterCounts(line.text).all >= 2 {
+                    stats[idx].rawMultiLetter += 1
+                }
+            }
+        }
+
         // 统一去重、质量过滤与防幻觉校验
-        let wrapped = collector.lines.map { RegionCandidate(line: $0, interiorMargin: 32.0, isOwner: true) }
+        let wrapped = allLines.map { RegionCandidate(line: $0, interiorMargin: 32.0, isOwner: true) }
         let deduped = mergeRegionLines(wrapped, fullWidth: fullW, fullHeight: fullH)
         var kept: [OcrCandidateLine] = []
         for line in deduped {
@@ -4367,52 +4798,119 @@ private func rescueMissedLines(
             guard strongEnough else { continue }
             kept.append(line)
         }
-        return kept
+        return (kept, stats)
     }
+
+    func sliceNeedsAutoSupplement(_ slice: PixelRect, coveredBy lines: [OcrCandidateLine]) -> Bool {
+        let inside = lines.filter { l in
+            let cy = l.y + l.h * 0.5
+            let cx = l.x + l.w * 0.5
+            return cx >= Double(slice.x - 16) && cx <= Double(slice.right + 16)
+                && cy >= Double(slice.y - 12) && cy <= Double(slice.bottom + 12)
+        }
+        if inside.isEmpty { return true }
+        if slice.h >= 60 {
+            let coveredH = inside.reduce(0.0) { $0 + $1.h }
+            return coveredH < Double(slice.h) * 0.25
+        }
+        return false
+    }
+
+    func toPass(_ l: OcrCandidateLine) -> PassLine {
+        PassLine(text: l.text, box: l.normalizedBox, confidence: l.confidence)
+    }
+
+    var picked: [OcrCandidateLine]
+    let zhForCheck: [OcrCandidateLine]
+    let enForCheck: [OcrCandidateLine]
+    let pickedChinese: Bool
+    var combinedStats = Array(repeating: SliceStat(), count: slices.count)
 
     if allowBilingualSelection {
         // [P1-3] 阶段一未确认中文（含阶段一为空，或阶段一仅扫出英文标题/时间戳）：双语并行补救并经 chooseRecognitionChoice 择优，
         // 英文页自动选 enRes 保持零假汉字，含英文顶栏的中文卡片/宽矮页自动选 zhRes 完整找回中文
         final class DualBox: @unchecked Sendable {
-            var zh: [OcrCandidateLine] = []
-            var en: [OcrCandidateLine] = []
+            var zh: (kept: [OcrCandidateLine], stats: [SliceStat]) = ([], [])
+            var en: (kept: [OcrCandidateLine], stats: [SliceStat]) = ([], [])
         }
         let dual = DualBox()
         let dg = DispatchGroup()
         dg.enter()
         DispatchQueue.global(qos: .userInitiated).async {
             defer { dg.leave() }
-            dual.zh = runAllSlices(langs: ["zh-Hans", "en-US"], auto: false)
+            dual.zh = runSlices(slices, langs: ["zh-Hans", "en-US"], auto: false)
         }
         dg.enter()
         DispatchQueue.global(qos: .userInitiated).async {
             defer { dg.leave() }
-            dual.en = runAllSlices(langs: ["en-US", "zh-Hans"], auto: false)
+            dual.en = runSlices(slices, langs: ["en-US", "zh-Hans"], auto: false)
         }
         dg.wait()
-        let zhRes = dual.zh
-        let enRes = dual.en
-        func toPass(_ l: OcrCandidateLine) -> PassLine {
-            PassLine(text: l.text, box: l.normalizedBox, confidence: l.confidence)
+        zhForCheck = dual.zh.kept
+        enForCheck = dual.en.kept
+        for i in 0..<slices.count {
+            let zs = i < dual.zh.stats.count ? dual.zh.stats[i] : SliceStat()
+            let es = i < dual.en.stats.count ? dual.en.stats[i] : SliceStat()
+            combinedStats[i] = SliceStat(
+                rawMultiLetter: zs.rawMultiLetter + es.rawMultiLetter,
+                rejectedGibberish: zs.rejectedGibberish + es.rejectedGibberish
+            )
         }
-        let choice = chooseRecognitionChoice(chineseFirst: zhRes, englishFirst: enRes, line: toPass)
-        var picked = choice?.lines ?? enRes
+        let choice = chooseRecognitionChoice(chineseFirst: zhForCheck, englishFirst: enForCheck, line: toPass)
+        picked = choice?.lines ?? enForCheck
+        pickedChinese = choice?.pickedChinese ?? false
+    } else {
+        let single = runSlices(slices, langs: languages, auto: automatic)
+        picked = single.kept
+        zhForCheck = (languages.first == "zh-Hans") ? single.kept : []
+        enForCheck = (languages.first == "en-US") ? single.kept : []
+        pickedChinese = languages.first == "zh-Hans" && !single.kept.isEmpty
+        combinedStats = single.stats
+    }
+
+    if !automatic && thirdPassAllowed && Date().timeIntervalSince(startedAt) < 18.0 {
         let lowConfShare = picked.isEmpty
             ? 1.0
             : Double(picked.filter { $0.confidence < 0.5 }.count) / Double(picked.count)
-        let shouldTryRescueAuto = thirdPassAllowed
-            && Date().timeIntervalSince(startedAt) < 18.0
-            && (picked.isEmpty || (choice?.pickedChinese == false && lowConfShare >= 0.5))
-        if shouldTryRescueAuto {
-            let autoRes = runAllSlices(langs: ["en-US", "zh-Hans"], auto: true)
-            if hasForeignText(autoRes.map(toPass), imageHeight: fullH, tiny: false, chineseFirst: zhRes.map(toPass), englishFirst: enRes.map(toPass)) {
-                picked = autoRes
+        func sliceEligibleForAuto(_ idx: Int) -> Bool {
+            let slice = slices[idx]
+            let st = idx < combinedStats.count ? combinedStats[idx] : SliceStat()
+            if existing.count < 4 { return true }
+            if horizontalTextValleys(raster, in: slice).count >= 2 { return true }
+            return st.rawMultiLetter > 0 && st.rejectedGibberish == 0
+        }
+        if picked.isEmpty {
+            let autoTargets = slices.indices.filter(sliceEligibleForAuto).map { slices[$0] }
+            if !autoTargets.isEmpty {
+                let autoRes = runSlices(autoTargets, langs: ["en-US", "zh-Hans"], auto: true).kept
+                if hasForeignText(autoRes.map(toPass), imageHeight: fullH, tiny: false, chineseFirst: zhForCheck.map(toPass), englishFirst: enForCheck.map(toPass)) {
+                    picked = autoRes
+                }
+            }
+        } else {
+            let shouldTryLowConf = allowBilingualSelection && !pickedChinese && lowConfShare >= 0.5
+            let uncoveredAutoSlices = slices.indices.filter { idx in
+                sliceNeedsAutoSupplement(slices[idx], coveredBy: picked) && sliceEligibleForAuto(idx)
+            }.map { slices[$0] }
+            if shouldTryLowConf {
+                let autoRes = runSlices(slices, langs: ["en-US", "zh-Hans"], auto: true).kept
+                if hasForeignText(autoRes.map(toPass), imageHeight: fullH, tiny: false, chineseFirst: zhForCheck.map(toPass), englishFirst: enForCheck.map(toPass)) {
+                    picked = autoRes
+                }
+            } else if !uncoveredAutoSlices.isEmpty {
+                let autoRes = runSlices(uncoveredAutoSlices, langs: ["en-US", "zh-Hans"], auto: true).kept
+                let extra = autoRes.filter { cand in
+                    !picked.contains(where: { linesOverlap($0, cand, threshold: 0.35) })
+                }
+                if !extra.isEmpty && hasForeignText(extra.map(toPass), imageHeight: fullH, tiny: false, chineseFirst: zhForCheck.map(toPass), englishFirst: enForCheck.map(toPass)) {
+                    picked.append(contentsOf: extra)
+                    picked.sort(by: readingOrderBefore)
+                }
             }
         }
-        return picked
     }
 
-    return runAllSlices(langs: languages, auto: automatic)
+    return picked
 }
 
 func recognizeImage(_ cg: CGImage, startedAt: Date, environment: [String: String]) -> Result<[[String: Any]], OcrFailure> {
@@ -4432,18 +4930,23 @@ func recognizeImage(_ cg: CGImage, startedAt: Date, environment: [String: String
     let regions: [OcrRegionSpec]
     let firstPassStarted = Date()
 
-    // [P1-4] 若为大图且真实含透明像素，预先一次性铺中性灰合成供全部遍次共用；全不透明 RGBA 4K/5K/6K 截图零拷贝直用原 cg
+    // [R2-P1-1 / R2-P2-1 / R2-P3-1] 入口一次性检测透明像素与紧致步长：
+    // - 含真实透明像素（无论大小图）统一铺中性灰合成，确保透明底黑/白字均高对比可读；
+    // - 非紧密步长图（如外部传入 cropping 视图）先紧致拷贝防 CoreImage SIGBUS；
+    // - 全不透明紧致 RGBA（含 6K XDR）零拷贝直通，且向下游显式透传 hasTransparency: false 彻底消除重复位图拷贝。
+    let imageHasTransparency = cgHasTransparentPixels(cg)
+    let isTightlyPacked = cgIsTightlyPacked(cg)
     let workCG: CGImage
-    if needsLargePartition && cgHasTransparentPixels(cg),
-       let composited = materializeCrop(cg, rect: PixelRect(x: 0, y: 0, w: cg.width, h: cg.height), scale: 1, hasTransparency: true) {
-        workCG = composited
+    if (imageHasTransparency || !isTightlyPacked),
+       let materialized = materializeCrop(cg, rect: PixelRect(x: 0, y: 0, w: cg.width, h: cg.height), scale: 1, hasTransparency: imageHasTransparency) {
+        workCG = materialized
     } else {
         workCG = cg
     }
 
     if needsLargePartition {
         // 大图先构建一次 Raster（<15ms），供内容感知分带、漏检扫描与最终样式分析全程共用
-        let preRaster = Raster(cgImage: workCG)
+        let preRaster = Raster(cgImage: workCG, hasTransparency: false)
         state.raster = preRaster
         regions = planOcrRegions(width: workCG.width, height: workCG.height, raster: preRaster)
 
@@ -4452,7 +4955,7 @@ func recognizeImage(_ cg: CGImage, startedAt: Date, environment: [String: String
         group.enter()
         queue.async {
             defer { group.leave() }
-            switch runVisionPass(cg: workCG, regions: regions, languages: ["zh-Hans", "en-US"], automatic: false, operationQueue: visionQueue) {
+            switch runVisionPass(cg: workCG, regions: regions, languages: ["zh-Hans", "en-US"], automatic: false, operationQueue: visionQueue, hasTransparency: false) {
             case .success(let res):
                 state.lock.lock()
                 state.chineseUsable = res.usable
@@ -4468,7 +4971,7 @@ func recognizeImage(_ cg: CGImage, startedAt: Date, environment: [String: String
         group.enter()
         queue.async {
             defer { group.leave() }
-            switch runVisionPass(cg: workCG, regions: regions, languages: ["en-US", "zh-Hans"], automatic: false, operationQueue: visionQueue) {
+            switch runVisionPass(cg: workCG, regions: regions, languages: ["en-US", "zh-Hans"], automatic: false, operationQueue: visionQueue, hasTransparency: false) {
             case .success(let res):
                 state.lock.lock()
                 state.englishUsable = res.usable
@@ -4482,12 +4985,12 @@ func recognizeImage(_ cg: CGImage, startedAt: Date, environment: [String: String
         }
         group.wait()
     } else {
-        let full = PixelRect(x: 0, y: 0, w: cg.width, h: cg.height)
+        let full = PixelRect(x: 0, y: 0, w: workCG.width, h: workCG.height)
         regions = [OcrRegionSpec(crop: full, owner: full, cutsTop: false, cutsBottom: false, cutsLeft: false, cutsRight: false)]
-        let fullW = Double(cg.width)
-        let fullH = Double(cg.height)
+        let fullW = Double(workCG.width)
+        let fullH = Double(workCG.height)
         DispatchQueue.concurrentPerform(iterations: canPreflightAutomatic ? 4 : 3) { idx in
-            let localHandler = VNImageRequestHandler(cgImage: cg, options: [:])
+            let localHandler = VNImageRequestHandler(cgImage: workCG, options: [:])
             switch idx {
             case 0:
                 let req = makeTextRequest(languages: ["zh-Hans", "en-US"])
@@ -4518,7 +5021,7 @@ func recognizeImage(_ cg: CGImage, startedAt: Date, environment: [String: String
                     state.lock.unlock()
                 }
             case 2:
-                let r = Raster(cgImage: cg)
+                let r = Raster(cgImage: workCG, hasTransparency: false)
                 state.lock.lock()
                 state.raster = r
                 state.lock.unlock()
@@ -4559,7 +5062,7 @@ func recognizeImage(_ cg: CGImage, startedAt: Date, environment: [String: String
 
     var detectedRectCount = -1
     func detectTextRects() -> [CGRect] {
-        let detectHandler = VNImageRequestHandler(cgImage: cg, options: [:])
+        let detectHandler = VNImageRequestHandler(cgImage: workCG, options: [:])
         let detector = VNDetectTextRectanglesRequest()
         let rects = (try? detectHandler.perform([detector])) != nil ? (detector.results ?? []).map { $0.boundingBox } : []
         detectedRectCount = rects.count
@@ -4594,7 +5097,7 @@ func recognizeImage(_ cg: CGImage, startedAt: Date, environment: [String: String
                 let autoQueue = OperationQueue()
                 autoQueue.maxConcurrentOperationCount = 4
                 autoQueue.qualityOfService = .userInitiated
-                if case .success(let res) = runVisionPass(cg: workCG, regions: regions, languages: ["en-US", "zh-Hans"], automatic: true, operationQueue: autoQueue, cancelFlag: cancelFlag) {
+                if case .success(let res) = runVisionPass(cg: workCG, regions: regions, languages: ["en-US", "zh-Hans"], automatic: true, operationQueue: autoQueue, hasTransparency: false, cancelFlag: cancelFlag) {
                     outcome.lines = res.usable
                 }
             }) {
@@ -4625,7 +5128,8 @@ func recognizeImage(_ cg: CGImage, startedAt: Date, environment: [String: String
             automatic: usedAutomatic,
             allowBilingualSelection: allowBilingual,
             thirdPassAllowed: thirdPassAllowed,
-            startedAt: startedAt
+            startedAt: startedAt,
+            hasTransparency: false
         )
         if !rescued.isEmpty {
             rescuedCount = rescued.count
@@ -5341,7 +5845,8 @@ final class CaptureCoordinator {
 
     func complete(selection: CaptureSelection, screenImage: CGImage) {
         guard !finished else { return }
-        guard let cropped = screenImage.cropping(to: selection.cropRect) else {
+        // [R2-P1-1] 用紧致位图拷贝替代 screenImage.cropping(to:)，彻底消除 2K/4K 页对齐屏幕右底选区的 CoreImage SIGBUS
+        guard let cropped = materializeCaptureCrop(screenImage, cropRect: selection.cropRect) else {
             FileHandle.standardError.write("选区裁剪失败\n".data(using: .utf8)!)
             finished = true
             teardownWindows()
@@ -5440,7 +5945,7 @@ func runCaptureMode(environment: [String: String]) -> Never {
             screenTopLeft: screenTopLeft,
             imageWidth: cg.width,
             imageHeight: cg.height
-        ), let cropped = cg.cropping(to: sel.cropRect) else {
+        ), let cropped = materializeCaptureCrop(cg, cropRect: sel.cropRect) else {
             emitJsonLine(["event": "cancelled"])
             exit(0)
         }
