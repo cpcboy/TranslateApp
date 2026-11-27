@@ -4,6 +4,34 @@
 
 ## [Unreleased]
 
+### 修复 · 2026-11-27（外部 QC 二次复审闭环） — `--capture` 右底 `SIGBUS`、阶段一高置信防误杀、纵带重复行、6K 内存与混排补救修复
+
+**背景**
+
+- 针对外部 QC 二次复审报告（`qc_review_5bf44456_round2.md`）检出的 **3 项 P1 + 7 项 P2 + 4 项可执行 P3** 问题逐条复现并全量闭合（代码提交 `5b6384d`；分支命名与版本号 `0.1.3` 延续待用户单次授权）。
+
+**改动内容**
+
+1. **闭合 `--capture` `SIGBUS`、阶段一误杀与纵带重复行（3 项 P1）**（`sense/src-tauri/tools/ocr.swift`）：
+   - **`[R2-P1-1]` 闭合交互截屏主入口 `SIGBUS`**：新增 `materializeCaptureCrop`（保留原色彩空间与 alpha、输出 `bytesPerRow == w * 4` 紧致位图，并校验 `CGRect` 有限值与边界）替换 `CaptureCoordinator.complete` 与 `runCaptureMode` 中的 `CGImage.cropping(to:)`；`materializeCrop` 与 `recognizeImage` 入口增加 `cgIsTightlyPacked` 步长守卫；`detectTextRects` 改用 `workCG`。实测 2K/4K RGB/RGBA 右底小/大选区 **5/5 退出码 0**（原 5/5 `rc=-10`）。
+   - **`[R2-P1-2]` 消除阶段一多区误杀真实高置信正文**：`runVisionPass` 按置信度分层——低置信行（`< 0.85`）走完整 `isLikelyGibberishRescue`，高置信行（`>= 0.85`）仅拦截极端柱状图伪字 `isExtremeBarChartGibberish`；规则豁免裸域名（`2..6` ASCII 后缀且无柱图簇，如 `bilibili.com`）、含数字编号串（`1111 1111 1111`、`ID: 1111111111`）、`_`/`-`/`/` 标识符（`load_all_data`、`load-all-audio`）、德语三连字（`Ballladung`）、土耳其语 `ı`（`Alındı, halloldu`、`Adalı halı buldu`）与品牌重复词（`Bilibili Bilibili`），同时精准拦截 `dolaoaohoh.`、`lahanoollhh`、`dabohohnhohholhı`、`badodolhalohnh` 等图表幻觉。
+   - **`[R2-P1-3]` 消除阶段一纵带 98% 重叠重复行**：`isStaggeredHorizontalOverlap` 增加最大水平重叠比上限（纵带合并 `<= 0.75`、水平瓦片 `<= 0.85`），并在 `stitchHorizontalLines` 后对未拼合且重叠 `>= 0.70` 的残留对做二次去重兜底。
+2. **6K 峰值内存、图表耗时、混排补救、跨缝加权与分带纵横比收口（P2/P3）**（`sense/src-tauri/tools/ocr.swift`）：
+   - **`[R2-P2-1]` `[R2-P3-1]`**：`cgHasTransparentPixels` 对 `> 4MP` 图像改用 64×64（16KB）RGBA 采样上下文，`recognizeImage` 入口一次性判定后向 `Raster`、`runVisionPass`、`rescueMissedLines` 全程透传 `hasTransparency: false`，6K 不透明 RGBA 峰值内存由 `992 MB` 降至 **`426 MB`**（低于旧版基线 `500 MB`）；同时对 `<= 1280×820` 小图真透明 PNG 也统一铺中性灰，确保黑/白字双显（`800×400` 透明图 `1/2 → 2/2`）。
+   - **`[R2-P2-2]` `[R2-P2-3]`**：`rescueMissedLines` 改为按切片独立统计多字母非乱码产出（严格在 `letterCounts >= 2` 后计数，屏蔽图表数字刻度）与乱码拒收数，单切片图表乱码绝不全局否决同页外文卡片；统一在双语与单语补救路径下对未覆盖多行切片补跑 `auto: true` 并合并新增外文行（`EN 顶栏 + 1 行中文 + 11 行泰文` 卡片完整救回中文与全部泰文，2K 含图表页耗时压回 `0.73s`）。
+   - **`[R2-P2-4]` `[R2-P2-5]` `[R2-P3-2]` `[R2-P3-3]`**：`stitchHorizontalPair` 策略 2/3 引入 CJK `2.0` 视觉宽度加权并清理跨 `seamX` 重叠词框；`planOcrRegions` 对 `> 1800`（`r.h >= minBandH * 2`）与 `1401..1800`（`minSplitH = (targetH - 64) * 2`）全宽度严格保证每带纵横比 `<= 2.2`（`3840×2800`、`1800×1200` 保持单区不坍塌），单区裁边 `< 4%` 时零拷贝直通；`batchUncoveredClusters` 允许宽批吸收左对齐段末短行；`horizontalTextValleys` 动态放宽空行跳变上限至 `min(14, max(6, rw / 32))` 兼容 5 列带竖线表格。
+3. **代码/CLI 边界、俄↔乌回显与 `top` 停靠横幅避让**（`sense/src-tauri/src/capture.rs`、`sense/src/features/capture/TranslateOverlay.tsx`、`TranslateOverlay.runtime.test.tsx`）：
+   - **`[R2-P2-6]` `[R2-P3-2]`**：将 `node`/`cargo`/`brew`/`yarn`/`curl`/`helm`/`bun` 移入参数/子命令条件组并收紧 `go get`；剥离空格包围的 ` >= `/` <= ` 与 UI 按钮 `[Save]`；补齐访问修饰符声明（`private let`、`static const`）与无分号 `return "..."` 识别；`ru`/`uk` 分支仅对 `>= 8` 西里尔字母正文调用 `lang::detect` 检出俄↔乌原样回显（保留 URL/路径/Title Case/单符号保护；同书写系统 `zh→zh-Hant` 暂不自动按脚本拦截）。
+   - **`[R2-P2-7]` `[R2-P3-3]`**：`toolbarDock === "top"` 子栏下翻时，顶部 `error`/`empty`/`nothingToReplace`/`status` 横幅同步下移保持 8px 净间距；仅在底部侵入压窄选区余高（`< 48px`）时按视口余高传递像素 `noticeMaxHeight`（上限不越视口顶边），常规及 `top` 停靠模式维持选区内部滚动防上溢撞顶栏。
+
+**对抗 Review 与验证**
+
+- **独立对抗复核**：独立只读审查员（`26ec9cc8`）两轮逐行复核：首轮指出 `1 P1 + 5 P2 + 5 代码 P3`（`ru`/`uk` 无门槛 `lang::detect` 绕过保护、全局乱码计数误否决他片、`rawNonGibberish` 计入单字刻度、`1401..1800` `minSplitH` 仍超 `2.2`、策略 2 未加权宽字导致混排长重合被拒、`noticeMaxHeight` 在 `top` 模式上溢撞顶栏）；全部修完补测后二轮指出 2 条 7–8 种字母图表伪字边界并立即补齐，最终签发 **`APPROVED`（`P0 = 0, P1 = 0, P2 = 0`）**。
+- **验证证据**：
+  - `swiftc -O`（`arm64` / `x86_64` `macos13.0`）零警告，双架构 `--selftest ok`；`npm run typecheck`、Vitest **32 文件 / 671 用例**、`npm run build`、`cargo test --locked` **440 用例**（含新增 2 条 Round 2 QC 回归测试，覆盖 3 组 `--capture` SIGBUS、1500×1400 真实文本、混排中+泰与 800×400 透明底）全绿。
+  - 专项压测与全量 A/B 压测全过：6K RGBA 峰值 RSS `426.0 MB`（低于旧版 `499.6 MB`）；`3840×2800` `36/36`（`regions=1`）；5/5 `--capture` 右底选区 `rc=0`；17 张对抗画布 100% 通过（`large_2560x1440_with_charts` `10/10` 零乱码）；27 张既有夹具 `diffs = 0`（`11.98s → 11.83s`）。
+- **回滚方式**：代码回滚执行 `git revert 5b6384d`（及对应文档提交，无数据迁移）；本机已安装应用退出 SENSE 后执行 `rm -rf /Applications/SENSE.app && cp -R ~/cpcsoft/SENSE-app-backups/SENSE-before-ocr-missing-lines-fix.app /Applications/SENSE.app && open /Applications/SENSE.app`（或使用装前备份 `SENSE-before-r2-qc-fix.app`）。
+
 ### 修复 · 2026-11-27（外部 QC 复核闭环） — 宽屏无栏缝 OCR 退化、CoreImage SIGBUS、小图误识、跨缝丢字及原文回显/告警边界修复
 
 **背景**
