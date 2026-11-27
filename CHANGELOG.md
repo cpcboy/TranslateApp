@@ -4,6 +4,37 @@
 
 ## [Unreleased]
 
+### 修复 · 2026-11-27（外部 QC 复核闭环） — 宽屏无栏缝 OCR 退化、CoreImage SIGBUS、小图误识、跨缝丢字及原文回显/告警边界修复
+
+**背景**
+
+- 针对上一笔提交（`d0152b2`）的外部 QC 审查报告（`qc_review_5bf44456.md`，含 **1 P0 + 5 P1 + 5 P2 + 4 P3**），逐条在真机 Apple Vision、Rust 单测与真实 `WKWebView` 渲染环境下复现核实并全量修复（代码提交 `a7dbc1d`）；同时修复自测及压测中额外暴露的 CoreImage `SIGBUS`（Signal 10）与双轮独立对抗复核发现的边界问题。
+
+**改动内容**
+
+1. **OCR 宽屏无栏缝防退化、防崩溃与补救精度全面重构**（`sense/src-tauri/tools/ocr.swift`）：
+   - **`[P0-1]` `[P1-2]` 宽屏无栏缝保基线与高屏不截断**：`planOcrRegions` 对宽屏（`cw > 1800`）且无真实垂直空白栏缝的画面保留整图全宽单区基线（2K/3K/4K/5K 满宽内容召回率 100%，不产生宽矮横带触发 Vision 坍塌）；超长无栏缝宽屏按 `minBandH = max(1200, (cw * 5) / 11)` 与 `r.h / minBandH` 切分保证纵横比 `<= 2.2`，并放宽单栏最大带数上限至 `bandedOcrMaxRegions = 12`。
+   - **`[P0-SIGBUS]` `[P2-5]` 紧密位图拷贝与透明底统一处理**：新增 `cgHasTransparentPixels`（支持 `orderDefault`/`order32Big` 与 macOS `BGRA` `order32Little` 字节序，全不透明 4K/5K/6K RGBA PNG `<0.2ms` 零拷贝直通）与 `materializeCrop`（拷贝至紧密排布 `CGContext`，消除 `CGImage.cropping(to:)` 在右栏带底边裁剪触发 CoreImage `SurfaceApplyPlaneBlock` `SIGBUS` 崩溃；`scale=1` 上限支持 6K `6016×3384` / `40MP`，`2×` 放大超 `6000px` 自动优雅回退 `1×`）；透明底 PNG 统一铺中灰 `(0.5, 0.5, 0.5)`，同时保住白字与黑字识别。
+   - **`[P1-1]` `[P1-3]` `[P2-2]` `[P2-3]` `[P2-4]` `[P3-2]` `[P3-3]` 阶段二精确门控、密排补救与跨缝拼接**：
+     - 阶段二补救严格门控在 `needsLargePartition && thirdPassAllowed`（`<= 1280×820` 小图及 `SENSE_OCR_PASSES=2` 彻底零开销跳过）；细化 `isLikelyGibberishRescue` 拦截柱状图伪字幻觉同时保护 `Cloud Build`、`Bestellliste`、`#ffffff`、纯数字/价格等正常文本；多区直出仅过滤不含数字的 1–2 字符纯标点噪点。
+     - `horizontalTextValleys` 以局部相邻步跳变（`colorDistance > 26`，容忍表格竖线与渐变）区分密排多行段落（`valleys >= 2`）与连续照片，`buildRescueSlices` 按山谷切为 `<= 240px` 子片（上限 24）并在 `h < 280` 时 `2×` 放大；`recognizeImage` 开放 `allowBilingual = !usedAutomatic && !chosenIsChinese`，支持空阶段一或「英文横幅 + 漏检中文卡片」场景的阶段二双语/自动语言补救。
+     - `findVerticalGutter` 返回 `[start, end)` 精准栏缝区间并将横向重叠严格钳在栏缝内；`findUncoveredTextClusters` 活跃表退役时先验淘汰短噪点再计入 512 槽位（集群上限 48，仅 `rawClusters.count > 24` 时按 `<= 180px` 打包防超限截断）；`mergeRegionLines` 保护置信度 `>= 0.3` 完整长行与交错非包含跨缝尾段（`isStaggeredHorizontalOverlap`）；`stitchHorizontalLines` 改用严格弱序 `(x, y, text)` 并加固三策略拼接（策略 1 校验单词边界距离、策略 2 限非多词英文/CJK 并重建全宽词框、策略 3 仅双方多词框时走几何拼接而 CJK 走中点按比例切分）。
+     - 用 `OperationQueue(maxConcurrentOperationCount: 4)` 替换全局 GCD 队列 `DispatchSemaphore.wait` 杜绝线程池死锁；浅灰文字笔画阈值 `36 → 26`；修复 `trimMargins` 彩色顶栏导致左右边距误截；扩充 `--selftest` 覆盖全部新增边界逻辑。
+2. **全 22 语种原文回显检测与语法级代码/命令判据**（`sense/src-tauri/src/capture/en_wrap.rs`、`sense/src-tauri/src/capture.rs`）：
+   - **`[P1-4]`**：`ScriptHistogram` 新增 `latin` 字段；拉丁语种（`en` 及全部 11 种拉丁目标语）基于剥离技术词后的 `ordinary_tokens` 走 `lang::detect` 抓回显（若源文含 `>= 2` 非拉丁字符且译文已清零则放行，避免「中文 + 英文品牌名」译成法/德语误报）；中/日/韩等非拉丁目标语拦截「带 1–4 个残留目标语字但主体仍为英文原文」（如 `"口 A craft kit..."`、`"EGGKA 团队: A LEGO Friends..."`）绕过。
+   - **`[P1-5]` `[P3-1]`**：修复 `US$ 30` 漏判；`is_technical_token` 补齐 `@handle`、多字符短参数 `-rf`、`->`/`>=`/`<=`、`ident(`；`looks_like_code_or_command` 改为语法级判据（支持 Rust 宏 `!`、`await`、赋值 `ident = ...`、`throw`/`raise`、严格版 `let`/`import`/`export`/`return`/`from`/`SQL`/CLI 参数检查，并豁免 `[1][2]` 引用与 `Open Settings -> Privacy -> Screen Recording.` UI 面包屑、`>= 60%` 普通词占比放行含 1 个技术词的自然句）；`all-caps` 停用词拆分仅切撇号，修正 `CRÈME BRÛLÉE NOËL CAFÉ` 与 `CHECK-IN SIGN-UP PLUG-IN ADD-ON`。
+3. **覆盖层贴底悬浮工具条与错误告警条防遮挡**（`sense/src/features/capture/TranslateOverlay.tsx`、`TranslateOverlay.runtime.test.tsx`）：
+   - **`[P2-1]`**：新增 `toolbarInvadesChromeBottom` 与 `noticeBottomOffset`，当悬浮工具条停靠在截图底内侧（`inside-bottom`）或二级属性条向上展开时，自动将底部告警胶囊（`data-testid="capture-notice"`）抬升至工具条/属性条上方并保持 8px 净间距，补齐运行时回归单测。
+
+**对抗 Review 与验证**
+
+- **独立对抗复核**：由独立只读审查员（`07ebf049`）执行两轮对抗复核：首轮回报 `P0=0, P1=4, P2=4, P3=2`（`isLikelyGibberishRescue` 误杀正常短词与德语/CSS/数字、跨缝 `<342px` 短尾段被吞、英文顶栏锁死中文卡片补救、6K RGBA 超限、三策略拼接词框与字符误拼、UI 面包屑与少词自然句误判、中文+英文品牌名译法语误报、散行打包时机）；全部逐条修复补测后，二轮复核确认 **`P0 = 0, P1 = 0, P2 = 0, P3 = 2`** 放行，并在提交前顺手补齐 `[R2-P3-1]` `byteOrder32Little` 字节序适配。
+- **验证证据**：
+  - `swiftc -O -target arm64-apple-macos13.0` / `x86_64-apple-macos13.0` 双架构零警告通过，`vtool` 确认 `minos 13.0`，`otool -L` 无 `SystemConfiguration`，双架构 `--selftest ok`；`npm run typecheck`、Vitest **32 文件 / 670 用例**、`npm run build`、`cargo test --locked` **438 用例**（含新增 5 张 QC 对抗画布真 Vision 回归测试 `real_ocr_qc_adversarial_canvases_zero_regression_and_full_recall`）全绿。
+  - 与修复前备份（`SENSE-before-ocr-missing-lines-fix.app`）全量 A/B 压测：17 张全宽/超宽/暗色/双栏/图表/透明底/密排画布 100% 召回且零图表乱码、零退化（`fw_3840x2160_18px` 28/28、`fw_3024x1964_16px` 26/26、`fw_5120x2880_22px` 30/30、`fw_3840x2160_zh_18px` 20/20、`wide_3840x780_notrim_15px` 14/14、`wide_3840x780_zh_15px` 10/10、`stage2_265x256_drop` 16/16、`small_1100x750_with_charts` 6/6 且 `rescued=0`、`large_2560x1440_with_charts` 10/10 零乱码、透明底黑+白字 4/4）；27 张既有夹具 **0 差异**（总耗时 19.43s → 19.52s）。
+  - 真 `WKWebView` 实拍截图验收：`inside-bottom` 默认态 `notice bottom=700 vs toolbar top=708`（8px 净距）、二级属性条展开态 `notice bottom=663 vs subbar top=671`（8px 净距），零遮挡。
+- **回滚方式**：代码回滚执行 `git revert a7dbc1d`（及对应文档提交，无数据迁移）；本机已安装应用退出 SENSE 后执行 `rm -rf /Applications/SENSE.app && cp -R ~/cpcsoft/SENSE-app-backups/SENSE-before-ocr-missing-lines-fix.app /Applications/SENSE.app && open /Applications/SENSE.app`（或回退至装前备份 `SENSE-before-qc-remediation.app`）。
+
 ### 修复 · 2026-11-27 — 截屏翻译结果残缺 / 大片英文未被翻译（大图 Vision 静默漏行 + 模型原样回显无重试无提示）
 
 **背景与根因**
