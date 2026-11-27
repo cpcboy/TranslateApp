@@ -4,6 +4,35 @@
 
 ## [Unreleased]
 
+### 修复 · 2026-11-27 — 截屏翻译结果残缺 / 大片英文未被翻译（大图 Vision 静默漏行 + 模型原样回显无重试无提示）
+
+**背景与根因**
+
+- 用户实测发现截屏翻译结果时常残缺、整片英文原文留在图上未译成中文，且界面无任何报错或虚线提示。结合用户对照截图与本机 Apple Vision（`VNRecognizeTextRequestRevision3`）复现，定位到两个叠加根因：
+  1. **主因（OCR 漏行）**：Apple Vision 对整图做内部下采样；当用户通过窗口自动预选或大范围框选截取整窗画面（`> 1280×820`，如 1080p / 1440p / Retina / 4K / 5K）时，即使 `minimumTextHeight = 0`，清晰正文仍被大面积静默漏检（实测 2560×1440 漏 9/28 行，3840×2160 英文漏 26/28 行、中文漏 7/10 行），且保留下来的断行因缺失邻行无法合并成整句。
+  2. **次因（原文回显静默吞掉）**：翻译协议仅校验编号缺失/空串/冲突，模型偶发将英文或外文正文原样照抄（或去掉行首项目符号/改弯引号/微调末尾标点）返回时，`protocol.rs` 直接当成 `Slot::Ok` 接受且零重试，`capture.rs` 标记为 `unchanged = true, translated = true`，前端覆盖层按「合法原样保留」直接跳过重画且不显示虚线或提示条，违背 `MAINTENANCE_RULES.md §2.2` 红线 4（不许假装成功）。
+
+**改动内容**
+
+1. **两阶段内容感知 OCR 分带 + 像素漏检补救**（`sense/src-tauri/tools/ocr.swift`）：
+   - **阶段一（内容感知分带）**：`<= 1280×820` 选区走原有单区直出，零额外耗时并与全部 27 张既有夹具输出逐字段一致；超过 `1280×820` 时先构建一次 `Raster`，经 `trimMargins`（逐像素 `step=1` 裁纯色边距，保留 32px 安全留白，不裁贴边 1px 笔画）→ `findVerticalGutter`（仅在宽 >1400px 且存在 `>= 24px` 真正空白栏缝且两侧均有可见内容时最多拆 3 栏，带 `±48px` 共 `96px` 水平重叠，按列众数背景色偏离拒绝 1× 细字与实心粗块）→ 重叠横带切分（`targetH = 540/640`，上下各重叠 `64px` 共 `128px`，总区数封顶 12、共享 `DispatchSemaphore(value: 4)` 限并发）。跨区经 `mergeRegionLines` 丢弃切边残片、按单元素离散桶严格弱序 `(safe, strongConf>=0.5, widthBucket, confBucket, owner)` 优先保留完整行并按重叠去重（防高置信短片段吞掉完整长行）；同时修正 `canPreflightAutomatic` 避开分带选区，避免 `1400×160` 等扁长 `<= 0.25MP` 外文图跳过第三遍自动语言识别；`pickRecognitionChoice` / `chooseRecognitionChoice` 显式返回 `pickedChinese`；`runVisionPass` 透传底层 Vision `Error`。
+   - **阶段二（未覆盖文字集群补救）**：`findUncoveredTextClusters`（线性扫描活跃表 + 512 上限，过滤大型方形高纹理配图、优先条状正文，最多 6 个集群）与 `rescueMissedLines` 仅用已选定的识别语言对未覆盖高对比度笔画行做定向裁剪识别（矮条自动铺白底 2× 放大映射回全图与逐词框），受 15s/20s 时间预算保护与质量门槛过滤；`SENSE_OCR_TRACE=1` 额外打印 `regions=` 与 `rescued=`。
+   - **自检扩充**：`sense-ocr --selftest` 新增 `trimMargins`（含 `pad=0` 与奇数位 1px 细笔）、`findVerticalGutter`（96px 重叠、单栏右留白拒拆、12px 实心横条拒切）、`planOcrRegions`、`mergeRegionLines`（含 `conf=1.0` 短片段 vs `conf=0.5` 完整长行）、`chooseRecognitionChoice`、`findUncoveredTextClusters`（含方形配图排除）与 `upscaleCGImage` 自检。
+2. **原文回显自动定向重试与可见告警**（`sense/src-tauri/src/capture/en_wrap.rs`、`protocol.rs`、`capture.rs`）：
+   - `en_wrap.rs` 暴露单字停用词辅助 `is_prose_stop_word`（仅用于已过滤技术词后的普通词，防止 URL `.me`/`.in` 或参数 `-i` 泄漏）。
+   - `protocol.rs` 新增 `Why::Untranslated`（「模型原样返回了原文，没有翻译」）与 `translate_all_streaming_checked`：首轮发现明显应译却原样回显的正文块时，仅重发那几个编号补问 1 次；补问译出即自动治愈，重试后仍照抄则保留原文、用虚线下划线标出并弹出底部提示条。
+   - `capture.rs` 新增 `looks_like_echo`（容忍掉圆点、弯直引号转换、末尾标点微调与极少字符 OCR 纠偏）、专用 `looks_like_code_or_command`（排除 JS/TS/Py/Rust/SQL/CLI 且不误杀 `$20–$30`、`;`、`# 标题`、`> 引用`、`https://` 句子与全大写 UI 提示）、`TITLE_MINOR_WORDS`（放行 `"The Lord of the Rings"` / `"Microsoft Office for the Web"` 等 Title Case 专名）及译文本身脚本检查 `dst_hist`（避免含大量英文专词的已译完句子被误判）；流式预览同步过滤未译回显；`done` 与 `retranslate` 日志补打 `unchanged={}`。`capture_system_prompt()` 与 `SENSE-v1.0/spec/` 零改动。
+
+**影响面、对抗 Review 与验证**
+
+- **影响面**：仅改动 `sense/src-tauri/tools/ocr.swift`、`capture/en_wrap.rs`、`capture/protocol.rs`、`capture.rs`；不涉及前端、Keychain、`SENSE-v1.0/spec/` 或提示词契约。小图（`<= 1280×820`）单区直出，27 张既有夹具输出与二遍基准 100% 一致；大图识别耗时实测约 1.1–2.7s（含双遍/多区）。
+- **独立对抗 Review**：独立只读审查员（`89462647`）三轮对抗审查：首轮回报 `P0=0, P1=6, P2=4, P3=4`（扁长 `<=0.25MP` 图跳过第三遍、`findVerticalGutter` 零重叠与细字/实心块误切、`mergeRegionLines` 短片段压制完整行、`chosenIsChinese` 相等反推失真、标点/圆点绕过与代码/SQL/Title Case 误报、`O(N³)` 集群合并与配图抢槽、1px 跳扫与测试覆盖缺口）；逐条修复后二轮检出 `capture.rs` 新引入 `P0=0, P1=1, P2=3, P3=0`（非中文目标分支未看 `dst_hist`、`//` 误杀 `https://`、裸大写 SQL 动词误杀全大写 UI 句、`lang::detect` 扫原始路径）；全部修复补测后三轮复核确认 **`P0 = 0, P1 = 0, P2 = 0, P3 = 0`** 放行。
+- **验证证据**：
+  - `swiftc -O -target x86_64-apple-macos13.0` 与 `arm64-apple-macos13.0`（`minos 13.0`）双架构零警告通过；`sense-ocr --selftest` 通过；`cargo test --locked` **437 用例**（含全部 27 张旧夹具、2560×1440 英文坐标/词框/颜色精度、3840×2160 4K 中文、1400×160 日文自动语言回归及 `Why::Untranslated` 单测）、`cargo build --locked`、`npm run typecheck`、Vitest **32 文件 / 669 用例**、`npm run build` 全绿。
+  - 实测用户原图及各分辨率带边框整窗合成图召回率：`origEn-916×1024` **29/29**（1.26s）、`1920×1080` **29/29**（1.36s，原 25/28）、`2560×1440` **29/29**（1.52s，原 19/28）、`3024×1964` **29/29**（1.73s，原 26/28）、`3840×2160` 英文 **29/29**（1.54s，原 2/28，分带+补救 3 行）、`5120×2880` **29/29**（1.77s）、`3840×2160` 双栏 **58/58**（2.70s，0 重复）、`3840×2160` 中文 **10/10**（1.13s，原 3/10）。
+  - 真实 `sense` 二进制（`SENSE_DEV_CAPTURE_PNG` 跑用户原图 + 隔离 `HOME` + 本地 mock 网关）：29 行稳定合并为 23 块；首轮故意回显 3 块（含原文、丢圆点、弯引号）仅定向补问 `[1, 5, 16]` 后治愈为 `translated=23 failed=0`；补问仍回显 2 块时准确落入 `failed=2 translated=21 unchanged=0 notice="有 2 块没能译出：模型原样返回了原文，没有翻译。那几块仍是原文，用虚线下划线标出。"`。
+- **回滚方式**：代码回滚执行 `git revert d0152b2`（及对应文档提交，无数据迁移）；本机已安装应用退出 SENSE 后执行 `rm -rf /Applications/SENSE.app && cp -R ~/cpcsoft/SENSE-app-backups/SENSE-before-ocr-missing-lines-fix.app /Applications/SENSE.app && open /Applications/SENSE.app`。
+
 ## [0.1.3] - 2026-11-22
 
 ### 发布准备 · 2026-11-22 — 升级版本号至 `0.1.3`、合并推送 `origin/main` 与双架构更新包构建验签
