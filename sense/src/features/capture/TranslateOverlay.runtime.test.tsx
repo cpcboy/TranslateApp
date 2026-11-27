@@ -3107,4 +3107,88 @@ describe("TranslateOverlay 运行时状态机与工具条回归测试", () => {
       fontSize: 26,
     });
   });
+
+  it("[P2-1] 大窗/全屏 inside-bottom 模式下，底部告警提示条自动上移避开悬浮工具条及展开属性条（零遮挡）", async () => {
+    // 场景 A：全屏大窗（image_rect 占满整个视口 1440×900 → toolbarDock === "inside-bottom"）
+    windowState.innerWidth = 1440;
+    windowState.innerHeight = 900;
+    const noticeMsg = "有 2 块没能译出：模型原样返回了原文，已用虚线标出（可在工具条切换语言或稍后重试）";
+    const fullscreenView: CaptureView = {
+      generation: 1,
+      revision: 2,
+      stage: "done",
+      blocks: [
+        {
+          text: "谢谢，这很有帮助。",
+          x: 60,
+          y: 80,
+          w: 320,
+          h: 24,
+          line_h: 24,
+          lines: 1,
+          translated: true,
+          unchanged: false,
+        },
+      ],
+      error: null,
+      notice: noticeMsg,
+      bounds: { w: 1440, h: 900 },
+      image_rect: { x: 0, y: 0, w: 1440, h: 900 },
+      target_lang: "zh",
+      has_image: true,
+    };
+    ipcMock.captureBlocks.mockResolvedValue(fullscreenView);
+    renderOverlay();
+    await flush();
+    let root = renderOverlay();
+
+    const chromeWrap = findElement(root, (el) => el.props["data-testid"] === "capture-chrome")!;
+    const toolbarAnchor = findElement(root, (el) => el.props["data-testid"] === "capture-toolbar-anchor")!;
+    const chromeStyle = chromeWrap.props.style as { top: number; minHeight: number };
+    const toolbarStyle = toolbarAnchor.props.style as { top: number };
+
+    // 渲染 OverlayChrome 读取 notice 的真实 bottom 定位
+    const chromeComp = findElement(chromeWrap, (el) => typeof el.type === "function")!;
+    const chromeTree = (chromeComp.type as (props: unknown) => El)(chromeComp.props);
+    const noticeEl = findElement(chromeTree, (el) => el.props["data-testid"] === "capture-notice")!;
+    const noticeBottomWithoutSubbar = Number(noticeEl.props["data-notice-bottom"]);
+    const chromeBottom = chromeStyle.top + chromeStyle.minHeight;
+    const noticeBottomY = chromeBottom - noticeBottomWithoutSubbar;
+    // 工具条顶缘在 toolbarStyle.top（约 848），notice 底边必须严格位于工具条顶缘之上（留出 >= 6px 间隙）
+    expect(noticeBottomWithoutSubbar).toBeGreaterThanOrEqual(56);
+    expect(noticeBottomY).toBeLessThanOrEqual(toolbarStyle.top - 6);
+
+    // 场景 B：打开矩形批注工具（展开二级属性条 subbarAbove === true），notice 须继续上移避开属性条
+    (findToolbarProps(root)!.onSelectTool as (tool: "rect") => void)("rect");
+    root = renderOverlay();
+    const chromeWrapWithSubbar = findElement(root, (el) => el.props["data-testid"] === "capture-chrome")!;
+    const chromeCompWithSubbar = findElement(chromeWrapWithSubbar, (el) => typeof el.type === "function")!;
+    const chromeTreeWithSubbar = (chromeCompWithSubbar.type as (props: unknown) => El)(chromeCompWithSubbar.props);
+    const noticeElWithSubbar = findElement(chromeTreeWithSubbar, (el) => el.props["data-testid"] === "capture-notice")!;
+    const noticeBottomWithSubbar = Number(noticeElWithSubbar.props["data-notice-bottom"]);
+    expect(noticeBottomWithSubbar).toBeGreaterThan(noticeBottomWithoutSubbar + 24);
+    expect(chromeBottom - noticeBottomWithSubbar).toBeLessThanOrEqual(toolbarStyle.top - 37);
+
+    // 场景 C：常规小选区（窗口高度为图下预留了工具条空间 → toolbarDock === "bottom" 在图外），notice 保持贴底 bottom=4
+    resetHooks();
+    setupMockGlobals();
+    windowState.innerWidth = 800;
+    windowState.innerHeight = 600;
+    const dockedBelowView: CaptureView = {
+      ...fullscreenView,
+      generation: 2,
+      revision: 1,
+      bounds: { w: 600, h: 460 },
+      image_rect: { x: 0, y: 0, w: 600, h: 360 },
+    };
+    ipcMock.captureBlocks.mockResolvedValue(dockedBelowView);
+    renderOverlay();
+    await flush();
+    const smallRoot = renderOverlay();
+    const smallChromeWrap = findElement(smallRoot, (el) => el.props["data-testid"] === "capture-chrome")!;
+    const smallChromeComp = findElement(smallChromeWrap, (el) => typeof el.type === "function")!;
+    const smallChromeTree = (smallChromeComp.type as (props: unknown) => El)(smallChromeComp.props);
+    const smallNoticeEl = findElement(smallChromeTree, (el) => el.props["data-testid"] === "capture-notice")!;
+    expect(Number(smallNoticeEl.props["data-notice-bottom"])).toBe(4);
+  });
 });

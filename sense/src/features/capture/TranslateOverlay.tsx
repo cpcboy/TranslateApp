@@ -1330,6 +1330,18 @@ export function TranslateOverlay() {
     Math.min(4, maxToolbarLeft),
     Math.min(maxToolbarLeft, stageRect.x + stageRect.w / 2 - measuredBarW / 2),
   );
+  // [P2-1] 大窗/全屏（inside-bottom）或底部工具条展开的属性子栏上翻侵入图内底边时，
+  // 把 capture-chrome 里的 notice 告警条上移到工具条/属性条顶缘之上，彻底避免遮挡。
+  const chromeBottom = stageRect.y + chromeMinHeight;
+  const toolbarTopEdge = hasSubbarVisible && subbarAbove ? toolbarTop - (effectiveSubbarH + 6) : toolbarTop;
+  const toolbarInvadesChromeBottom =
+    showToolbar && toolbarDock !== "top" && toolbarTopEdge < chromeBottom;
+  const noticeBottomOffset = toolbarInvadesChromeBottom
+    ? Math.min(
+        Math.max(4, Math.ceil(chromeBottom - toolbarTopEdge) + 8),
+        Math.max(4, Math.floor(chromeMinHeight - 40)),
+      )
+    : 4;
 
   useEffect(() => {
     const el = toolbarAnchorRef.current;
@@ -2003,6 +2015,7 @@ export function TranslateOverlay() {
             hint={hint}
             hideTranslation={showOriginal}
             hideFloatingEsc={showToolbar}
+            noticeBottomOffset={noticeBottomOffset}
           />
         </div>
       </OverlayBoundary>
@@ -2159,6 +2172,7 @@ export function OverlayChrome({
   hint,
   hideTranslation = false,
   hideFloatingEsc = false,
+  noticeBottomOffset = 4,
 }: {
   blocks: OverlayBlock[] | null;
   error: string | null;
@@ -2167,6 +2181,7 @@ export function OverlayChrome({
   hint: boolean;
   hideTranslation?: boolean;
   hideFloatingEsc?: boolean;
+  noticeBottomOffset?: number;
 }) {
   const nothingToReplace = stage === "done" && isNothingToReplace(blocks);
   const statusText = stage === "ocr" ? "识别中… · Esc 取消" : stage === "translating" && !error ? "翻译中… · Esc 取消" : null;
@@ -2216,8 +2231,14 @@ export function OverlayChrome({
       {notice && !error && (
         <div
           role="status"
+          data-testid="capture-notice"
           data-hit-rect="true"
-          className="pointer-events-auto absolute inset-x-1 bottom-1 z-10 max-h-[calc(100%-8px)] overflow-y-auto rounded border border-[rgba(240,180,94,0.6)] bg-[rgba(44,32,10,0.97)] px-2.5 py-1.5 text-[12.5px] leading-snug text-[#f6e3bd]"
+          data-notice-bottom={noticeBottomOffset}
+          className="pointer-events-auto absolute inset-x-1 z-10 overflow-y-auto rounded border border-[rgba(240,180,94,0.6)] bg-[rgba(44,32,10,0.97)] px-2.5 py-1.5 text-[12.5px] leading-snug text-[#f6e3bd]"
+          style={{
+            bottom: noticeBottomOffset,
+            maxHeight: `calc(100% - ${noticeBottomOffset + 8}px)`,
+          }}
         >
           {notice}
         </div>

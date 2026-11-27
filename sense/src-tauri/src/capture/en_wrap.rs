@@ -349,7 +349,7 @@ fn codeish(text: &str) -> bool {
 }
 
 /// 把 `[12]` `[1, 2]` `[3–5]` `[1-3]`（数字、逗号、空白、连字符 / 短横）和 `[CLS]`（两个以上大写字母）换成空格。
-fn strip_bracketed_markers(text: &str) -> String {
+pub(super) fn strip_bracketed_markers(text: &str) -> String {
     let chars: Vec<char> = text.chars().collect();
     let mut out = String::with_capacity(text.len());
     let mut at = 0;

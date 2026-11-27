@@ -2585,13 +2585,29 @@ fn is_non_prose_whole_line(line: &str) -> bool {
     if trimmed.is_empty() || contains_han(trimmed) {
         return trimmed.is_empty();
     }
-    trimmed.starts_with("$ ")
-        || trimmed.starts_with("% ")
-        || trimmed.starts_with("❯ ")
-        || trimmed
-            .split_once("$ ")
-            .is_some_and(|(lhs, rhs)| !lhs.chars().any(char::is_whitespace) && !rhs.is_empty())
-        || is_shortcut_line(trimmed)
+    if let Some(rest) = trimmed.strip_prefix("$ ") {
+        if !rest.trim_start().chars().next().is_some_and(|c| c.is_ascii_digit()) {
+            return true;
+        }
+    }
+    if trimmed.starts_with("% ") || trimmed.starts_with("❯ ") {
+        return true;
+    }
+    // 带前缀的 shell 提示符（如 `user@host:~/app$ cargo test`），排除货币代码前缀（`US$ 30`、`HK$ 50`、`A$ 10`）与紧跟数字的金额
+    if let Some((lhs, rhs)) = trimmed.split_once("$ ") {
+        let is_currency_prefix =
+            !lhs.is_empty() && lhs.len() <= 3 && lhs.chars().all(|c| c.is_ascii_uppercase());
+        let rhs_starts_digit = rhs.trim_start().chars().next().is_some_and(|c| c.is_ascii_digit());
+        if !lhs.is_empty()
+            && !lhs.chars().any(char::is_whitespace)
+            && !is_currency_prefix
+            && !rhs_starts_digit
+            && !rhs.trim().is_empty()
+        {
+            return true;
+        }
+    }
+    is_shortcut_line(trimmed)
 }
 
 fn trim_token_punct(mut tok: &str) -> &str {
@@ -2637,6 +2653,15 @@ fn is_technical_token(tok: &str) -> bool {
             return true;
         }
     }
+    if tok.starts_with('@')
+        && tok.len() >= 2
+        && tok[1..]
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+        && tok[1..].chars().any(|c| c.is_ascii_alphabetic())
+    {
+        return true;
+    }
     let has_alnum = tok.chars().any(|c| c.is_ascii_alphanumeric());
     if has_alnum
         && (tok.starts_with('/')
@@ -2657,8 +2682,24 @@ fn is_technical_token(tok: &str) -> bool {
     {
         return true;
     }
-    if tok.len() == 2 && tok.starts_with('-') && tok.as_bytes()[1].is_ascii_alphabetic() {
+    if tok.starts_with('-')
+        && (2..=5).contains(&tok.len())
+        && tok[1..].chars().all(|c| c.is_ascii_alphabetic())
+    {
         return true;
+    }
+    if matches!(tok, "->" | "=>" | ">=" | "<=" | "==" | "!=" | ":=" | "+=" | "::") {
+        return true;
+    }
+    if let Some((head, _)) = tok.split_once('(') {
+        if !head.is_empty()
+            && head
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.' || c == ':')
+            && head.chars().any(|c| c.is_ascii_alphabetic())
+        {
+            return true;
+        }
     }
     if (tok.contains('_') || tok.contains("::")) && tok.chars().any(|c| c.is_ascii_alphabetic()) {
         return true;
@@ -3185,6 +3226,7 @@ struct ScriptHistogram {
     thai: usize,
     devanagari: usize,
     greek: usize,
+    latin: usize,
     accented_latin: usize,
 }
 
@@ -3224,8 +3266,12 @@ fn script_histogram(text: &str) -> ScriptHistogram {
             0x0E00..=0x0E7F => h.thai += 1,
             0x0900..=0x097F => h.devanagari += 1,
             0x0370..=0x03FF | 0x1F00..=0x1FFF => h.greek += 1,
-            // 与 lang.rs 保持一致：仅计 Latin Extended 重音字母
-            0x00C0..=0x024F | 0x1E00..=0x1EFF if ch.is_alphabetic() => h.accented_latin += 1,
+            // 与 lang.rs 保持一致：计 ASCII 与 Latin Extended 字母
+            0x0041..=0x005A | 0x0061..=0x007A => h.latin += 1,
+            0x00C0..=0x024F | 0x1E00..=0x1EFF if ch.is_alphabetic() => {
+                h.latin += 1;
+                h.accented_latin += 1;
+            }
             _ => {}
         }
     }
@@ -3342,101 +3388,257 @@ fn looks_like_echo(source: &str, translated: &str) -> bool {
     matched * 5 >= denom * 4
 }
 
+/// 判断一个 token 是否形如函数、方法或 Rust 宏调用开头（`console.log(`、`print(`、`println!(`、`assert_eq!(`）。
+fn starts_with_call_syntax(tok: &str) -> bool {
+    let Some((raw_head, _)) = tok.split_once('(') else {
+        return false;
+    };
+    let head = raw_head.strip_suffix('!').unwrap_or(raw_head);
+    !head.is_empty()
+        && head.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && head
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.' || c == ':')
+}
+
 /// 专用于「未翻译正文检测」的代码/SQL/命令行排除判据（独立于 PDF 折行 `en_wrap::codeish`：
-/// 不把行中 `$20–$30` 货币、普通分号 `;`、Markdown `# ` / `> ` 标题引用误杀成代码，
-/// 同时精准排除 `import/from/def/fn/impl/for/if/SELECT...FROM` 与 `git/npm/cargo/docker/curl...` 命令）。
+/// 采用句法结构判定而非单一符号一票否决，避免把含 `->`/`max_tokens`/`@support`/`--flag`/`render()`/`>=`/`[1][2]`/反引号
+/// 或日常英文动词（`Select an image from your library`、`let me know`、`export all your notes`）的句子误杀成代码，
+/// 同时精准排除真实代码语句、函数/宏调用、`await`、赋值语句、抛错、SQL、CLI 命令与高密度代码符号行）。
 fn looks_like_code_or_command(trimmed: &str) -> bool {
     if is_non_prose_whole_line(trimmed) {
         return true;
     }
-    // 命令行与管道运算符
-    if trimmed.contains("&&") || trimmed.contains("||") || trimmed.contains(" | ") {
-        return true;
-    }
-    // 常见明确的代码运算符/结构符号（排除货币 `$`、普通分号 `;`、URL 里的 `://`、自然语言引号括号）
-    if ["->", "::", "=>", "()", "!=", "==", "<=", ">=", ":=", "+=", "/*", "*/"]
-        .iter()
-        .any(|pat| trimmed.contains(pat))
+    // 命令行逻辑连接/管道与代码注释
+    if trimmed.contains("&&")
+        || trimmed.contains("||")
+        || trimmed.contains(" | ")
         || trimmed.starts_with("//")
         || trimmed.contains(" //")
+        || trimmed.contains("/*")
+        || trimmed.contains("*/")
     {
         return true;
     }
-    let chars: Vec<char> = trimmed.chars().collect();
-    let is_ident = |c: char| c.is_ascii_alphanumeric() || c == '_';
-    // snake_case 标识符（foo_bar）或长参数（--flag）
-    if chars.windows(3).any(|w| w[1] == '_' && is_ident(w[0]) && is_ident(w[2]))
-        || chars.windows(3).any(|w| w[0] == '-' && w[1] == '-' && is_ident(w[2]))
-    {
-        return true;
-    }
-    let nonspace = trimmed.chars().filter(|c| !c.is_whitespace()).count();
+
+    // [P2-2] 先剥离学术引用编号 `[1][2]` 与菜单箭头 `->`；不把 `_` / `@` / 反引号计入 5% 整行一票否决（交由逐词技术占比判据处理）
+    let cleaned = en_wrap::strip_bracketed_markers(trimmed).replace("->", " ");
+    let nonspace = cleaned.chars().filter(|c| !c.is_whitespace()).count();
     if nonspace > 0 {
-        let hard_code_syms = trimmed
+        let hard_code_syms = cleaned
             .chars()
-            .filter(|c| "{}[]<>=_|\\^~`@".contains(*c))
+            .filter(|c| "{}[]<>=|\\^~".contains(*c))
             .count();
         if (hard_code_syms as f64) / (nonspace as f64) > 0.05 {
             return true;
         }
     }
 
-    let first_tok = trimmed.split_whitespace().next().unwrap_or("");
-    // 常见大小写敏感的代码语句起手关键字（SQL 统一走下方上下文判据，避免误杀 "UPDATE YOUR COMPUTER ..." 等全大写英文提示）
-    if matches!(
-        first_tok,
-        "import"
-            | "export"
-            | "const"
-            | "let"
-            | "var"
-            | "fn"
-            | "pub"
-            | "async"
-            | "def"
-            | "class"
-            | "struct"
-            | "enum"
-            | "trait"
-            | "impl"
-            | "func"
-            | "package"
-            | "namespace"
-            | "return"
-            | "#include"
-    ) {
-        return true;
-    }
-    // Python `from pkg import X`
-    if first_tok == "from" && trimmed.split_whitespace().any(|w| w == "import") {
-        return true;
-    }
-    // 控制流代码块起手（结尾带 `:` 或 `{`）
-    if matches!(first_tok, "for" | "if" | "elif" | "while" | "with" | "except" | "match" | "switch")
-        && (trimmed.ends_with(':') || trimmed.ends_with('{'))
+    let tokens: Vec<&str> = trimmed.split_whitespace().collect();
+    let first_tok = tokens.first().copied().unwrap_or("");
+    let second_tok = tokens.get(1).copied().unwrap_or("");
+
+    // 整行函数/方法/Rust 宏调用语句：`console.log("...")`、`print("...")`、`println!("...");`、`console.log("..."),`
+    if starts_with_call_syntax(first_tok)
+        && (trimmed.ends_with(')')
+            || trimmed.ends_with(");")
+            || trimmed.ends_with("),")
+            || trimmed.ends_with('{')
+            || trimmed.contains("->"))
     {
         return true;
     }
-    // 不区分大小写的典型 SQL 语句
-    let upper_words: Vec<String> = trimmed
-        .split_whitespace()
-        .map(|w| trim_token_punct(w).to_ascii_uppercase())
-        .collect();
-    if let Some(first_upper) = upper_words.first().map(String::as_str) {
-        if (first_upper == "SELECT" && upper_words.iter().any(|w| w == "FROM"))
-            || (first_upper == "INSERT" && upper_words.get(1).map(String::as_str) == Some("INTO"))
-            || (first_upper == "UPDATE" && upper_words.iter().any(|w| w == "SET"))
-            || (first_upper == "DELETE" && upper_words.get(1).map(String::as_str) == Some("FROM"))
-            || (matches!(first_upper, "CREATE" | "ALTER" | "DROP")
-                && upper_words
-                    .get(1)
-                    .is_some_and(|w| matches!(w.as_str(), "TABLE" | "INDEX" | "VIEW" | "DATABASE")))
+    // `await foo(...)` / `await logger.info("...")`
+    if first_tok == "await" && (starts_with_call_syntax(second_tok) || trimmed.contains('(')) {
+        return true;
+    }
+    // 无关键字赋值语句：`msg = "failed..."`、`self.status = "waiting...";`
+    if second_tok == "="
+        && !first_tok.is_empty()
+        && first_tok.chars().next().is_some_and(|c| c.is_ascii_lowercase() || c == '_')
+        && first_tok.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.')
+    {
+        return true;
+    }
+
+    // 异常抛出语句：`throw new Error("...")`、`raise ValueError("...")`
+    if first_tok == "throw"
+        && (second_tok == "new"
+            || starts_with_call_syntax(second_tok)
+            || second_tok.ends_with("Error")
+            || second_tok.ends_with("Exception"))
+    {
+        return true;
+    }
+    if first_tok == "raise"
+        && (starts_with_call_syntax(second_tok)
+            || second_tok.ends_with("Error")
+            || second_tok.ends_with("Exception")
+            || (second_tok.chars().next().is_some_and(|c| c.is_ascii_uppercase())
+                && trimmed.contains('(')))
+    {
+        return true;
+    }
+
+    // 无歧义代码起手关键字（非日常英文句子开头）
+    if matches!(
+        first_tok,
+        "fn" | "pub" | "async" | "def" | "struct" | "enum" | "trait" | "impl" | "func" | "namespace" | "#include"
+    ) {
+        return true;
+    }
+    // 有英文歧义的声明/跳转关键字：必须具备代码句法特征，避免误杀折行小写英文续句
+    if matches!(first_tok, "const" | "var")
+        && (trimmed.contains('=') || trimmed.contains(':') || tokens.len() <= 5)
+    {
+        return true;
+    }
+    if first_tok == "let" && trimmed.contains('=') {
+        return true;
+    }
+    if first_tok == "import" {
+        let second_lower = trim_token_punct(second_tok).to_ascii_lowercase();
+        let prose_obj = matches!(
+            second_lower.as_str(),
+            "your" | "all" | "the" | "any" | "my" | "our" | "their" | "this" | "these" | "those" | "a" | "an"
+        );
+        if !prose_obj
+            && (tokens.len() <= 6
+                || tokens.contains(&"from")
+                || trimmed.contains('"')
+                || trimmed.contains('\'')
+                || trimmed.contains(';')
+                || trimmed.contains('{')
+                || second_tok.contains('.'))
         {
             return true;
         }
     }
-    // 明确的小写 CLI 工具命令
-    matches!(
+    if first_tok == "export"
+        && (matches!(
+            second_tok,
+            "default" | "const" | "let" | "var" | "function" | "async" | "class" | "type" | "interface" | "enum" | "*"
+        ) || second_tok.starts_with('{')
+            || second_tok.contains('='))
+    {
+        return true;
+    }
+    if first_tok == "return"
+        && (trimmed.ends_with(';')
+            || tokens.len() <= 3
+            || trimmed.contains('(')
+            || trimmed.contains('=')
+            || trimmed.contains('{')
+            || trimmed.contains('[')
+            || trimmed.contains("->")
+            || trimmed.contains("::")
+            || trimmed.contains("=>"))
+    {
+        return true;
+    }
+    if matches!(first_tok, "class" | "package")
+        && (trimmed.ends_with('{')
+            || trimmed.ends_with(':')
+            || trimmed.ends_with(';')
+            || tokens.len() <= 3
+            || trimmed.contains('(')
+            || tokens.contains(&"extends")
+            || tokens.contains(&"implements"))
+    {
+        return true;
+    }
+    // Python `from <module> import <symbol>`（严格要求第 3 词是 `import` 且模块名不是英文代词/限定词）
+    if first_tok == "from"
+        && tokens.get(2) == Some(&"import")
+        && !matches!(
+            second_tok.to_ascii_lowercase().as_str(),
+            "this" | "that" | "the" | "your" | "my" | "our" | "their" | "a" | "an"
+        )
+    {
+        return true;
+    }
+    // 控制流代码块起手：结尾 `{` 必为代码；结尾 `:` 时须带代码语法（避免误杀 `"if you want to change..., follow these steps:"`）
+    if matches!(first_tok, "for" | "if" | "elif" | "while" | "with" | "except" | "match" | "switch") {
+        if trimmed.ends_with('{') {
+            return true;
+        }
+        if trimmed.ends_with(':') {
+            // 含逗号的长自然语言引导句（如 `"if you want to change max_tokens, follow these steps:"`）不是代码块
+            let is_prose_leadin = trimmed.contains(',')
+                && tokens.len() >= 8
+                && !trimmed.contains('(')
+                && !trimmed.contains("==")
+                && !trimmed.contains("!=");
+            let has_code_syntax = (first_tok == "for" && tokens.get(2) == Some(&"in"))
+                || trimmed.contains('(')
+                || trimmed.contains("==")
+                || trimmed.contains("!=")
+                || trimmed.contains("<=")
+                || trimmed.contains(">=")
+                || trimmed.contains('_')
+                || trimmed.contains('[')
+                || tokens.len() <= 4;
+            if has_code_syntax && !is_prose_leadin {
+                return true;
+            }
+        }
+    }
+
+    // SQL 语句判定：排除日常英文限定词/代词（如 `Select an image from your library` / `Update your privacy settings and set`）
+    let upper_words: Vec<String> = tokens
+        .iter()
+        .map(|w| trim_token_punct(w).to_ascii_uppercase())
+        .collect();
+    const PROSE_DET: &[&str] = &[
+        "A", "AN", "THE", "YOUR", "MY", "OUR", "THEIR", "HIS", "HER", "THIS", "THAT", "THESE", "THOSE", "ANY",
+        "SOME", "EACH", "EVERY",
+    ];
+    let is_det = |idx: usize| upper_words.get(idx).is_some_and(|w| PROSE_DET.contains(&w.as_str()));
+    if let Some(first_upper) = upper_words.first().map(String::as_str) {
+        if first_upper == "SELECT" {
+            if let Some(from_idx) = upper_words.iter().position(|w| w == "FROM") {
+                if from_idx >= 2
+                    && !is_det(1)
+                    && from_idx + 1 < upper_words.len()
+                    && !is_det(from_idx + 1)
+                {
+                    return true;
+                }
+            }
+        } else if first_upper == "INSERT" && upper_words.get(1).map(String::as_str) == Some("INTO") {
+            if upper_words.len() >= 3
+                && !is_det(2)
+                && (upper_words.iter().any(|w| matches!(w.as_str(), "VALUES" | "SELECT" | "SET"))
+                    || trimmed.contains('(')
+                    || upper_words.len() <= 5)
+            {
+                return true;
+            }
+        } else if first_upper == "UPDATE" {
+            if let Some(set_idx) = upper_words.iter().position(|w| w == "SET") {
+                if set_idx >= 2
+                    && !is_det(1)
+                    && set_idx + 1 < upper_words.len()
+                    && !is_det(set_idx + 1)
+                {
+                    return true;
+                }
+            }
+        } else if first_upper == "DELETE" && upper_words.get(1).map(String::as_str) == Some("FROM") {
+            if upper_words.len() >= 3 && !is_det(2) {
+                return true;
+            }
+        } else if matches!(first_upper, "CREATE" | "ALTER" | "DROP")
+            && upper_words
+                .get(1)
+                .is_some_and(|w| matches!(w.as_str(), "TABLE" | "INDEX" | "VIEW" | "DATABASE"))
+        {
+            return true;
+        }
+    }
+
+    // 明确的小写 CLI 工具命令（不与普通英文起手词冲突）
+    if matches!(
         first_tok,
         "git"
             | "npm"
@@ -3458,6 +3660,10 @@ fn looks_like_code_or_command(trimmed: &str) -> bool {
             | "chmod"
             | "chown"
             | "mkdir"
+            | "rm"
+            | "mv"
+            | "cp"
+            | "ls"
             | "grep"
             | "rg"
             | "sed"
@@ -3478,7 +3684,41 @@ fn looks_like_code_or_command(trimmed: &str) -> bool {
             | "psql"
             | "mysql"
             | "gh"
-    )
+            | "osascript"
+            | "screencapture"
+            | "otool"
+            | "vtool"
+            | "plutil"
+            | "launchctl"
+            | "diskutil"
+            | "hdiutil"
+            | "pkill"
+            | "killall"
+            | "xargs"
+            | "lsof"
+    ) {
+        return true;
+    }
+
+    // 与英文单词同形的 CLI 命令：仅当携带明显命令行参数/子命令/路径或引号字面量时才判为命令
+    let has_cli_arg = tokens.iter().skip(1).take(3).any(|t| {
+        let stripped = trim_token_punct(t);
+        t.starts_with('-') && t.len() >= 2 && t[1..].chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+            || is_technical_token(stripped)
+    });
+    match first_tok {
+        "echo" => {
+            second_tok.starts_with('"')
+                || second_tok.starts_with('\'')
+                || second_tok.starts_with('$')
+                || has_cli_arg
+        }
+        "defaults" => matches!(second_tok, "read" | "write" | "delete" | "domains" | "find") || has_cli_arg,
+        "go" => matches!(second_tok, "run" | "build" | "test" | "mod" | "get" | "fmt" | "vet"),
+        "find" | "tar" | "cat" | "tail" | "head" | "sort" | "diff" | "env" => has_cli_arg,
+        "make" => has_cli_arg || tokens.iter().skip(1).any(|t| t.contains('=')),
+        _ => false,
+    }
 }
 
 /// Title Case 专有名词里常见的次要小写连接词（如 `The Lord of the Rings` 中的 `of`/`the`）。
@@ -3487,64 +3727,99 @@ const TITLE_MINOR_WORDS: &[&str] = &[
 ];
 
 /// 判断一段拉丁字母文本是否明显属于应翻译的自然语言句子（排除代码、SQL、CLI、URL、路径、快捷键与 Title Case 专有名词）。
-/// 停用词仅在过滤掉技术词与驼峰品牌词后的普通词上判定，避免 URL（`.me`/`.in`）或参数（`-i`/`-a`）泄漏误触发。
-fn looks_like_untranslated_latin_prose(source: &str, accented_latin: usize, target_code: &str) -> bool {
+/// `require_foreign_lang == true` 用于目标语言本身也是拉丁语系（`en`/`fr`/`de`/`es` 等 11 种）时，要求 `lang::detect`
+/// 在剥离技术词与驼峰专词后的普通词上确信检出「异于目标语」的语种。
+fn looks_like_untranslated_latin_prose(
+    source: &str,
+    accented_latin: usize,
+    target_code: &str,
+    require_foreign_lang: bool,
+) -> bool {
     let mut ordinary_tokens: Vec<&str> = Vec::new();
     let mut ordinary_words = 0usize;
     let mut ordinary_letters = 0usize;
+    let mut tech_tokens = 0usize;
     let mut lower_words = 0usize;
     let mut non_title_lower_words = 0usize;
     let mut all_caps_words = 0usize;
     let mut has_stop = false;
 
     for raw in source.split_whitespace() {
-        let tok = trim_token_punct(raw);
-        if tok.is_empty() || is_technical_token(tok) {
-            continue;
-        }
-        // 驼峰品牌/技术词（MacBook、GitHub、TypeScript）不当普通正文词
-        let has_lower = tok.chars().any(char::is_lowercase);
-        let has_internal_upper = tok.chars().skip(1).any(char::is_uppercase);
-        if has_lower && has_internal_upper {
-            continue;
-        }
-        let letters = tok.chars().filter(|c| c.is_alphabetic()).count();
-        if letters == 0 {
-            continue;
-        }
-        ordinary_tokens.push(tok);
-        ordinary_words += 1;
-        ordinary_letters += letters;
-
-        // 仅在清洗后的普通词（按撇号/连字符切分，支持 `she's` / `hasn't`）上检查英文停用词
-        for piece in tok.split(|c: char| !c.is_ascii_alphabetic()) {
-            if en_wrap::is_prose_stop_word(piece) {
-                has_stop = true;
+        // 兼容 ASCII 双连字符破折号（如 `said--and`、`quote--nothing`）：仅在 `--` 位于字母内部时拆成两词，保留 `--flag`
+        let sub_tokens: Vec<&str> = if !raw.starts_with("--") && raw.contains("--") {
+            raw.split("--").collect()
+        } else {
+            vec![raw]
+        };
+        for sub in sub_tokens {
+            let tok = trim_token_punct(sub);
+            if tok.is_empty() {
+                continue;
             }
-        }
-
-        if tok.chars().all(|c| !c.is_alphabetic() || c.is_lowercase()) {
-            lower_words += 1;
-            let lower_ascii = tok.to_ascii_lowercase();
-            if !TITLE_MINOR_WORDS.contains(&lower_ascii.as_str()) {
-                non_title_lower_words += 1;
+            if is_technical_token(tok) {
+                tech_tokens += 1;
+                continue;
             }
-        } else if letters >= 2 && tok.chars().all(|c| !c.is_alphabetic() || c.is_uppercase()) {
-            all_caps_words += 1;
+            // 驼峰品牌/技术词（MacBook、GitHub、TypeScript）不当普通正文词
+            let has_lower = tok.chars().any(char::is_lowercase);
+            let has_internal_upper = tok.chars().skip(1).any(char::is_uppercase);
+            if has_lower && has_internal_upper {
+                continue;
+            }
+            // 跳过含非拉丁文字（如行首漏夹的单个汉字 `口`）的词
+            if !tok.chars().any(|c| c.is_ascii_alphabetic() || ('\u{00c0}'..='\u{024f}').contains(&c) || ('\u{1e00}'..='\u{1eff}').contains(&c)) {
+                continue;
+            }
+            let letters = tok.chars().filter(|c| c.is_alphabetic()).count();
+            if letters == 0 {
+                continue;
+            }
+            ordinary_tokens.push(tok);
+            ordinary_words += 1;
+            ordinary_letters += letters;
+
+            // [P3-1] 仅按直/弯撇号切分（支持 `she's` / `hasn't`），不在重音字母（`CRÈME`/`NOËL`）或连字符（`CHECK-IN`）处误切出 `ME`/`NO`/`IN`
+            for piece in tok.split(|c: char| c == '\'' || c == '’') {
+                if en_wrap::is_prose_stop_word(piece) {
+                    has_stop = true;
+                }
+            }
+
+            if tok.chars().all(|c| !c.is_alphabetic() || c.is_lowercase()) {
+                lower_words += 1;
+                let lower_ascii = tok.to_ascii_lowercase();
+                if !TITLE_MINOR_WORDS.contains(&lower_ascii.as_str()) {
+                    non_title_lower_words += 1;
+                }
+            } else if letters >= 2 && tok.chars().all(|c| !c.is_alphabetic() || c.is_uppercase()) {
+                all_caps_words += 1;
+            }
         }
     }
 
     if ordinary_words < 4 || ordinary_letters < 16 {
         return false;
     }
-    if all_caps_words >= 4 && has_stop {
-        return true;
-    }
-    // 至少 2 个小写普通词且其中至少 1 个不是 Title Case 虚词，天然放行 "The Lord of the Rings" / "Microsoft Office for the Web"
-    if lower_words < 2 || non_title_lower_words == 0 {
+    // 含行内技术词（`->`/`max_tokens`/`@support`/`--publish`/`render()`/`>=`）时，要求普通词占比 >= 60%（且已满足 >=4 词 >=16 字母），排除代码行同时放行技术说明短句
+    if tech_tokens > 0 && ordinary_words * 10 < (ordinary_words + tech_tokens) * 6 {
         return false;
     }
-    if has_stop || accented_latin >= 2 {
+
+    let is_sentence_case = lower_words >= 2 && non_title_lower_words > 0;
+    let is_all_caps_prose = all_caps_words >= 4 && has_stop;
+    // 菜单/设置面包屑导航（如 `"Open Settings -> Privacy -> Screen Recording."`）：各菜单名均首字母大写但含 ` -> ` 路径箭头，非 Title Case 品牌专名
+    let is_ui_breadcrumb = source.contains(" -> ") && ordinary_words >= 4 && ordinary_letters >= 16;
+    if !is_sentence_case && !is_all_caps_prose && !is_ui_breadcrumb {
+        return false;
+    }
+
+    if require_foreign_lang {
+        let clean_sample = ordinary_tokens.join(" ");
+        let detected = lang::detect(&clean_sample);
+        return detected.confident && detected.lang.is_some_and(|l| l.code != target_code);
+    }
+
+    if is_all_caps_prose || is_ui_breadcrumb || has_stop || accented_latin >= 2 {
         return true;
     }
     // 无重音字母的德/西/法/意/荷等拉丁语系正文，仅对过滤掉技术词与路径后的普通词调用本地语种检测器，避免路径/URL 里的英文词泄漏
@@ -3571,36 +3846,79 @@ fn is_untranslated_prose(source: &str, translated: &str, target_code: &str) -> b
     if dst_trimmed.is_empty() {
         return false;
     }
-    // 所有目标语种分支一律检查「译文本身」是否仍残留未译文字，避免含大量专词的已译完句子被原文的文字脚本误判
+    // 所有目标语种分支一律检查「译文本身」是否仍残留未译文字，同时对照原文字数防止单汉字/品牌前缀绕过
+    let src_hist = script_histogram(trimmed);
     let dst_hist = script_histogram(dst_trimmed);
     match target_code {
         "zh" | "zh-Hant" => {
             if dst_hist.non_latin_foreign() >= 6 && dst_hist.non_latin_foreign() >= dst_hist.han {
                 return true;
             }
+            if dst_hist.han > src_hist.han {
+                return false;
+            }
             if dst_hist.han > 0 {
-                return false;
+                // [P1-4] 原文仅夹 1–4 个汉字（如 OCR 把圆点读成 `口`、或 `EGGKA 团队:` 前缀）且译文未新增任何汉字、
+                // 其余拉丁正文压倒性占优时，仍判未翻译而非被单个汉字绕过
+                return dst_hist.han <= 4
+                    && dst_hist.latin >= dst_hist.han * 6
+                    && looks_like_untranslated_latin_prose(dst_trimmed, dst_hist.accented_latin, target_code, false);
             }
-            looks_like_untranslated_latin_prose(dst_trimmed, dst_hist.accented_latin, target_code)
+            looks_like_untranslated_latin_prose(dst_trimmed, dst_hist.accented_latin, target_code, false)
         }
-        "en" => dst_hist.han >= 6 || dst_hist.non_latin_foreign() >= 8,
-        "ja" => {
-            if dst_hist.count_for_target("ja") > 0 {
-                return false;
-            }
-            // 日文正文常与纯汉字标题重叠，这里不凭汉字误判，只检拉丁正文与其它非拉丁外文
-            dst_hist.non_latin_foreign() >= 8
-                || looks_like_untranslated_latin_prose(dst_trimmed, dst_hist.accented_latin, target_code)
-        }
-        "ko" | "ru" | "uk" | "ar" | "he" | "th" | "hi" | "el" => {
-            if dst_hist.count_for_target(target_code) > 0 {
+        "en" => {
+            // [P2-3] 原文含显著非拉丁脚本且译文已全部消解，说明已完成翻译（不因保留大量英文产品名误报）
+            if (src_hist.han >= 2 && dst_hist.han == 0)
+                || (src_hist.non_latin_foreign() >= 2 && dst_hist.non_latin_foreign() == 0)
+            {
                 return false;
             }
             dst_hist.han >= 6
                 || dst_hist.non_latin_foreign() >= 8
-                || looks_like_untranslated_latin_prose(dst_trimmed, dst_hist.accented_latin, target_code)
+                || looks_like_untranslated_latin_prose(dst_trimmed, dst_hist.accented_latin, target_code, true)
         }
-        _ => dst_hist.han >= 6 || dst_hist.non_latin_foreign() >= 8,
+        "ja" => {
+            let src_ja = src_hist.count_for_target("ja");
+            let dst_ja = dst_hist.count_for_target("ja");
+            if dst_ja > src_ja {
+                return false;
+            }
+            if dst_ja > 0 {
+                return dst_ja <= 4
+                    && dst_hist.latin >= dst_ja * 6
+                    && looks_like_untranslated_latin_prose(dst_trimmed, dst_hist.accented_latin, target_code, false);
+            }
+            // 日文正文常与纯汉字标题重叠，这里不凭汉字误判，只检拉丁正文与其它非拉丁外文
+            dst_hist.non_latin_foreign() >= 8
+                || looks_like_untranslated_latin_prose(dst_trimmed, dst_hist.accented_latin, target_code, false)
+        }
+        "ko" | "ru" | "uk" | "ar" | "he" | "th" | "hi" | "el" => {
+            let src_t = src_hist.count_for_target(target_code);
+            let dst_t = dst_hist.count_for_target(target_code);
+            if dst_t > src_t {
+                return false;
+            }
+            if dst_t > 0 {
+                return dst_t <= 4
+                    && dst_hist.latin >= dst_t * 6
+                    && looks_like_untranslated_latin_prose(dst_trimmed, dst_hist.accented_latin, target_code, false);
+            }
+            dst_hist.han >= 6
+                || dst_hist.non_latin_foreign() >= 8
+                || looks_like_untranslated_latin_prose(dst_trimmed, dst_hist.accented_latin, target_code, false)
+        }
+        // 其余 10 种拉丁语系目标语（fr/de/es/pt/it/nl/pl/tr/vi/id）：同样通过 `lang::detect` 拦截拉丁语系互译原样回显
+        _ => {
+            // [P2-3] 原文含显著非拉丁脚本且译文已全部消解（如中文含英文产品名译成法文），直接放行
+            if (src_hist.han >= 2 && dst_hist.han == 0)
+                || (src_hist.non_latin_foreign() >= 2 && dst_hist.non_latin_foreign() == 0)
+            {
+                return false;
+            }
+            dst_hist.han >= 6
+                || dst_hist.non_latin_foreign() >= 8
+                || looks_like_untranslated_latin_prose(dst_trimmed, dst_hist.accented_latin, target_code, true)
+        }
     }
 }
 
@@ -6297,6 +6615,100 @@ mod tests {
         apply_previews(&mut preview_blocks, &table);
         assert!(!preview_blocks[0].translated, "未译正文回显在流式预览阶段不得提前标 translated");
         assert!(preview_blocks[1].translated && preview_blocks[1].unchanged, "合法命令原样保留仍可正常放行");
+
+        // 7) [P1-4] 拉丁语系互译原样回显（11 种拉丁目标语）+ 含 1–4 汉字前缀/方框的英文长句绕过修复
+        assert!(is_untranslated_prose(
+            "Les paramètres de notification seront enregistrés automatiquement.",
+            "Les paramètres de notification seront enregistrés automatiquement.",
+            "en"
+        ));
+        for target in ["fr", "de", "es", "pt", "it", "nl", "pl", "tr", "vi", "id"] {
+            assert!(
+                is_untranslated_prose(
+                    "Thanks, that helps. Here are ideas tailored to two girls, 6 and 14.",
+                    "Thanks, that helps. Here are ideas tailored to two girls, 6 and 14.",
+                    target
+                ),
+                "[P1-4] 英译 {target} 原样回显必须检出"
+            );
+        }
+        assert!(is_untranslated_prose(
+            "口 A craft kit like bead jewelry, a sticker-by-number set, or a painting kit",
+            "口 A craft kit like bead jewelry, a sticker-by-number set, or a painting kit",
+            "zh"
+        ));
+        assert!(is_untranslated_prose(
+            "EGGKA 团队: A LEGO Friends set, or a building set with a story like a bakery",
+            "EGGKA 团队: A LEGO Friends set, or a building set with a story like a bakery",
+            "zh"
+        ));
+
+        // 8) [P1-5] Part A：18 条含技术词/SQL 英文动词/小写续句/引用编号/反引号/货币的真实英文正文，不得误当代码吞掉
+        for prose_must_catch in [
+            "Go to Settings -> Privacy & Security and enable Screen Recording for this app.",
+            "You can increase the max_tokens setting if long articles are being cut off.",
+            "Pass the --publish flag only after you have verified the release notes.",
+            "She said--and I quote--nothing happened during the meeting.",
+            "The new render() method makes the page load much faster.",
+            "Only users with version >= 2.0 can enable automatic backup.",
+            "Select an image from your library to use as your profile picture.",
+            "Update your privacy settings and set a stronger password today.",
+            "Insert into the slot until you hear a soft click sound.",
+            "Delete from your list any items you no longer need.",
+            "let me know what each of them is into, and I can narrow these down further.",
+            "return to the previous page and try submitting your order again.",
+            "export all your notes as a PDF file before switching devices.",
+            "from this menu you can import your contacts or sync your calendar.",
+            "if you want to change your password, follow these steps:",
+            "if you want to change max_tokens, follow these steps:",
+            "Press `Esc` to close the overlay window.",
+            "This method improves accuracy significantly [1][2].",
+            "US$ 30 is a reasonable budget for two young girls.",
+            "make sure you save your work before closing the window.",
+            "find the best option for your team before Friday.",
+            "echo what she told me earlier in the meeting.",
+            "defaults to the previous setting if you cancel now.",
+            "Open Settings -> Privacy -> Screen Recording.",
+            "Please set max_output_tokens in settings.",
+            "Change max_tokens and top_p in settings.",
+            "Contact @support or @billing if you need help.",
+        ] {
+            assert!(
+                is_untranslated_prose(prose_must_catch, prose_must_catch, "zh"),
+                "[P1-5 Part A / R2-P2-2] 真实自然语言正文不得被误判为代码：{prose_must_catch}"
+            );
+        }
+
+        // 9) [P1-5] Part B + [R2-P2-2] + [P3-1]：常见代码/宏/赋值/await/CLI 命令与重音/连字符全大写标牌，绝不误判为未翻译
+        for code_or_sign_keep in [
+            "console.log(\"connected to the server\")",
+            "console.log(\"failed to connect to the remote server\"),",
+            "throw new Error(\"cannot open the file\")",
+            "print(\"failed to connect to the server\")",
+            "raise ValueError(\"cannot find the key\")",
+            "println!(\"failed to connect to the server\");",
+            "assert_eq!(result, \"expected value for the test\");",
+            "msg = \"failed to connect to the server\"",
+            "self.status = \"waiting for the server to respond\";",
+            "await logger.info(\"failed to connect to the server\")",
+            "echo \"hello from the build script\"",
+            "rm -rf build dist and old cache",
+            "defaults write com.sense.app hotkey to default",
+            "CRÈME BRÛLÉE NOËL CAFÉ",
+            "CHECK-IN SIGN-UP PLUG-IN ADD-ON",
+        ] {
+            assert!(
+                !is_untranslated_prose(code_or_sign_keep, code_or_sign_keep, "zh"),
+                "[P1-5 Part B / R2-P2-2 / P3-1] 代码/CLI/全大写标牌不得误判为未翻译：{code_or_sign_keep}"
+            );
+        }
+
+        // 10) [R2-P2-3] 中文夹带英文常见词产品名并完整译成法文时，绝不误报为未翻译
+        assert!(!is_untranslated_prose(
+            "支持 New Relic, Make, Find My, Next, Vite, Solid, Astro, Remix, Svelte, Angular 等前端工具",
+            "Prend en charge New Relic, Make, Find My, Next, Vite, Solid, Astro, Remix, Svelte, Angular",
+            "fr"
+        ));
     }
 
     #[test]
@@ -6487,5 +6899,248 @@ guard let cg3 = ctx3.makeImage(), savePNG(cg3, to: jaOut) else { exit(5) }
             ja_text.contains("プライバシー") || ja_text.contains("保存します"),
             "[P1-1] 1400×160 扁长日文选区必须正常跑完第三遍自动语言识别：\n{ja_text}"
         );
+    }
+
+    #[test]
+    fn real_ocr_qc_adversarial_canvases_zero_regression_and_full_recall() {
+        // 针对外部 QC 评审报告指出的全部 4 类实机对抗场景建立真 Vision 回归门禁：
+        // 1) [P0-1] 3840×2160 全宽无纵缝 18px 28 行英文文档（须 28/28 召回，绝不再暴跌到 6/28）；
+        // 2) [P1-2] 3840×780 宽矮无纵缝 15px 10 行中文文档（须 10/10 召回，阶段一为空时绝不锁死英文）；
+        // 3) [P1-3] 2560×1440 上 16 行紧排 13px（约 265×256）方形英文卡片（须 16/16 召回，不被配图过滤误删）；
+        // 4) [P1-1] 1100×750（<=1280×820）含 6 行英文 + 6 条迷你柱状图/波形条的小图（须恰好 6 行、0 乱码、`rescued=0`）。
+        let Some(binary) = real_sidecar() else {
+            return;
+        };
+        if Command::new("swift").arg("--version").output().map(|o| !o.status.success()).unwrap_or(true) {
+            return;
+        }
+        let fw_4k_en = temp_png("qc-fw-3840x2160-18px");
+        let wide_zh = temp_png("qc-wide-3840x780-zh-15px");
+        let dense_card = temp_png("qc-stage2-265x256-drop");
+        let small_charts = temp_png("qc-small-1100x750-charts");
+        let en_banner_zh_card = temp_png("qc-en-banner-zh-card");
+        let gen_script = temp_png("gen-qc-adv").with_extension("swift");
+        let _g1 = TempFileGuard(fw_4k_en.clone());
+        let _g2 = TempFileGuard(wide_zh.clone());
+        let _g3 = TempFileGuard(dense_card.clone());
+        let _g4 = TempFileGuard(small_charts.clone());
+        let _g5 = TempFileGuard(en_banner_zh_card.clone());
+        let _g6 = TempFileGuard(gen_script.clone());
+
+        let swift_gen = r#"
+import AppKit
+import CoreGraphics
+import CoreText
+import Foundation
+import ImageIO
+import UniformTypeIdentifiers
+
+let args = CommandLine.arguments
+let fwEnOut = args[1]
+let wideZhOut = args[2]
+let denseOut = args[3]
+let smallChartsOut = args[4]
+let enBannerZhOut = args[5]
+
+func savePNG(_ cg: CGImage, to path: String) -> Bool {
+    guard let dest = CGImageDestinationCreateWithURL(URL(fileURLWithPath: path) as CFURL, UTType.png.identifier as CFString, 1, nil) else { return false }
+    CGImageDestinationAddImage(dest, cg, nil)
+    return CGImageDestinationFinalize(dest)
+}
+
+func makeCtx(_ w: Int, _ h: Int) -> CGContext {
+    let space = CGColorSpace(name: CGColorSpace.sRGB)!
+    let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0, space: space,
+                        bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue)!
+    ctx.setFillColor(red: 1, green: 1, blue: 1, alpha: 1)
+    ctx.fill(CGRect(x: 0, y: 0, width: w, height: h))
+    return ctx
+}
+
+func drawText(_ ctx: CGContext, _ text: String, x: CGFloat, y: CGFloat, fontName: String, size: CGFloat) {
+    let font = CTFontCreateWithName(fontName as CFString, size, nil)
+    let attr = NSAttributedString(string: text, attributes: [
+        .font: font,
+        .foregroundColor: NSColor(calibratedWhite: 0.1, alpha: 1),
+    ])
+    ctx.textPosition = CGPoint(x: x, y: y)
+    CTLineDraw(CTLineCreateWithAttributedString(attr), ctx)
+}
+
+func drawCornerMarks(_ ctx: CGContext, w: Int, h: Int) {
+    ctx.setFillColor(red: 0.2, green: 0.2, blue: 0.25, alpha: 1)
+    ctx.fill(CGRect(x: 4, y: 4, width: 12, height: 12))
+    ctx.fill(CGRect(x: w - 16, y: 4, width: 12, height: 12))
+    ctx.fill(CGRect(x: 4, y: h - 16, width: 12, height: 12))
+    ctx.fill(CGRect(x: w - 16, y: h - 16, width: 12, height: 12))
+}
+
+// 1) [P0-1] 3840×2160 全宽无纵缝 18px 28 行英文
+let c1 = makeCtx(3840, 2160)
+drawCornerMarks(c1, w: 3840, h: 2160)
+for i in 0..<28 {
+    let tag = String(format: "FWLINE%02d", i + 1)
+    let text = "\(tag): Complete full-width release verification documentation explaining how SENSE translates wide desktop captures cleanly without losing middle columns or dropping full rows across high-resolution screens."
+    drawText(c1, text, x: 80, y: CGFloat(2040 - i * 70), fontName: "Helvetica", size: 18)
+}
+guard let img1 = c1.makeImage(), savePNG(img1, to: fwEnOut) else { exit(2) }
+
+// 2) [P1-2] 3840×780 宽矮无纵缝 15px 10 行中文
+let c2 = makeCtx(3840, 780)
+drawCornerMarks(c2, w: 3840, h: 780)
+let zhRows = [
+    "第一行中文宽屏验证：全宽矮图截屏翻译必须完整识别左右两端文字而不丢失任何内容，同时支持多语言自动判别与精准排版覆盖显示。",
+    "第二行中文宽屏验证：即使阶段一整图识别因为超高宽高比返回空列表，阶段二也绝不能锁死英文语种过滤而删掉全部中文识别结果。",
+    "第三行中文宽屏验证：对于超过一千八百像素宽的多行未覆盖区块，应自动拆分为带重叠区的水平瓦片并行识别后再做无重复跨缝拼接。",
+    "第四行中文宽屏验证：本机离线识别不上传任何屏幕画面，所有网络请求仅由后台程序发起，严格遵守钥匙串密钥隔离与零云端成本约束。",
+    "第五行中文宽屏验证：当模型把本应翻译的正文原样照抄返回时，系统会先针对漏翻区块定向补问一次，仍失败则以虚线和底部提示明示。",
+    "第六行中文宽屏验证：大屏全窗截屏时悬浮工具条停靠在画面底部中央，告警提示条会自动上移避开工具条与展开后的标注属性子栏。",
+    "第七行中文宽屏验证：窄栏缝切分边界严格夹紧在真实空白栏缝内部，不会因为固定重叠宽度切入邻栏正文而造成切边残片误删问题。",
+    "第八行中文宽屏验证：像素扫描归档时立即丢弃单行噪点碎块，避免上半屏高纹理配图提前耗尽集群上限导致下半屏清晰正文补救失明。",
+    "第九行中文宽屏验证：透明通道图片在像素缓存和放大画布上统一使用中性灰底合成，确保透明底黑字和透明底白字都能保持高对比度。",
+    "第十行中文宽屏验证：所有自动化回归用例与新旧二进制对抗压测均在本机实跑通过，保证全宽屏与小图图表场景的召回率单调不倒退。",
+]
+for (i, text) in zhRows.enumerated() {
+    drawText(c2, text, x: 80, y: CGFloat(700 - i * 68), fontName: "PingFangSC-Regular", size: 15)
+}
+guard let img2 = c2.makeImage(), savePNG(img2, to: wideZhOut) else { exit(3) }
+
+// 3) [P1-3] 2560×1440 上顶部横幅 + 中部 16 行紧排 13px（约 265×256）方形英文卡片
+let c3 = makeCtx(2560, 1440)
+drawCornerMarks(c3, w: 2560, h: 1440)
+drawText(c3, "TOP BANNER SUMMARY HEADER FOR DASHBOARD", x: 100, y: 1320, fontName: "Helvetica-Bold", size: 28)
+for i in 0..<16 {
+    let tag = String(format: "CARDROW%02d", i + 1)
+    drawText(c3, "\(tag) dense card item note", x: 960, y: CGFloat(820 - i * 16), fontName: "Helvetica", size: 13)
+}
+guard let img3 = c3.makeImage(), savePNG(img3, to: denseOut) else { exit(4) }
+
+// 4) [P1-1] 1100×750（<=1280×820）小图：6 行英文 + 6 条迷你柱状图/波形条
+let c4 = makeCtx(1100, 750)
+let smallRows = [
+    "SMALL01: Monthly active users increased steadily",
+    "SMALL02: Checkout conversion improved this week",
+    "SMALL03: Average response latency stayed low",
+    "SMALL04: Customer retention remained above target",
+    "SMALL05: Inventory turnover reached seasonal peak",
+    "SMALL06: Quality score passed weekly audit check",
+]
+for (i, text) in smallRows.enumerated() {
+    drawText(c4, text, x: 40, y: CGFloat(660 - i * 105), fontName: "Helvetica", size: 18)
+    // 迷你柱状图/波形条（紧邻右侧，旧版阶段二无条件跑小图时会幻觉成 allahbbhbb.../kullullll）
+    c4.setFillColor(red: 0.15, green: 0.35, blue: 0.72, alpha: 1)
+    for b in 0..<28 {
+        let bh = 6 + ((b * 13 + i * 7) % 24)
+        c4.fill(CGRect(x: 680 + b * 11, y: 654 - i * 105, width: 5, height: bh))
+    }
+}
+guard let img4 = c4.makeImage(), savePNG(img4, to: smallChartsOut) else { exit(5) }
+
+// 5) [R2-P1-3] 2560×1440 上顶部英文大标题 + 中部 12 行紧排 13px 中文卡片（验证阶段一命中英文标题后，阶段二绝不锁死英文删光中文）
+let c5 = makeCtx(2560, 1440)
+drawCornerMarks(c5, w: 2560, h: 1440)
+drawText(c5, "GITHUB RELEASE DASHBOARD 2026-11-27", x: 100, y: 1320, fontName: "Helvetica-Bold", size: 28)
+let zhCardRows = [
+    "卡片第一条：截屏翻译核心模块验收通过",
+    "卡片第二条：全宽四千像素单栏无漏行",
+    "卡片第三条：宽矮选区双语择优不锁死",
+    "卡片第四条：密集多行段落按行谷安全拆切",
+    "卡片第五条：小图图表零误识且零额外耗时",
+    "卡片第六条：透明底黑白字统一中性灰合成",
+    "卡片第七条：跨瓦片短尾不再被重叠去重吞掉",
+    "卡片第八条：大屏底部告警条自动避让工具条",
+    "卡片第九条：窄栏缝重叠严格夹紧在空白内",
+    "卡片第十条：六千像素视网膜整图零拷贝直返",
+    "卡片第十一条：代码与自然语言双边判据精确",
+    "卡片第十二条：本地自动化回归套件全量绿灯",
+]
+for (i, text) in zhCardRows.enumerated() {
+    drawText(c5, text, x: 960, y: CGFloat(820 - i * 18), fontName: "PingFangSC-Regular", size: 13)
+}
+guard let img5 = c5.makeImage(), savePNG(img5, to: enBannerZhOut) else { exit(6) }
+"#;
+        std::fs::write(&gen_script, swift_gen).expect("写 QC 对抗图生成脚本");
+        let status = Command::new("swift")
+            .arg(&gen_script)
+            .arg(&fw_4k_en)
+            .arg(&wide_zh)
+            .arg(&dense_card)
+            .arg(&small_charts)
+            .arg(&en_banner_zh_card)
+            .status()
+            .expect("运行 swift 生成 QC 对抗图");
+        assert!(status.success(), "生成 QC 对抗测试图失败");
+
+        // 1) [P0-1] 3840×2160 全宽 28 行英文必须 28/28 找回
+        let fw_lines = run_ocr(&fw_4k_en).expect("4K 全宽英文 OCR");
+        let fw_text = joined(&fw_lines);
+        for i in 1..=28 {
+            let tag = format!("FWLINE{i:02}");
+            assert!(
+                fw_text.contains(&tag),
+                "[P0-1] 4K 全宽单栏漏行「{tag}」（共 {} 行）：\n{fw_text}",
+                fw_lines.len()
+            );
+        }
+
+        // 2) [P1-2] 3840×780 宽矮中文 10 行必须全部找回且无乱序丢行
+        let wide_zh_lines = run_ocr(&wide_zh).expect("3840×780 宽矮中文 OCR");
+        let wide_zh_text = joined(&wide_zh_lines);
+        for needle in ["第一行中文", "第二行中文", "第三行中文", "第四行中文", "第五行中文", "第六行中文", "第七行中文", "第八行中文", "第九行中文", "第十行中文"] {
+            assert!(
+                wide_zh_text.contains(needle),
+                "[P1-2] 3840×780 宽矮中文漏行「{needle}」（共 {} 行）：\n{wide_zh_text}",
+                wide_zh_lines.len()
+            );
+        }
+
+        // 3) [P1-3] 2560×1440 上 16 行紧排 265×256 方形英文卡片必须全部找回
+        let dense_lines = run_ocr(&dense_card).expect("265×256 密集卡片 OCR");
+        let dense_text = joined(&dense_lines);
+        for i in 1..=16 {
+            let tag = format!("CARDROW{i:02}");
+            assert!(
+                dense_text.contains(&tag),
+                "[P1-3] 265×256 密集卡片漏行「{tag}」（共 {} 行）：\n{dense_text}",
+                dense_lines.len()
+            );
+        }
+
+        // 4) [P1-1] 1100×750 含迷你柱状图的小图必须恰好 6 行、0 乱码且 trace 里 rescued=0
+        let out = Command::new(&binary)
+            .arg(&small_charts)
+            .env("SENSE_OCR_TRACE", "1")
+            .output()
+            .expect("运行带 trace 的小图 OCR");
+        assert!(out.status.success(), "小图 OCR 执行失败");
+        let trace = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            trace.contains("regions=1 rescued=0"),
+            "[P1-1] <=1280×820 小图绝不能跑阶段二补救，实际 trace: {trace}"
+        );
+        let small_lines: Vec<OcrLine> = serde_json::from_slice(&out.stdout).expect("解析小图 OCR JSON");
+        let small_text = joined(&small_lines);
+        assert_eq!(
+            small_lines.len(),
+            6,
+            "[P1-1] 小图含 6 条柱状图只能识出 6 行正文、0 条图表乱码，实际 {} 行：\n{small_text}",
+            small_lines.len()
+        );
+        for i in 1..=6 {
+            let tag = format!("SMALL{i:02}");
+            assert!(small_text.contains(&tag), "[P1-1] 小图正文漏行「{tag}」：\n{small_text}");
+        }
+
+        // 5) [R2-P1-3] 顶部英文大标题 + 12 行紧排 13px 中文卡片：全部 12 行中文必须完整救回，绝不因阶段一识出英文标题而锁死英文删光中文
+        let mixed_card_lines = run_ocr(&en_banner_zh_card).expect("英文顶栏+中文卡片 OCR");
+        let mixed_card_text = joined(&mixed_card_lines);
+        assert!(mixed_card_text.contains("GITHUB"), "[R2-P1-3] 顶部英文标题应保留：\n{mixed_card_text}");
+        for needle in ["卡片第一条", "卡片第四条", "卡片第七条", "卡片第十条", "卡片第十二条"] {
+            assert!(
+                mixed_card_text.contains(needle),
+                "[R2-P1-3] 顶部英文标题不得锁死阶段二删光下方中文「{needle}」（共 {} 行）：\n{mixed_card_text}",
+                mixed_card_lines.len()
+            );
+        }
     }
 }
