@@ -4,6 +4,35 @@
 
 ## [Unreleased]
 
+### 修复 · 2026-11-28（独立复核与三审全量闭环） — 半截漏译/改写检测、4K 表列遮挡与报价单救回、聊天词防误杀、局部透明检测与短尾拼合修复
+
+**背景**
+
+- 针对 2026-11-28 两份外部独立复核报告（独立实战复核报告 `2026-11-28_SENSE_构建与截屏修复独立复核_5bf44456.html` 的 **2 项 P1 + 6 项 P2** 与外部 QC 三审报告 `qc_review_5bf44456_round3.md` 的 **1 项 P2 + 4 项 P3**），提取完整复核证据包在真机逐项复现并全量修复（代码提交 `83dc836`；分支合主干、升级 `0.1.4`、重打通用 `.dmg` 与发布 Release 仍待用户单次授权）。
+
+**改动内容**
+
+1. **未翻译正文检测升级：覆盖半截漏译、前缀照抄与整句改写，同步修正非 ASCII URL/路径、竖线正文与中→日漏译边界（`[HTML-P1-1]` `[HTML-P2-2]` `[HTML-P2-3]` `[R3-P3-3]`）**（`sense/src-tauri/src/lang.rs`、`sense/src-tauri/src/capture.rs`）：
+   - **半截漏译 / 前缀 / 改写检测**：移除顶层 `is_echo` 短路限制，新增 `has_untranslated_latin_span`、`has_untranslated_chinese_for_ja`、`has_untranslated_foreign_latin_for_latin_target`（含单句内 `has_contiguous_foreign_src_run` 连续源词滑窗）与 `has_untranslated_non_latin_residual`；拦截「只译开头/结尾」（如 `一套手工材料 like bead jewelry...`、`商店明天会提早营业。 Please bring...`、`... 以便申请退款。`）、加 `译文：` 前缀、整句同语种英文改写、短句前缀改写及俄↔乌分句漏译，仅对失败编号定向补问 1 次并在持续失败时弹窗虚线明示；同时通过混排规则 6 守卫、`strip_short_gloss_parens` 括号专名豁免、Title Case / 驼峰保护与反引号/括号/引号附着句点内嵌 CLI 命令剥离避免合法译文误报。
+   - **非 ASCII URL/本地路径与非拉丁数字**：`script_histogram` 仅统计 `ch.is_alphabetic()`，排除阿拉伯-印度数字（`+٩٧١ ٥٠ ١٢٣ ٤٥٦٧`）等脚本数字；新增 `is_url_or_path_token`（严格校验 RFC 3986 ASCII scheme 且拒绝内部含中日文句读的黏连正文）、`looks_like_spaced_local_path` 与保留中文括号/冒号分隔符的 `strip_urls_and_paths`，完整支持 `https://example.org/настройки`、`/Users/shared/商品图片归档目录/`、`/Users/shared/Application Support/商品图片归档目录/`、`https://example.org/帮助中心常见问题`、`https://uk.wikipedia.org/wiki/Налаштування_конфіденційності` 及中文句末/括号内 URL 原样放行。
+   - **中→日漏译与竖线网页正文**：暴露 `lang::has_chinese_only`，检出中文→日语整句照抄、首词翻译、逗号半截及不含 65 字简体特征字的简/繁中文半截照抄，同时保护正常纯汉字日语标题/横幅（如 `個人情報保護方針`、`会社個人情報保護方針全面改定実施完了。`、`新製品発売記念特別価格実施中！`）；`looks_like_code_or_command` 用 `is_shell_pipe_or_type_union` 替换裸 `" | "` 一票否决（排除 `$50` 价格与普通英文词首段），使 `Please read our privacy notice | Terms and conditions apply.` 等网页竖线正文正常纳入未译检测。
+2. **4K 表格可疑窄高框替换、高置信报价单救回、聊天词放行、局部透明条检测与水平短尾拼合（`[HTML-P1-2]` `[HTML-P2-1]` `[HTML-P2-4]` `[HTML-P2-5]` `[HTML-P2-6 / R3-P2-1]` `[R3-P3-2]`）**（`sense/src-tauri/tools/ocr.swift`）：
+   - **可疑窄高列框防遮挡与防叠框**：新增 `isSuspiciousTallColumnBox`（识别 4K 密集表格整列误识出的 `П!!!!!!`、`ПП!!`、`.. ...` 等低置信/纯标点窄高框，同时保护高置信旋转轴标题 `Revenue` 与真竖排 CJK 正文）与 `reconcileSuspiciousTallBoxes`（阶段二扫描与去重改用 `trustedExisting`，救回 `>=2` 横排格或纯标点时移除旧框，单框重叠时择优替换绝不叠框）；`wordtable-3840x2160-13.png` 从 `30/50`（含 2 条乱码框）升至 **`50/50` 零乱码**，5 种规格商品表全部 100% 命中。
+   - **结构化高置信金额救回与宽表合批**：新增 `isStrongNumericRescue`（放行 `conf >= 0.5` 且结构合法的金额/小数/货币/百分比/括号百分比/4+ 位编号，屏蔽 1–3 位纯整数图表刻度及 `..12`/`12.`/`///12///`/`(((($1))))` 杂点）；阶段二集群上限放宽至 `256` 并新增抗纵坐标 1–2px 抖动的 `mergeHorizontalBandClusters` 同带水平合批；对触发 `rejectedGibberish > 0` 的图表切片禁止泄出纯数字行；`compact_1280_920_11.png` `32/40 → 40/40`，4K `prices-currency.png` `0/60 → 60/60` 零 `.. ...` 杂框。
+   - **聊天表达放行与严格子集定理**：`isLikelyGibberishRescue` 规则 1/2/3 引入多竖笔 `distinctStems >= 2`、双字母拉长叹词豁免与 `maxRun` 并列优先 `bhlid`，`isExtremeBarChartGibberish` 入口 `guard isLikelyGibberishRescue(text)` 数学保证严格子集并统一 `İ` 先折叠再小写；`titlewords.png` 恢复 **`12/12`**（保住 `Hahahahaha`、`Wooooooo`、`Hullabaloo`、`Hiiiiiii`、`Ohhhhhhh` 及罗马数字，仍 100% 拦截 `dolaoaohoh.`、`koooollll`、`hbhbhlhl.co` 等柱图幻觉）。
+   - **大图局部透明条检测与水平短尾拼合**：`cgHasTransparentPixels` 对 `> 4MP` 改用 `256×256`（256KB）`.medium` 区域平均缩采样（`< 252`），`<= 4MP` 步长封顶 `min(16, max(1, dim / 256))`，6 张 4K 局部透明条测试图（`alpha_{266,300,333}_{0,1}.png`）与细长透明图全部 **100% 检出并读出白字**；`mergeRegionLines` 水平瓦片模式 `staggerMaxRatio` 由 `0.85` 放宽至 `1.0`（保留纵带 `0.75` 与拼接后 `>= 0.70` 去重兜底），修复 `SEAM 35.0` 丢尾词 `today`；`sliceEligibleForAuto` 改用 `trustedExisting.count < 4`。
+3. **文档口径统一（`[R3-P3-1]` `[R3-P3-4]`）**（`CHANGELOG.md`、`sense/README.md`、`MAINTENANCE_RULES.md`）：
+   - 明确收窄分带纵横比表述：仅对**宽栏（`cw > 1400`）在触发多带纵向切分时**严格保证每带纵横比 `<= 2.2`（本身扁长如 `3840×780` 保持单区不切，窄于 `1400` 的多带如 `1400×821` 按 `540px` 目标带高切分最大约 `2.95`）。
+   - 统一 6K 内存指标口径：同时报告 `maximum resident set size (RSS)` 与 `peak memory footprint`，并注明画布规格（21 行 6K XDR `6016×3384` 不透明 RGBA：`OLD(08e0135)` `n=0, RSS 485.7–504.8 MiB, FP 471.1–486.6 MiB`；`R1(a7dbc1d)` `n=21, RSS 601–678 MiB, FP 604–729 MiB`；`NEW(83dc836)` `n=21, RSS 473.3–478.9 MiB, FP 345.2 MiB`；独立三审 40 行密集 6K 画布由 `993.4 MB` 降至 `589.3 MB`）。
+
+**对抗 Review 与验证**
+
+- **独立对抗复核（`c4f506a5`）**：四轮只读逐行对抗攻击——首轮检出 `0 P0 / 0 P1 / 8 P2 / 5 P3`（URL 黏连正文与反引号路径、竖线 `$50`/英文同形词、反引号/括号/句点 CLI、中→日纯汉字横幅与逗号/简繁半截、混排规则 6 与括号专名、短前缀改写与拉丁单句半截、窄高框叠框、宽表 1–2px 纵抖动合批及 `ocr.swift` 4 项 P3）；二轮 `ocr.swift` 清零，指出 `capture.rs` 2 项 P2（句末中文句号 URL、纯汉字日语比例门槛）与 2 项 P3；三轮静态推演提前抓出 2 项必红断言（`(42%)` 与无空格中文括号 URL）；全部修复实跑全绿后，四轮终审签发 **`APPROVED`（`P0 = 0, P1 = 0, P2 = 0, P3 = 0`）**。
+- **验证证据**：
+  - `swiftc -O`（`arm64` / `x86_64` `macos13.0`）零警告，`vtool minos 13.0`，`otool -L` 无 `SystemConfiguration`，双架构 `--selftest ok`；`npm run typecheck`、Vitest **32 文件 / 671 用例**、`cargo test --locked` **442 用例**（含新增 `r3_partial_prefix_paraphrase_urls_pipe_and_zh_ja_echo_boundaries` 与真 Vision `real_ocr_r3_wordtable_prices_chatwords_vertical_and_local_alpha`）全绿。
+  - 完整复核证据包与对抗对照组全过：`wordtable-3840x2160-13` **50/50** 零乱码（全部 5 种规格商品表 100%）、`compact_1280_920_11` **40/40**、`prices-currency` 4K **60/60** 与 `prices-currency-crop` **60/60**、`titlewords` **12/12**、6 张 4K 局部透明条 **6/6**、旋转轴标题 `Revenue` + 窄侧栏 6/6 + 聊天词 6/6 零图表乱码；真实二进制 E2E（含复核员原脚本 `check_original.py` & `table_request.py`）全部通过。
+- **回滚方式**：代码回滚执行 `git revert 83dc836`（及对应文档提交，无数据迁移）；本机已安装应用退出 SENSE 后执行 `rm -rf /Applications/SENSE.app && cp -R ~/cpcsoft/SENSE-app-backups/SENSE-before-ocr-missing-lines-fix.app /Applications/SENSE.app && open /Applications/SENSE.app`（或使用装前备份 `SENSE-before-r3-audit-fix.app`）。
+
 ### 修复 · 2026-11-27（外部 QC 二次复审闭环） — `--capture` 右底 `SIGBUS`、阶段一高置信防误杀、纵带重复行、6K 内存与混排补救修复
 
 **背景**
