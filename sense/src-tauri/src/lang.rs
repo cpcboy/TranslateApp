@@ -255,6 +255,22 @@ pub(crate) fn has_chinese_only(text: &str) -> bool {
     text.chars().any(|ch| CHINESE_ONLY.contains(ch))
 }
 
+/// 专用于「中→日未译检测」的纯简体非 JIS X 0208 特征字（全量核验不在日本常用/JIS X 0208 字集内，排除 `据`/`装`/`网` 等日语汉字）。
+const SIMP_NON_JP_EXTRA: &str = "库须订货单录记标页码选删编辑设备讯隐闭确办换务费账项邮签购运联复载";
+
+/// 专用于「中→日未译检测」的繁体旧字体特征字（避开 `慶應`/`渡邊`/`龍`/`萬`/`臺`/`氣`/`齊`/`廣`/`國` 等日语常见专名用字）；
+/// 调用方须仅在原文同样含汉字且存在实质重合（`src_hist.han >= 2 && (is_echo || shared >= 4)`）时启用，避免误伤英→日专名。
+const TRAD_NON_JP_HAN: &str = "這們麼嗎檢發對關體學會區醫號條處總數據單傳實兩經樣讀聽賣點來從讓圖鐵與寫畫變轉價錢證譯說錄當將專產樂藥歡觀權顯隱斷續獨擇擴歸營榮廳縣灣雙雜黨齒齡龜";
+
+pub(crate) fn has_simp_chinese_only(text: &str) -> bool {
+    text.chars()
+        .any(|ch| CHINESE_ONLY.contains(ch) || SIMP_NON_JP_EXTRA.contains(ch))
+}
+
+pub(crate) fn has_trad_chinese_non_jp(text: &str) -> bool {
+    text.chars().any(|ch| TRAD_NON_JP_HAN.contains(ch))
+}
+
 /// 汉字圈（汉字 + 假名 + 谚文）里是哪一种。
 ///
 /// **日语**：有假名，并且（没有汉字，或平假名紧挨着汉字——日语的送假名和助词（検索履歴**を**消去、経済安全保障**で**）几乎总是这样，

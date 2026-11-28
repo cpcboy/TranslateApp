@@ -2790,9 +2790,67 @@ func runSelfTest() -> Never {
           "[R3] 2 位纯整数图表刻度 40 不应走金额救回")
     check(!isStrongNumericRescue(OcrCandidateLine(text: "218.24", normalizedBox: .zero, x: 0, y: 0, w: 40, h: 12, confidence: 0.3, words: [])),
           "[R3] 低置信 0.3 数字不应走金额救回")
-    for junkNum in ["..12", "12.", "///12///", "(((($1))))"] {
+    for junkNum in ["..12", "12.", "///12///", "(((($1))))", "A1", "I0", "l1", "O2", "1g", "2m", "1q", "A$1", "12$34", "--12.50", "+-12.50", "++12.50", "--1234", "+-12%", "-$+12", "-$-12"] {
         check(!isStrongNumericRescue(OcrCandidateLine(text: junkNum, normalizedBox: .zero, x: 0, y: 0, w: 40, h: 12, confidence: 1.0, words: [])),
-              "[P3-2] 杂点标点数字串不得走金额救回：\(junkNum)")
+              "[P3-2 / R4] 杂点标点数字串或单字母图表噪点不得走金额救回：\(junkNum)")
+    }
+    for validNum in ["A$125.13", "C$138.20", "R$ 125.13", "(A$125.13)", "125.13 ₽", "125.13g", "250 g", "12.5k", "37.5°C", "125.13元", "1980円", "2026-11-28", "$-12.50", "-$12.50"] {
+        check(isStrongNumericRescue(OcrCandidateLine(text: validNum, normalizedBox: .zero, x: 0, y: 0, w: 50, h: 12, confidence: 0.9, words: [])),
+              "[R4-P2] 高置信单字母币种/量纲/多币种结构化数值应允许救回：\(validNum)")
+    }
+    for tallHalluc in ["MIlI", "ПІШЕ", "ПИЛИНІ", "ШИННІ"] {
+        check(isSuspiciousTallColumnBox(OcrCandidateLine(text: tallHalluc, normalizedBox: .zero, x: 1970, y: 1071, w: 78, h: 150, confidence: 0.5, words: [])),
+              "[R4-P1-1] 低置信竖条表格幻觉窄高框须识别为可疑：\(tallHalluc)")
+    }
+    for validAxis in ["Min", "Max", "Sum", "USD", "Line", "Limit", "Minimum", "Million", "Тонн", "ТОНН", "Линия", "ЛИНИЯ", "ЛІНІЯ", "サイズ", "합계"] {
+        check(!isSuspiciousTallColumnBox(OcrCandidateLine(text: validAxis, normalizedBox: .zero, x: 100, y: 300, w: 30, h: 120, confidence: 0.5, words: [])),
+              "[R4-P2-10] 合法旋转轴标签不得被误判为可疑窄高框：\(validAxis)")
+    }
+    // [R4-P1-7] reconcileSuspiciousTallBoxes 对宽图微字框的局部碎片、紧邻行擦边、低置信噪点不得误删合法阶段一行，完整替换与截断展开须放行
+    if let spaceMicro = CGColorSpace(name: CGColorSpace.sRGB),
+       let ctxMicro = CGContext(
+           data: nil, width: 240, height: 80, bitsPerComponent: 8, bytesPerRow: 0, space: spaceMicro,
+           bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+       ) {
+        ctxMicro.setFillColor(red: 1, green: 1, blue: 1, alpha: 1)
+        ctxMicro.fill(CGRect(x: 0, y: 0, width: 240, height: 80))
+        ctxMicro.setFillColor(red: 0, green: 0, blue: 0, alpha: 1)
+        // 在 top-down y=20..29 绘制 10px 高双竖笔模拟微字笔画（CGContext 原点在左下 -> 80 - 30 = 50）
+        for x in stride(from: 24, to: 136, by: 6) {
+            ctxMicro.fill(CGRect(x: x, y: 50, width: 2, height: 10))
+        }
+        if let cgMicro = ctxMicro.makeImage(),
+           let microRaster = Raster(cgImage: cgMicro, hasTransparency: false) {
+            let origLine = OcrCandidateLine(text: "Total: $12,450", normalizedBox: .zero, x: 20, y: 18, w: 120, h: 14, confidence: 0.9, words: [])
+            check(isUnderResolvedWideMicroBox(origLine, in: microRaster, maxRegionCropW: 3840),
+                  "[R4-P1-7] 10px 笔画 120px 宽微字框在 4K 下应判待复核")
+            // 1) 局部碎片（仅盖住右半 `$12,450`，覆盖 < 70%）不得删掉原整行，且碎片本身丢弃不叠框
+            let frag = OcrCandidateLine(text: "$12,450", normalizedBox: .zero, x: 90, y: 18, w: 50, h: 14, confidence: 0.95, words: [])
+            let rFrag = reconcileSuspiciousTallBoxes(chosen: [origLine], rescued: [frag], raster: microRaster, maxRegionCropW: 3840)
+            check(rFrag.chosen.count == 1 && rFrag.chosen[0].text == "Total: $12,450" && rFrag.keptRescued.isEmpty,
+                  "[R4-P1-7] 局部碎片不得删掉原整行或叠框")
+            // 2) 紧邻行纵擦边 3px（vOv < 0.45 * 14）不得删掉原行，且紧邻行完整保留
+            let adjRow = OcrCandidateLine(text: "Next Row: $9,100", normalizedBox: .zero, x: 20, y: 29, w: 120, h: 14, confidence: 0.95, words: [])
+            let rAdj = reconcileSuspiciousTallBoxes(chosen: [origLine], rescued: [adjRow], raster: microRaster, maxRegionCropW: 3840)
+            check(rAdj.chosen.count == 1 && rAdj.keptRescued.count == 1,
+                  "[R4-P1-7] 紧邻行 3px 擦边必须两行都保留")
+            // 3) 低置信 0.3 噪点不得替换高置信原行
+            let lowNoise = OcrCandidateLine(text: "T0tal $12,450", normalizedBox: .zero, x: 20, y: 18, w: 120, h: 14, confidence: 0.3, words: [])
+            let rNoise = reconcileSuspiciousTallBoxes(chosen: [origLine], rescued: [lowNoise], raster: microRaster, maxRegionCropW: 3840)
+            check(rNoise.chosen.count == 1 && rNoise.keptRescued.isEmpty,
+                  "[R4-P1-7] 低置信 0.3 噪点不得替换原行")
+            // 4) 完整高置信新框（覆盖 >= 70%）应干净替换原微字框
+            let cleanFull = OcrCandidateLine(text: "Total: $12,450", normalizedBox: .zero, x: 19, y: 18, w: 122, h: 14, confidence: 0.98, words: [])
+            let rFull = reconcileSuspiciousTallBoxes(chosen: [origLine], rescued: [cleanFull], raster: microRaster, maxRegionCropW: 3840)
+            check(rFull.chosen.isEmpty && rFull.keptRescued.count == 1 && rFull.keptRescued[0].confidence == 0.98,
+                  "[R4-P1-7] 完整高置信新框应干净替换原微字框")
+            // 5) 截断短词被更长高置信整词展开（如 `dres` -> `Purple dress`）应替换
+            let truncLine = OcrCandidateLine(text: "dres", normalizedBox: .zero, x: 60, y: 18, w: 32, h: 14, confidence: 0.5, words: [])
+            let expanded = OcrCandidateLine(text: "Purple dress", normalizedBox: .zero, x: 30, y: 18, w: 72, h: 14, confidence: 0.95, words: [])
+            let rExp = reconcileSuspiciousTallBoxes(chosen: [truncLine], rescued: [expanded], raster: microRaster, maxRegionCropW: 3840)
+            check(rExp.chosen.isEmpty && rExp.keptRescued.count == 1 && rExp.keptRescued[0].text == "Purple dress",
+                  "[R4-P1-7] 截断词被高置信整词展开时应替换旧截断框")
+        }
     }
     if let spaceLocA = CGColorSpace(name: CGColorSpace.sRGB),
        let ctxLocA = CGContext(
@@ -3935,8 +3993,9 @@ func findUncoveredTextClusters(_ raster: Raster, covered: [PixelRect], maxCluste
         var maxSegW: Int
     }
 
-    let stepY = H > 1200 ? 2 : 1
-    let minHits = stepY == 1 ? 3 : 2
+    // [R4-P1-1] 统一逐行扫描（stepY = 1, minHits = 3），彻底消除 >1200px 大图上 11–13px 小字表格因纵向平移 1px 落到偶行而漏检的奇偶行盲区
+    let stepY = 1
+    let minHits = 3
     let maxTotalClusters = 512
     var active: [Cluster] = []
     var finished: [Cluster] = []
@@ -4795,64 +4854,204 @@ func isSuspiciousTallColumnBox(_ line: OcrCandidateLine) -> Bool {
     guard line.confidence <= 0.52 else { return false }
     let nonspaceScalars = trimmed.unicodeScalars.filter { !CharacterSet.whitespacesAndNewlines.contains($0) }
     let alnumScalars = nonspaceScalars.filter { CharacterSet.letters.contains($0) || CharacterSet.decimalDigits.contains($0) }
-    // 2) 低置信且标点占比 >= 50%、或去重字母数字 <= 2 种（如 `П!!!!!!`、`ПП!!`）、或命中乱码/方框字
+    // 2) 低置信（<=0.52）且标点占比 >= 50%、或乱码/方框字、或非 CJK/谚文竖条幻觉：
+    //    - 1–2 种极低熵字符（如 `III`/`ПП`）
+    //    - 4+ 字符且属 ASCII 混大小写竖条组合（如 `MIlI`，不误杀正常旋转轴标签 `Line`/`Limit`/`Minimum`/`Min`/`Max`/`USD`）
+    //      或全大写/低熵西里尔竖笔组合（如 `ПІНІ`/`ПІШЕ`/`ПИЛИНІ`/`ШИННІ`，不误杀俄文词 `Тонн`/`Линия`、日文 `サイズ`、韩文 `합계`）
     if !nonspaceScalars.isEmpty && alnumScalars.count * 2 <= nonspaceScalars.count {
         return true
     }
-    let distinctAlnum = Set(String(String.UnicodeScalarView(alnumScalars)).lowercased()).count
-    if distinctAlnum <= 2 || isLikelyGibberishRescue(trimmed) || isAllBoxLike(trimmed) {
+    let hasCjkOrHangul = trimmed.unicodeScalars.contains { scalar in
+        isHan(scalar)
+            || (0x3040...0x30FF).contains(scalar.value)
+            || (0x31F0...0x31FF).contains(scalar.value)
+            || (0xFF66...0xFF9F).contains(scalar.value)
+            || (0x1100...0x11FF).contains(scalar.value)
+            || (0x3130...0x318F).contains(scalar.value)
+            || (0xAC00...0xD7AF).contains(scalar.value)
+    }
+    if !hasCjkOrHangul && !alnumScalars.isEmpty {
+        let rawAlnumStr = String(String.UnicodeScalarView(alnumScalars))
+        let lowerAlnumStr = rawAlnumStr.lowercased()
+        let distinctAlnum = Set(lowerAlnumStr).count
+        if distinctAlnum <= 2 {
+            return true
+        }
+        if alnumScalars.count >= 4 {
+            let asciiBarCount = lowerAlnumStr.filter { "il1mnh".contains($0) }.count
+            let hasInternalUpper = rawAlnumStr.dropFirst().contains(where: \.isUppercase)
+            let hasLower = rawAlnumStr.contains(where: \.isLowercase)
+            let isAsciiMixedCaseBar = distinctAlnum <= 3
+                && asciiBarCount * 4 >= lowerAlnumStr.count * 3
+                && hasInternalUpper && hasLower
+            let cyrBarCount = lowerAlnumStr.filter { "пиншілцщ".contains($0) }.count
+            let hasSquareLeg = lowerAlnumStr.contains("п") || lowerAlnumStr.contains("ш")
+            let isAllUpper = alnumScalars.allSatisfy { CharacterSet.uppercaseLetters.contains($0) || CharacterSet.decimalDigits.contains($0) }
+            let isCyrillicBar = hasSquareLeg
+                && cyrBarCount * 4 >= lowerAlnumStr.count * 3
+                && (isAllUpper || hasInternalUpper)
+                && (distinctAlnum <= 3 || lowerAlnumStr.contains("і"))
+            if isAsciiMixedCaseBar || isCyrillicBar {
+                return true
+            }
+        }
+    }
+    if isLikelyGibberishRescue(trimmed) || isAllBoxLike(trimmed) {
         return true
     }
     // 3) 极低置信（<=0.35）且非真竖排 CJK/外文正文（<3 个汉字/假名/谚文等非拉丁字母）
     return line.confidence <= 0.35 && (counts.han + counts.foreign) < 3
 }
 
-/// 阶段二高置信数值/金额救回判据：放行价格、金额、百分比、日期、编号等结构化高置信数字（如 `218.24`、`125.13`、`$19.99`、`1,280`、`42%`、`2026`），
-/// 屏蔽 1–3 位纯整数（常见图表纵轴刻度 `0`/`20`/`50`/`100`）、低置信杂点及杂点标点串（`..12`/`12.`/`///12///`/`(((($1))))`）。
+/// `[R4-P1-1 / R4-P2-2]` 判断宽幅阶段一裁剪区（`maxRegionCropW >= 2200`）中的短小识别框是否属于
+/// 1× 大图下低于 Vision 清晰分辨率的极小字号单元格（如 4K 11–14px 表格里的 `Green coal`、`dres`、`CS216 6*`、`8$203 59`）。
+/// 按框内逐行横向笔画跳变（`>= 2` 次）量出最大连续笔画纵高（桥接 1px 点画间隙），与背景色/表格实线无关；
+/// 仅当实际笔画纵高 `4..14px` 时标记为待阶段二 2× 复核（若阶段二未产出更优结果，原框完整保留，单调不降）。
+func isUnderResolvedWideMicroBox(_ line: OcrCandidateLine, in raster: Raster, maxRegionCropW: Int) -> Bool {
+    guard maxRegionCropW >= 2200 else { return false }
+    guard line.w <= 140.0, line.h <= 40.0, line.w >= line.h * 0.7 else { return false }
+    let x0 = max(0, min(raster.width - 1, clampPixel(line.x.rounded(.down))))
+    let y0 = max(0, min(raster.height - 1, clampPixel(line.y.rounded(.down))))
+    let x1 = max(x0 + 1, min(raster.width, clampPixel((line.x + line.w).rounded(.up))))
+    let y1 = max(y0 + 1, min(raster.height, clampPixel((line.y + line.h).rounded(.up))))
+    guard x1 - x0 >= 8, y1 - y0 >= 4 else { return false }
+
+    var curStart = -1
+    var curEnd = -1
+    var blankGap = 0
+    var maxBandH = 0
+    for y in y0..<y1 {
+        var transitions = 0
+        var prev = raster.rgb(x0, y)
+        var x = x0 + 1
+        while x < x1 {
+            let cur = raster.rgb(x, y)
+            if colorDistance(cur, prev) > 26 {
+                transitions += 1
+                if transitions >= 2 { break }
+            }
+            prev = cur
+            x += 1
+        }
+        if transitions >= 2 {
+            if curStart < 0 { curStart = y }
+            curEnd = y
+            blankGap = 0
+            maxBandH = max(maxBandH, curEnd - curStart + 1)
+        } else if curStart >= 0 {
+            blankGap += 1
+            if blankGap > 1 {
+                curStart = -1
+                curEnd = -1
+                blankGap = 0
+            }
+        }
+    }
+    return maxBandH >= 4 && maxBandH <= 13
+}
+
+/// 阶段二高置信数值/金额/规格救回判据：
+/// 放行价格、多币种金额（如 `218.24`、`$19.99`、`A$125.13`、`C$138.20`、`R$ 125.13`、`125.13 ₽`、`125.13元`、`1980円`）、
+/// 带常见单字母量纲/数量后缀的结构化数值（如 `125.13g`、`250 g`、`5.5m`、`2.5L`、`3.5h`、`12.5k`、`37.5°C`）、
+/// 百分比（`42%`、`(42%)`）、日期与 4+ 位编号（`1,280`、`2026`、`2026-11-28`）；
+/// 屏蔽 1–3 位纯整数图表刻度（`0`/`20`/`50`/`100`）、单字母图表噪点（`A1`/`I0`/`l1`/`O2`/`1g`/`1q`/`A$1`）及杂点标点串（`..12`/`12.`/`///12///`/`(((($1))))`）。
 func isStrongNumericRescue(_ line: OcrCandidateLine) -> Bool {
     guard line.confidence >= 0.5 else { return false }
     let trimmed = line.text.trimmingCharacters(in: .whitespacesAndNewlines)
     guard trimmed.count >= 2 else { return false }
-    let counts = letterCounts(trimmed)
-    guard counts.all == 0 else { return false }
-    let scalars = Array(trimmed.unicodeScalars.filter { !CharacterSet.whitespacesAndNewlines.contains($0) })
-    guard scalars.count >= 2 else { return false }
+
+    var body = trimmed
+    var hadOuterParens = false
+    if body.hasPrefix("(") && body.hasSuffix(")") && body.count >= 4 {
+        body = String(body.dropFirst().dropLast()).trimmingCharacters(in: .whitespacesAndNewlines)
+        hadOuterParens = true
+    }
+    guard body.count >= 2 else { return false }
+
+    let currencySymbols: Set<UnicodeScalar> = Set("$€£¥₹₩₽฿₫₴₺₪₱₦¢".unicodeScalars)
+    let lowerUnitSuffixes: Set<String> = ["g", "m", "l", "s", "h", "d", "k", "x"]
+    let upperUnitSuffixes: Set<String> = ["L", "K", "M", "B", "T", "W", "V", "A", "J", "N", "C", "F", "X"]
+    let cjkUnitSuffixes: Set<String> = ["元", "块", "円", "원"]
+
+    var hasCurrencyPrefixLetter = false
+    var hasUnitSuffix = false
+    var hadLeadingSign = false
+    var work = body
+    if let first = work.first, first == "+" || first == "-" {
+        hadLeadingSign = true
+        work = String(work.dropFirst()).trimmingCharacters(in: .whitespaces)
+    }
+
+    // 1) 单大写字母美元/比索前缀（如 `A$125.13`、`C$138.20`、`R$ 125.13`、`S$49.00`）
+    let workChars = Array(work)
+    if workChars.count >= 3,
+       workChars[0].isASCII && workChars[0].isUppercase,
+       workChars[1] == "$" {
+        hasCurrencyPrefixLetter = true
+        work = String(workChars.dropFirst()).trimmingCharacters(in: .whitespaces)
+    }
+
+    // 2) 尾部单字母 SI/数量/东亚货币单位（如 `125.13g`、`250 g`、`12.5k`、`37.5°C`、`125.13元`、`1980円`）
+    if !hasCurrencyPrefixLetter, let lastChar = work.last,
+       lastChar.unicodeScalars.allSatisfy({ CharacterSet.letters.contains($0) }) {
+        let lastStr = String(lastChar)
+        let isValidUnit = lowerUnitSuffixes.contains(lastStr)
+            || upperUnitSuffixes.contains(lastStr)
+            || cjkUnitSuffixes.contains(lastStr)
+        if isValidUnit {
+            var stem = String(work.dropLast()).trimmingCharacters(in: .whitespaces)
+            if stem.hasSuffix("°") && (lastStr == "C" || lastStr == "F") {
+                stem = String(stem.dropLast()).trimmingCharacters(in: .whitespaces)
+            }
+            if let prev = stem.last, prev.isNumber {
+                hasUnitSuffix = true
+                work = stem
+            }
+        }
+    }
+
+    guard letterCounts(work).all == 0 else { return false }
+
+    let scalars = Array(work.unicodeScalars.filter { !CharacterSet.whitespacesAndNewlines.contains($0) })
+    guard !scalars.isEmpty else { return false }
     var digits = 0
     var hasInternalSep = false
     var currencyCount = 0
     var percentCount = 0
-    var parenDepth = 0
-    var openParens = 0
     for (idx, scalar) in scalars.enumerated() {
         if CharacterSet.decimalDigits.contains(scalar) {
             digits += 1
-        } else if "$€£¥₹₩".unicodeScalars.contains(scalar) {
+        } else if currencySymbols.contains(scalar) {
             currencyCount += 1
-            if currencyCount > 1 { return false }
+            let atBoundary = idx == 0 || idx == scalars.count - 1
+            if currencyCount > 1 || !atBoundary { return false }
         } else if scalar == "%" {
             percentCount += 1
-            let atEnd = idx == scalars.count - 1
-            let beforeClosingParen = idx == scalars.count - 2 && scalars.last == ")"
-            if percentCount > 1 || (!atEnd && !beforeClosingParen) { return false }
+            if percentCount > 1 || idx != scalars.count - 1 || hasUnitSuffix || hasCurrencyPrefixLetter { return false }
         } else if ".,:/".unicodeScalars.contains(scalar) {
             let prevIsDigit = idx > 0 && CharacterSet.decimalDigits.contains(scalars[idx - 1])
             let nextIsDigit = idx + 1 < scalars.count && CharacterSet.decimalDigits.contains(scalars[idx + 1])
             guard prevIsDigit && nextIsDigit else { return false }
             hasInternalSep = true
-        } else if scalar == "(" {
-            openParens += 1
-            parenDepth += 1
-            if openParens > 1 || idx != 0 { return false }
-        } else if scalar == ")" {
-            parenDepth -= 1
-            if parenDepth < 0 || idx != scalars.count - 1 { return false }
         } else if "+-".unicodeScalars.contains(scalar) {
-            continue
+            // [R4-P3-11] 前导正负号至多出现一次（已在顶部剥离的不得在 `$` 后再出现第二次，拦截 `--12.50`/`+-12%`/`-$+12`）
+            let validLeading = !hadLeadingSign && idx == 1 && currencySymbols.contains(scalars[0])
+            let validInternalHyphen = scalar == "-"
+                && idx > 0 && CharacterSet.decimalDigits.contains(scalars[idx - 1])
+                && idx + 1 < scalars.count && CharacterSet.decimalDigits.contains(scalars[idx + 1])
+            if !validLeading && !validInternalHyphen { return false }
         } else {
             return false
         }
     }
-    guard parenDepth == 0, digits * 2 >= scalars.count - openParens * 2 else { return false }
+    if hasCurrencyPrefixLetter {
+        return currencyCount == 1 && digits >= 2 && digits * 2 >= scalars.count
+    }
+    if hasUnitSuffix {
+        return currencyCount == 0 && percentCount == 0 && digits >= 2 && digits * 2 >= scalars.count
+    }
+    guard scalars.count >= 2 || (hadOuterParens && digits >= 1 && (currencyCount > 0 || percentCount > 0)) else { return false }
+    guard digits * 2 >= scalars.count else { return false }
     if (currencyCount > 0 || percentCount > 0) && digits >= 1 { return true }
     if hasInternalSep && digits >= 2 { return true }
     return digits >= 4
@@ -4895,20 +5094,88 @@ func mergeHorizontalBandClusters(_ clusters: [PixelRect], maxGapX: Int = 140, ma
     }
 }
 
-/// `[P2-7]` 协调阶段一可疑窄高框与阶段二补救结果：
+/// `[P2-7 / R4-P1-1]` 协调阶段一可疑窄高框、宽图低清微字框与阶段二补救结果：
 /// - 纯标点无字无数字窄高框直接移除；
-/// - 框内救回 `>=2` 条横排格时移除旧窄高框并保留全部横排格；
-/// - 其余存在重叠的情形按更可信者择一，严禁新旧双框叠加输出。
+/// - 可疑窄高框内救回 `>=2` 条横排格时移除旧窄高框并保留全部横排格，其余重叠按更可信者择一；
+/// - 宽图（`maxRegionCropW >= 2200`）1× 阶段一极小字框（`isUnderResolvedWideMicroBox`）若被阶段二 2× 高清切片命中，
+///   由高清结果替换旧低清框（修好 `Green coal`→`Green coat`、`dres`→`Purple dress`、`CS216 6*`→`C$216.62`），未命中则原样保留，严禁叠框或丢行。
 func reconcileSuspiciousTallBoxes(
     chosen: [OcrCandidateLine],
-    rescued: [OcrCandidateLine]
+    rescued: [OcrCandidateLine],
+    raster: Raster? = nil,
+    maxRegionCropW: Int = 0
 ) -> (chosen: [OcrCandidateLine], keptRescued: [OcrCandidateLine]) {
     guard !rescued.isEmpty else { return (chosen, rescued) }
     var indicesToRemove = Set<Int>()
     var rescuedDropIndices = Set<Int>()
     var rescuedProtected = Set<Int>()
     for (ci, line) in chosen.enumerated() {
-        guard isSuspiciousTallColumnBox(line) else { continue }
+        let isTall = isSuspiciousTallColumnBox(line)
+        let isMicro = !isTall && raster.map { isUnderResolvedWideMicroBox(line, in: $0, maxRegionCropW: maxRegionCropW) } == true
+        guard isTall || isMicro else { continue }
+
+        if isMicro {
+            // [R4-P1-7] 强纵对齐 + 水平覆盖守卫：防止紧邻行 3.5px 擦边、局部碎片（`$12,450` 盖掉整行）或低置信 0.3 噪点删掉合法阶段一行
+            let overlappingIdx = rescued.indices.filter { ri in
+                let r = rescued[ri]
+                let vOv = min(line.y + line.h, r.y + r.h) - max(line.y, r.y)
+                let hOv = min(line.x + line.w, r.x + r.w) - max(line.x, r.x)
+                let minH = max(1.0, min(line.h, r.h))
+                let maxH = max(1.0, max(line.h, r.h))
+                let minW = max(1.0, min(line.w, r.w))
+                let midDiff = abs((line.y + line.h * 0.5) - (r.y + r.h * 0.5))
+                return vOv >= minH * 0.45 && midDiff <= maxH * 0.45 && hOv >= minW * 0.35
+            }
+            if !overlappingIdx.isEmpty {
+                let cleanIdx = overlappingIdx.filter { ri in
+                    let r = rescued[ri]
+                    return !isSuspiciousTallColumnBox(r) && r.confidence >= 0.5
+                }
+                let badIdx = overlappingIdx.filter { !cleanIdx.contains($0) }
+                // 计算 cleanIdx 对 line 的水平覆盖并集（按区间合并计算真实覆盖宽度）
+                var coveredSpans: [(Double, Double)] = cleanIdx.compactMap { ri in
+                    let r = rescued[ri]
+                    let s = max(line.x, r.x)
+                    let e = min(line.x + line.w, r.x + r.w)
+                    return e > s ? (s, e) : nil
+                }
+                coveredSpans.sort { $0.0 < $1.0 }
+                var unionHOv = 0.0
+                var curS = 0.0
+                var curE = -1.0
+                for (s, e) in coveredSpans {
+                    if curE < 0 {
+                        curS = s; curE = e
+                    } else if s <= curE {
+                        curE = max(curE, e)
+                    } else {
+                        unionHOv += (curE - curS)
+                        curS = s; curE = e
+                    }
+                }
+                if curE >= curS { unionHOv += (curE - curS) }
+                let expandsTruncated = cleanIdx.contains { ri in
+                    let r = rescued[ri]
+                    let hOv = min(line.x + line.w, r.x + r.w) - max(line.x, r.x)
+                    return hOv >= line.w * 0.55 && r.w >= line.w * 1.1 && r.text.count >= line.text.count + 2
+                }
+                if !cleanIdx.isEmpty && (unionHOv >= line.w * 0.70 || expandsTruncated) {
+                    indicesToRemove.insert(ci)
+                    for ri in cleanIdx { rescuedProtected.insert(ri) }
+                    for ri in badIdx { rescuedDropIndices.insert(ri) }
+                } else {
+                    for ri in overlappingIdx {
+                        let r = rescued[ri]
+                        let hOv = min(line.x + line.w, r.x + r.w) - max(line.x, r.x)
+                        if !cleanIdx.contains(ri) || hOv >= max(1.0, r.w) * 0.50 {
+                            rescuedDropIndices.insert(ri)
+                        }
+                    }
+                }
+            }
+            continue
+        }
+
         let trimmed = line.text.trimmingCharacters(in: .whitespacesAndNewlines)
         if letterCounts(trimmed).all == 0 && !trimmed.contains(where: \.isNumber) {
             indicesToRemove.insert(ci)
@@ -4961,7 +5228,7 @@ func reconcileSuspiciousTallBoxes(
 /// - 超宽漏检块走水平重叠瓦片并行识别 + 跨缝拼接；
 /// - `[P1-3 / R2-P2-2 / R2-P2-3]` 双语并行择优，并在图表零有效产出且已有充足正文时跳过无谓 `auto: true`，
 ///   同时对「混排卡片中仅命中少数中文行而大部切片仍未覆盖」的情形定向补跑 `auto: true` 并合并新增外文行；
-/// - 纵跨多行的低置信/纯标点可疑窄高框不遮挡补救也不拦截救回的横排格；高置信结构化金额/数值在非乱码切片内正常救回。
+/// - 纵跨多行的低置信/纯标点可疑窄高框与宽图 1× 低清微字框不遮挡补救也不拦截 2× 高清结果；高置信结构化金额/币种/量纲数值在非乱码切片内正常救回。
 private func rescueMissedLines(
     cg: CGImage,
     raster: Raster,
@@ -4971,12 +5238,16 @@ private func rescueMissedLines(
     allowBilingualSelection: Bool,
     thirdPassAllowed: Bool,
     startedAt: Date,
-    hasTransparency: Bool = false
+    hasTransparency: Bool = false,
+    maxRegionCropW: Int = 0
 ) -> [OcrCandidateLine] {
     guard Date().timeIntervalSince(startedAt) < 15.0 else { return [] }
     let fullW = Double(cg.width)
     let fullH = Double(cg.height)
-    let trustedExisting = existing.filter { !isSuspiciousTallColumnBox($0) }
+    let trustedExisting = existing.filter {
+        !isSuspiciousTallColumnBox($0)
+            && !isUnderResolvedWideMicroBox($0, in: raster, maxRegionCropW: maxRegionCropW)
+    }
     let covered = trustedExisting.map { line in
         PixelRect(
             x: clampPixel(line.x.rounded(.down)),
@@ -5408,6 +5679,7 @@ func recognizeImage(_ cg: CGImage, startedAt: Date, environment: [String: String
         // 阶段二即做中/英双语并行择优，绝不锁死英文删光中文
         let allowBilingual = !usedAutomatic && !chosenIsChinese
         let rescueLanguages = (!usedAutomatic && chosenIsChinese) ? ["zh-Hans", "en-US"] : ["en-US", "zh-Hans"]
+        let maxRegionCropW = regions.map(\.crop.w).max() ?? workCG.width
         let rescued = rescueMissedLines(
             cg: workCG,
             raster: raster,
@@ -5417,10 +5689,16 @@ func recognizeImage(_ cg: CGImage, startedAt: Date, environment: [String: String
             allowBilingualSelection: allowBilingual,
             thirdPassAllowed: thirdPassAllowed,
             startedAt: startedAt,
-            hasTransparency: false
+            hasTransparency: false,
+            maxRegionCropW: maxRegionCropW
         )
         if !rescued.isEmpty {
-            let reconciled = reconcileSuspiciousTallBoxes(chosen: chosen, rescued: rescued)
+            let reconciled = reconcileSuspiciousTallBoxes(
+                chosen: chosen,
+                rescued: rescued,
+                raster: raster,
+                maxRegionCropW: maxRegionCropW
+            )
             chosen = reconciled.chosen
             rescuedCount = reconciled.keptRescued.count
             if !reconciled.keptRescued.isEmpty {

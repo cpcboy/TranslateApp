@@ -533,7 +533,7 @@ pub(super) enum Why {
     Missing,
     Empty,
     Conflict,
-    /// 模型把明显的正文原样照抄回来，没有翻译
+    /// 模型未能按目标语言完整翻译该段正文（原样照抄、半截漏译、同语改写、错语种或丢正文）
     Untranslated,
     /// 对齐粗检：这一块的译文长度像是错位了一格
     Misaligned,
@@ -548,7 +548,7 @@ impl Why {
             Why::Missing => "模型没有给出这几条的译文".to_string(),
             Why::Empty => "模型给出的译文是空的".to_string(),
             Why::Conflict => "模型对同一条给出了两种译文".to_string(),
-            Why::Untranslated => "模型原样返回了原文，没有翻译".to_string(),
+            Why::Untranslated => "模型未完整译成目标语言".to_string(),
             Why::Misaligned => "译文的长度和原文对不上，像是错了位".to_string(),
         }
     }
@@ -2350,7 +2350,7 @@ mod tests {
         assert_eq!(persistent.failed(), 1);
         assert_eq!(persistent.translations[1], Err(Why::Untranslated));
         assert_eq!(persistent.main_reason(), Some(&Why::Untranslated));
-        assert!(Why::Untranslated.describe().contains("原样返回"));
+        assert!(Why::Untranslated.describe().contains("未完整译"));
 
         // 3) parallel = true 多分块场景下同样触发定向补问并在持久照抄时标失败
         let big: Vec<String> = (0..35).map(|i| format!("This is sample English sentence number {i} for testing.")).collect();
