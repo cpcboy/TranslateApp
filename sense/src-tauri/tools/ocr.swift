@@ -50,9 +50,9 @@ func cgHasAlpha(_ cg: CGImage) -> Bool {
     }
 }
 
-/// `[P1-4 / R2-P2-1]` 快速检测带 alpha 通道的 PNG 是否**真的存在半透明/全透明像素**。
-/// 大图（>4MP，如 6K XDR）采用 64×64（16KB）RGBA 采样上下文，避免 `CGDataProviderCopyData` 复制 81MB 整图放大峰值内存；
-/// 小/中图在 `autoreleasepool` 内直接稀疏采样四角与网格（<0.2ms），并兼容 big/little-endian 字节序。
+/// `[P1-4 / R2-P2-1 / R3]` 快速检测带 alpha 通道的 PNG 是否**真的存在半透明/全透明像素**（含大图局部窄条透明）。
+/// 大图（>4MP，如 4K/6K XDR）采用 256×256（256KB）RGBA 区域平均缩采样（`.medium`），既避免 `CGDataProviderCopyData` 复制 81MB 放大峰值内存，
+/// 又消除 64×64 最近邻采样跳过 20–35px 局部透明条的盲区；小/中图在 `autoreleasepool` 内用 256 网格稀疏直读（<0.2ms），兼容 big/little-endian。
 func cgHasTransparentPixels(_ cg: CGImage) -> Bool {
     guard cgHasAlpha(cg) else { return false }
     let w = cg.width
@@ -60,8 +60,8 @@ func cgHasTransparentPixels(_ cg: CGImage) -> Bool {
     guard w > 0, h > 0 else { return false }
     return autoreleasepool {
         if w * h > 4_000_000, let space = CGColorSpace(name: CGColorSpace.sRGB) {
-            let sw = min(w, 64)
-            let sh = min(h, 64)
+            let sw = min(w, 256)
+            let sh = min(h, 256)
             var rgbaBuf = [UInt8](repeating: 0, count: sw * sh * 4)
             let ok = rgbaBuf.withUnsafeMutableBytes { raw -> Bool in
                 guard let ctx = CGContext(
@@ -73,14 +73,14 @@ func cgHasTransparentPixels(_ cg: CGImage) -> Bool {
                     space: space,
                     bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
                 ) else { return false }
-                ctx.interpolationQuality = .none
+                ctx.interpolationQuality = .medium
                 ctx.draw(cg, in: CGRect(x: 0, y: 0, width: sw, height: sh))
                 return true
             }
             if ok {
                 var idx = 3
                 while idx < rgbaBuf.count {
-                    if rgbaBuf[idx] < 250 { return true }
+                    if rgbaBuf[idx] < 252 { return true }
                     idx += 4
                 }
                 return false
@@ -115,9 +115,9 @@ func cgHasTransparentPixels(_ cg: CGImage) -> Bool {
                 for (cx, cy) in corners {
                     if ptr[cy * bpr + cx * 4 + aOff] < 250 { return true }
                 }
-                // 再按稀疏网格采样内部（步长使采样总量 ~4096 像素，<0.1ms）
-                let stepX = max(1, w / 64)
-                let stepY = max(1, h / 64)
+                // 再按细网格采样内部（步长封顶 16px，避免极端细长图如 400×9000 跳过局部窄条透明，<0.3ms，零拷贝）
+                let stepX = min(16, max(1, w / 256))
+                let stepY = min(16, max(1, h / 256))
                 var y = 0
                 while y < h {
                     let rowBase = y * bpr + aOff
@@ -2728,6 +2728,97 @@ func runSelfTest() -> Never {
         }
     }
 
+    // [R3] 独立复核边界自检：聊天拉长/笑声词放行、极端柱图子集对称、水平瓦片 35px 短尾拼合、可疑窄高框判据与防叠框协调、宽表纵抖动水平合批、高置信结构化金额判据、4K/细长图局部透明条检测
+    for chatValid in ["Hahahahaha", "Wooooooo", "Hullabaloo", "Nooooooo", "Sooooooo", "Hallelujah", "bilibili.com", "Hiiiiiii", "Ohhhhhhh", "Ahhhhhhh", "Shhhhhhh", "MMMDIIII", "MDCCCLXXXIIII", "DDDDLLLL"] {
+        check(!isLikelyGibberishRescue(chatValid), "[R3] 真实词/聊天表达/罗马数字不得误杀(低置信)：\(chatValid)")
+        check(!isExtremeBarChartGibberish(chatValid), "[R3] 真实词/聊天表达/罗马数字不得误杀(高置信)：\(chatValid)")
+    }
+    for extremeJunk in ["dolaoaohoh.", "lahanoollhh", "balaholhoaalohnh", "dabohohnhohholhı", "badodolhalohnh", "kullullll", "koooollll", "doobooooooohold", "allalallll", "hbhbhlhl.co"] {
+        check(isLikelyGibberishRescue(extremeJunk), "[R3] 柱状图伪字应拦截(低置信)：\(extremeJunk)")
+        check(isExtremeBarChartGibberish(extremeJunk), "[R3] 柱状图伪字应拦截(高置信)：\(extremeJunk)")
+    }
+    let seamLeft = OcrCandidateLine(text: "Shipping information is available from the service team", normalizedBox: .zero, x: 100, y: 100, w: 680, h: 18, confidence: 1.0, words: [])
+    let seamRight = OcrCandidateLine(text: "available from the service team today", normalizedBox: .zero, x: 500, y: 100, w: 315, h: 18, confidence: 1.0, words: [])
+    let seamMerged = mergeRegionLines([
+        RegionCandidate(line: seamLeft, interiorMargin: 40, isOwner: true),
+        RegionCandidate(line: seamRight, interiorMargin: 40, isOwner: true),
+    ], fullWidth: 2400, fullHeight: 400, allowGeometricFallback: true)
+    check(seamMerged.count == 1 && seamMerged[0].text == "Shipping information is available from the service team today",
+          "[R3-P2-1] 水平瓦片 35px 短尾须完整拼合不丢尾词，实际：\(seamMerged.map(\.text))")
+    check(isSuspiciousTallColumnBox(OcrCandidateLine(text: "П!!!!!!", normalizedBox: .zero, x: 1760, y: 920, w: 78, h: 290, confidence: 0.3, words: [])),
+          "[R3] 低置信列误识 П!!!!!! 应判可疑窄高框")
+    check(isSuspiciousTallColumnBox(OcrCandidateLine(text: ".. ...", normalizedBox: .zero, x: 1752, y: 909, w: 56, h: 346, confidence: 0.5, words: [])),
+          "[R3] 纯标点窄高框 .. ... 应判可疑窄高框")
+    check(!isSuspiciousTallColumnBox(OcrCandidateLine(text: "中文竖排标题正文", normalizedBox: .zero, x: 100, y: 100, w: 24, h: 240, confidence: 0.5, words: [])),
+          "[R3] 真实中文竖排正文不得误判为可疑窄高框")
+    check(!isSuspiciousTallColumnBox(OcrCandidateLine(text: "Revenue", normalizedBox: .zero, x: 20, y: 100, w: 20, h: 140, confidence: 0.85, words: [])),
+          "[R3] 高置信旋转轴标题不得误判为可疑窄高框")
+    // [P2-7] 可疑窄高框重识出同位置竖框时绝不叠出双框
+    let lowVertOld = OcrCandidateLine(text: "Quarterly Revenue", normalizedBox: .zero, x: 40, y: 200, w: 48, h: 200, confidence: 0.3, words: [])
+    let lowVertDup = OcrCandidateLine(text: "Quarterly Revenue", normalizedBox: .zero, x: 40, y: 200, w: 48, h: 200, confidence: 0.3, words: [])
+    let recSame = reconcileSuspiciousTallBoxes(chosen: [lowVertOld], rescued: [lowVertDup])
+    check(recSame.chosen.count + recSame.keptRescued.count == 1,
+          "[P2-7] 同置信重叠竖框不得双框叠加，实际：\(recSame.chosen.count)+\(recSame.keptRescued.count)")
+    let highVertNew = OcrCandidateLine(text: "Quarterly Revenue", normalizedBox: .zero, x: 40, y: 200, w: 48, h: 200, confidence: 0.85, words: [])
+    let recUpgrade = reconcileSuspiciousTallBoxes(chosen: [lowVertOld], rescued: [highVertNew])
+    check(recUpgrade.chosen.isEmpty && recUpgrade.keptRescued.count == 1 && recUpgrade.keptRescued[0].confidence == 0.85,
+          "[P2-7] 高置信新框应干净替换低置信旧框不叠框")
+    // [P2-8] 宽表同行各列 1-2px 纵坐标抖动须合并为同一水平带
+    let jitterCols = [
+        PixelRect(x: 100, y: 100, w: 60, h: 16),
+        PixelRect(x: 200, y: 101, w: 60, h: 16),
+        PixelRect(x: 300, y: 102, w: 60, h: 16),
+        PixelRect(x: 400, y: 100, w: 60, h: 16),
+        PixelRect(x: 500, y: 101, w: 60, h: 16),
+    ]
+    let mergedBands = mergeHorizontalBandClusters(jitterCols)
+    check(mergedBands.count == 1 && mergedBands[0].x == 100 && mergedBands[0].right == 560,
+          "[P2-8] 1-2px 纵抖动同行 5 列须合为 1 条水平带，实际：\(mergedBands)")
+    check(isStrongNumericRescue(OcrCandidateLine(text: "218.24", normalizedBox: .zero, x: 0, y: 0, w: 40, h: 12, confidence: 1.0, words: [])),
+          "[R3] 高置信金额 218.24 应允许救回")
+    check(isStrongNumericRescue(OcrCandidateLine(text: "$19.99", normalizedBox: .zero, x: 0, y: 0, w: 40, h: 12, confidence: 0.9, words: [])),
+          "[R3] 高置信货币 $19.99 应允许救回")
+    check(isStrongNumericRescue(OcrCandidateLine(text: "42%", normalizedBox: .zero, x: 0, y: 0, w: 30, h: 12, confidence: 0.9, words: [])),
+          "[R3] 高置信百分比 42% 应允许救回")
+    check(isStrongNumericRescue(OcrCandidateLine(text: "(42%)", normalizedBox: .zero, x: 0, y: 0, w: 36, h: 12, confidence: 0.9, words: [])),
+          "[R3] 高置信括号百分比 (42%) 应允许救回")
+    check(isStrongNumericRescue(OcrCandidateLine(text: "(12.5%)", normalizedBox: .zero, x: 0, y: 0, w: 46, h: 12, confidence: 0.9, words: [])),
+          "[R3] 高置信括号小数百分比 (12.5%) 应允许救回")
+    check(isStrongNumericRescue(OcrCandidateLine(text: "($19)", normalizedBox: .zero, x: 0, y: 0, w: 36, h: 12, confidence: 0.9, words: [])),
+          "[R3] 高置信括号负数金额 ($19) 应允许救回")
+    check(!isStrongNumericRescue(OcrCandidateLine(text: "40", normalizedBox: .zero, x: 0, y: 0, w: 20, h: 12, confidence: 1.0, words: [])),
+          "[R3] 2 位纯整数图表刻度 40 不应走金额救回")
+    check(!isStrongNumericRescue(OcrCandidateLine(text: "218.24", normalizedBox: .zero, x: 0, y: 0, w: 40, h: 12, confidence: 0.3, words: [])),
+          "[R3] 低置信 0.3 数字不应走金额救回")
+    for junkNum in ["..12", "12.", "///12///", "(((($1))))"] {
+        check(!isStrongNumericRescue(OcrCandidateLine(text: junkNum, normalizedBox: .zero, x: 0, y: 0, w: 40, h: 12, confidence: 1.0, words: [])),
+              "[P3-2] 杂点标点数字串不得走金额救回：\(junkNum)")
+    }
+    if let spaceLocA = CGColorSpace(name: CGColorSpace.sRGB),
+       let ctxLocA = CGContext(
+           data: nil, width: 3840, height: 2160, bitsPerComponent: 8, bytesPerRow: 0, space: spaceLocA,
+           bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+       ) {
+        ctxLocA.setFillColor(red: 1, green: 1, blue: 1, alpha: 1)
+        ctxLocA.fill(CGRect(x: 0, y: 0, width: 3840, height: 2160))
+        ctxLocA.clear(CGRect(x: 80, y: 2160 - 296, width: 520, height: 26))
+        if let cgLocA = ctxLocA.makeImage() {
+            check(cgHasTransparentPixels(cgLocA), "[R3] 4K 局部 26px 透明条必须被 cgHasTransparentPixels 检出")
+        }
+    }
+    if let spaceTall = CGColorSpace(name: CGColorSpace.sRGB),
+       let ctxTall = CGContext(
+           data: nil, width: 400, height: 9000, bitsPerComponent: 8, bytesPerRow: 0, space: spaceTall,
+           bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+       ) {
+        ctxTall.setFillColor(red: 1, green: 1, blue: 1, alpha: 1)
+        ctxTall.fill(CGRect(x: 0, y: 0, width: 400, height: 9000))
+        ctxTall.clear(CGRect(x: 40, y: 4500, width: 200, height: 24))
+        if let cgTall = ctxTall.makeImage() {
+            check(cgHasTransparentPixels(cgTall), "[P3-3] <=4MP 细长图 (400×9000) 局部 24px 透明条必须被检出")
+        }
+    }
+
     if failures.isEmpty {
         print("selftest ok")
         exit(0)
@@ -3653,7 +3744,7 @@ func stitchHorizontalLines(
 }
 
 /// 判断两条同视觉行候选框是否为「互不包含的交错跨缝续段」（一方在左侧伸出 >12px、另一方在右侧伸出 >12px 且中间重叠不超过上限）。
-/// `[R2-P1-3]` 增加最大水平重叠比上限（纵带合并 `<=0.75`，水平瓦片 `<=0.85`），避免同正文行跨纵带抖动 15px（98% 重叠）逃逸主去重。
+/// `[R2-P1-3 / R3-P2-1]` 纵带合并保持水平重叠比 `<=0.75`（防跨纵带抖动重复行），水平瓦片放宽至 `1.0` 并在拼接后以 `>=0.70` 二次去重兜底。
 private func isStaggeredHorizontalOverlap(_ a: OcrCandidateLine, _ b: OcrCandidateLine, maxOverlapRatio: Double = 0.75) -> Bool {
     let minH = min(a.h, b.h)
     let maxH = max(a.h, b.h)
@@ -3695,7 +3786,9 @@ func mergeRegionLines(
         if lk != rk { return lk > rk }
         return readingOrderBefore(lhs.line, rhs.line)
     }
-    let staggerMaxRatio = allowGeometricFallback ? 0.85 : 0.75
+    // [R3-P2-1] 水平瓦片模式（allowGeometricFallback == true）允许跨 280px 瓦片缝仅伸出 13..49px 的短尾/短头进入 stitchHorizontalLines 拼合，
+    // 未拼合的高重叠残留由下方 >= 0.70 二次去重兜底，纵带模式仍保持 0.75 上限
+    let staggerMaxRatio = allowGeometricFallback ? 1.0 : 0.75
     var kept: [OcrCandidateLine] = []
     kept.reserveCapacity(sorted.count)
     for item in sorted {
@@ -4319,9 +4412,9 @@ func isLikelyGibberishRescue(_ text: String) -> Bool {
         }
     }
 
-    func foldBarLetter(_ ch: Character) -> Character {
-        if ch == "ı" || ch == "İ" { return "i" }
-        return ch
+    func foldBarLettersLower(_ s: String) -> [Character] {
+        let prefolded = String(s.map { ($0 == "ı" || $0 == "İ") ? "i" : $0 })
+        return Array(prefolded.lowercased())
     }
 
     func isRomanNumeral(_ s: String) -> Bool {
@@ -4349,7 +4442,7 @@ func isLikelyGibberishRescue(_ text: String) -> Bool {
         guard !left.isEmpty, (2...6).contains(right.count),
               left.last?.isLetter == true,
               right.allSatisfy({ $0.isASCII && $0.isLetter }) else { return false }
-        let folded = String(stripped.lowercased().map(foldBarLetter))
+        let folded = String(foldBarLettersLower(stripped))
         return !hasBarChartGibberishCluster(folded)
     }
 
@@ -4366,17 +4459,23 @@ func isLikelyGibberishRescue(_ text: String) -> Bool {
         guard n >= 5 else { return false }
         let pure = String(String.UnicodeScalarView(letters))
         if isRomanNumeral(pure) { return false }
-        let lowerLetters = Array(pure.lowercased()).map(foldBarLetter)
+        let lowerLetters = foldBarLettersLower(pure)
         let barAlpha = lowerLetters.filter { "abdhloui".contains($0) }.count
+        let distinctStems = Set(lowerLetters.filter { "bdhl".contains($0) }).count
 
-        // 规则 1：4+ 个连续相同字母必为非自然词（`llll`/`oooo`）；3 个连续相同字母须同时属柱图竖笔 `bhlod` 且整词 >= 85% 属柱图字母集（放行德语 `Bestellliste`/`Schifffahrt`/`Ballladung`）
+        var freq: [Character: Int] = [:]
+        for ch in lowerLetters { freq[ch, default: 0] += 1 }
+
+        // 规则 1：4+ 连同字母仅在重复字符属竖笔 `bhlid`（如 `kullullll`、`koooollll`）或整词 >=90% 竖条字母且含 >=2 种竖笔字母（如 `doobooooooohold`）时拦截；
+        // 放行聊天拉长叹词（`Wooooooo`/`Nooooooo`/`Sooooooo`/`Yeeeeees`/`Hiiiiiii`/`Ohhhhhhh`/`Ahhhhhhh`/`Shhhhhhh`）；
+        // 3 连同字母须属 `bhlod` 且 >=85% 柱图字母（放行德语 `Bestellliste`/`Ballladung`）
         var run = 1
         var maxRun = 1
         var maxRunChar: Character = lowerLetters[0]
         for i in 1..<lowerLetters.count {
             if lowerLetters[i] == lowerLetters[i - 1] {
                 run += 1
-                if run > maxRun {
+                if run > maxRun || (run == maxRun && "bhlid".contains(lowerLetters[i]) && !"bhlid".contains(maxRunChar)) {
                     maxRun = run
                     maxRunChar = lowerLetters[i]
                 }
@@ -4384,28 +4483,31 @@ func isLikelyGibberishRescue(_ text: String) -> Bool {
                 run = 1
             }
         }
-        if maxRun >= 4 { return true }
-        if maxRun == 3 && "bhlod".contains(maxRunChar) && barAlpha * 20 >= n * 17 {
-            return true
+        let isStretchedInterjection = freq.count == 2 && distinctStems <= 1 && maxRun >= n - 2 && !"bdl".contains(maxRunChar)
+        if !isStretchedInterjection {
+            if maxRun >= 4 && ("bhlid".contains(maxRunChar) || (barAlpha * 10 >= n * 9 && distinctStems >= 2)) {
+                return true
+            }
+            if maxRun == 3 && "bhlod".contains(maxRunChar) && barAlpha * 20 >= n * 17 {
+                return true
+            }
         }
 
-        var freq: [Character: Int] = [:]
-        for ch in lowerLetters { freq[ch, default: 0] += 1 }
-        // 规则 2：低熵竖条柱状图幻觉单串：
-        // - 10+ 字母、<=5 种字母且 >=90% 属 `{a,b,d,h,l,o,u,i}`（拦截 `dolaoaohoh.`/`lahanoollhh`，放行 `Hallelujah` 80%/6种）；
+        // 规则 2：低熵竖条柱状图幻觉单串（须含 >=2 种竖笔字母 `{b,d,h,l}`，放行 `Hahahahaha` 等单辅音笑声与 `Hullabaloo`/`Hallelujah`）：
+        // - 10+ 字母、<=5 种字母且 >=90% 属 `{a,b,d,h,l,o,u,i}`（拦截 `dolaoaohoh.`/`lahanoollhh`）；
         // - 或 12+ 字母、<=6 种字母且 >=84% 属 `{a,b,d,h,l,o,u,i}`（拦截 `balaholhoaalohnh`/`dolohnhohahnh`/`allahabadhool`）；
         // - 或 10+ 字母、>=85% 属 `{a,b,d,h,l,o,u,i}` 且含不可能柱图辅音簇（拦截 `dabohohnhohholhı`/`badodolhalohnh`）
-        if n >= 10 && freq.count <= 5 && barAlpha * 10 >= n * 9 {
+        if distinctStems >= 2 && n >= 10 && freq.count <= 5 && barAlpha * 10 >= n * 9 {
             return true
         }
-        if n >= 12 && freq.count <= 6 && barAlpha * 25 >= n * 21 {
+        if distinctStems >= 2 && n >= 12 && freq.count <= 6 && barAlpha * 25 >= n * 21 {
             return true
         }
         if n >= 10 && barAlpha * 20 >= n * 17 && hasBarChartGibberishCluster(String(lowerLetters)) {
             return true
         }
-        // 规则 3：6+ 字母词仅含 <=3 种字母，且主导竖笔画字符（l/i/b/h/d）占比 >= 60%（如 `lulell`）
-        if n >= 6 && freq.count <= 3,
+        // 规则 3：6+ 字母词仅含 <=3 种字母，且主导竖笔画字符（l/i/b/h/d）占比 >= 60%（如 `lulell`，放行 `Hiiiiiii`/`Ohhhhhhh` 等双字母叹词）
+        if !isStretchedInterjection && n >= 6 && freq.count <= 3,
            let top = freq.max(by: { $0.value < $1.value }),
            "libhd".contains(top.key),
            top.value * 5 >= n * 3 {
@@ -4438,7 +4540,7 @@ func isLikelyGibberishRescue(_ text: String) -> Bool {
     }
     // 规则 4：2–3 词短串须同时满足「>=85% 柱图竖条字母 + 含不可能柱图辅音簇」（精准拦截 `dolabdh nahı`，绝不因土耳其语合法字母 `ı` 误杀 `Alındı, halloldu`/`Adalı halı buldu`）
     if tokens.count <= 3 {
-        let foldedLower = String(trimmed.lowercased().map(foldBarLetter))
+        let foldedLower = String(foldBarLettersLower(trimmed))
         if hasBarChartGibberishCluster(foldedLower) {
             let allLetters = Array(foldedLower).filter { ch in
                 ch.unicodeScalars.allSatisfy { CharacterSet.letters.contains($0) }
@@ -4454,10 +4556,11 @@ func isLikelyGibberishRescue(_ text: String) -> Bool {
     return false
 }
 
-/// `[R2-P1-2]` 阶段一高置信（`confidence >= 0.85`）专用极端柱状图乱码拦截：
-/// 仅拦截极高重复度 / `>=90%` 竖条字母单串（如 `dolaoaohoh.`、`lahanoollhh`、`dabohohnhohholhı`、`badodolhalohnh`、`kullullll`），
-/// 绝不误杀正常词、域名、数字编号、下划线/连字符标识符或任何常规多词标题。
+/// `[R2-P1-2 / R3-P3-2]` 阶段一高置信（`confidence >= 0.85`）专用极端柱状图乱码拦截（数学严格子集：必先满足 `isLikelyGibberishRescue`）：
+/// 仅拦截极高重复度 / 低熵多竖笔柱状图单串（如 `dolaoaohoh.`、`lahanoollhh`、`dabohohnhohholhı`、`badodolhalohnh`、`kullullll`、`doobooooooohold`），
+/// 绝不误杀正常词、罗马数字、聊天表达（`Hahahahaha`/`Wooooooo`/`Hiiiiiii`/`Ohhhhhhh`）、`Hullabaloo`、域名、数字编号、标识符或任何常规多词标题。
 func isExtremeBarChartGibberish(_ text: String) -> Bool {
+    guard isLikelyGibberishRescue(text) else { return false }
     let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !trimmed.isEmpty else { return true }
     let tokens = trimmed.split(whereSeparator: { $0.isWhitespace }).map(String.init)
@@ -4468,42 +4571,40 @@ func isExtremeBarChartGibberish(_ text: String) -> Bool {
         || raw.contains("_") || raw.contains("-") || raw.contains("/") || raw.contains(where: \.isNumber) {
         return false
     }
-    // 排除裸域名（`bilibili.com`）
-    let stripped = raw.trimmingCharacters(in: CharacterSet.punctuationCharacters)
-    if let dotIdx = stripped.lastIndex(of: ".") {
-        let left = stripped[..<dotIdx]
-        let right = stripped[stripped.index(after: dotIdx)...]
-        if !left.isEmpty && (2...6).contains(right.count) && left.last?.isLetter == true && right.allSatisfy({ $0.isASCII && $0.isLetter }) {
-            return false
-        }
-    }
-    for scalar in trimmed.unicodeScalars {
-        if scalar.value >= 0x0370 && CharacterSet.letters.contains(scalar) { return false }
-    }
-    let letters = raw.unicodeScalars.filter { CharacterSet.letters.contains($0) }
-    let n = letters.count
-    guard n >= 8 else { return false }
-    let pure = String(String.UnicodeScalarView(letters))
-    let lowerLetters: [Character] = Array(pure.lowercased()).map { ($0 == "ı" || $0 == "İ") ? "i" : $0 }
-    let barAlpha = lowerLetters.filter { "abdhloui".contains($0) }.count
-    var run = 1
-    var maxRun = 1
-    for i in 1..<lowerLetters.count {
-        if lowerLetters[i] == lowerLetters[i - 1] {
-            run += 1
-            if run > maxRun { maxRun = run }
-        } else {
-            run = 1
-        }
-    }
-    if maxRun >= 4 { return true }
-    let distinct = Set(lowerLetters).count
-    if n >= 10 && distinct <= 6 && barAlpha * 10 >= n * 9 { return true }
-    let foldedStr = String(lowerLetters)
     let extremeClusters = [
         "bdh", "bhb", "dlb", "hbh", "hbl", "hdb", "hdh", "hlb", "hlh", "hnh",
         "lbd", "lbh", "ldb", "lhb", "lhl", "bhh", "dhh", "bbh", "bho", "hhb",
     ]
+    let letters = raw.unicodeScalars.filter { CharacterSet.letters.contains($0) }
+    let n = letters.count
+    guard n >= 8 else { return false }
+    let pure = String(String.UnicodeScalarView(letters))
+    let prefolded = String(pure.map { ($0 == "ı" || $0 == "İ") ? "i" : $0 })
+    let lowerLetters: [Character] = Array(prefolded.lowercased())
+    let barAlpha = lowerLetters.filter { "abdhloui".contains($0) }.count
+    let distinctStems = Set(lowerLetters.filter { "bdhl".contains($0) }).count
+    var run = 1
+    var maxRun = 1
+    var maxRunChar: Character = lowerLetters[0]
+    for i in 1..<lowerLetters.count {
+        if lowerLetters[i] == lowerLetters[i - 1] {
+            run += 1
+            if run > maxRun || (run == maxRun && "bhlid".contains(lowerLetters[i]) && !"bhlid".contains(maxRunChar)) {
+                maxRun = run
+                maxRunChar = lowerLetters[i]
+            }
+        } else {
+            run = 1
+        }
+    }
+    if maxRun >= 4 && ("bhlid".contains(maxRunChar) || (barAlpha * 10 >= n * 9 && distinctStems >= 2)) {
+        return true
+    }
+    let distinct = Set(lowerLetters).count
+    if distinctStems >= 2 && ((n >= 10 && distinct <= 5 && barAlpha * 10 >= n * 9) || (n >= 12 && distinct <= 6 && barAlpha * 25 >= n * 21)) {
+        return true
+    }
+    let foldedStr = String(lowerLetters)
     return n >= 10 && barAlpha * 20 >= n * 17 && extremeClusters.contains { foldedStr.contains($0) }
 }
 
@@ -4679,12 +4780,188 @@ private func recognizeRescueSlice(
     return mergeRegionLines(collector.candidates, fullWidth: fullW, fullHeight: fullH, allowGeometricFallback: true)
 }
 
+/// 判断一条阶段一识别框是否属于「纵跨多行小字表格列产生的可疑窄高误识框」（如 4K 表格整列被读成 `П!!!!!!` / `ПП!!` / `.. ...`）。
+/// 这类框在阶段二不遮挡像素扫描、也不拦掉下方救回的横排格；仅当阶段二在其内实际救回 `>=2` 行横排内容（或框本身纯标点无字无数字、或被更高置信单框替代）时才替换移除，
+/// 真实竖排中日文正文（`counts.han + counts.foreign >= 3` 且字母为主）或有效旋转坐标轴标题不会被误删。
+func isSuspiciousTallColumnBox(_ line: OcrCandidateLine) -> Bool {
+    guard line.h >= 60.0, line.h > line.w * 1.6 else { return false }
+    let trimmed = line.text.trimmingCharacters(in: .whitespacesAndNewlines)
+    let counts = letterCounts(trimmed)
+    let hasDigit = trimmed.contains(where: \.isNumber)
+    // 1) 纯标点/杂点窄高框（如 `.. ...`、`!!!!`），无论置信度高低均不可信
+    if counts.all == 0 && !hasDigit {
+        return true
+    }
+    guard line.confidence <= 0.52 else { return false }
+    let nonspaceScalars = trimmed.unicodeScalars.filter { !CharacterSet.whitespacesAndNewlines.contains($0) }
+    let alnumScalars = nonspaceScalars.filter { CharacterSet.letters.contains($0) || CharacterSet.decimalDigits.contains($0) }
+    // 2) 低置信且标点占比 >= 50%、或去重字母数字 <= 2 种（如 `П!!!!!!`、`ПП!!`）、或命中乱码/方框字
+    if !nonspaceScalars.isEmpty && alnumScalars.count * 2 <= nonspaceScalars.count {
+        return true
+    }
+    let distinctAlnum = Set(String(String.UnicodeScalarView(alnumScalars)).lowercased()).count
+    if distinctAlnum <= 2 || isLikelyGibberishRescue(trimmed) || isAllBoxLike(trimmed) {
+        return true
+    }
+    // 3) 极低置信（<=0.35）且非真竖排 CJK/外文正文（<3 个汉字/假名/谚文等非拉丁字母）
+    return line.confidence <= 0.35 && (counts.han + counts.foreign) < 3
+}
+
+/// 阶段二高置信数值/金额救回判据：放行价格、金额、百分比、日期、编号等结构化高置信数字（如 `218.24`、`125.13`、`$19.99`、`1,280`、`42%`、`2026`），
+/// 屏蔽 1–3 位纯整数（常见图表纵轴刻度 `0`/`20`/`50`/`100`）、低置信杂点及杂点标点串（`..12`/`12.`/`///12///`/`(((($1))))`）。
+func isStrongNumericRescue(_ line: OcrCandidateLine) -> Bool {
+    guard line.confidence >= 0.5 else { return false }
+    let trimmed = line.text.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard trimmed.count >= 2 else { return false }
+    let counts = letterCounts(trimmed)
+    guard counts.all == 0 else { return false }
+    let scalars = Array(trimmed.unicodeScalars.filter { !CharacterSet.whitespacesAndNewlines.contains($0) })
+    guard scalars.count >= 2 else { return false }
+    var digits = 0
+    var hasInternalSep = false
+    var currencyCount = 0
+    var percentCount = 0
+    var parenDepth = 0
+    var openParens = 0
+    for (idx, scalar) in scalars.enumerated() {
+        if CharacterSet.decimalDigits.contains(scalar) {
+            digits += 1
+        } else if "$€£¥₹₩".unicodeScalars.contains(scalar) {
+            currencyCount += 1
+            if currencyCount > 1 { return false }
+        } else if scalar == "%" {
+            percentCount += 1
+            let atEnd = idx == scalars.count - 1
+            let beforeClosingParen = idx == scalars.count - 2 && scalars.last == ")"
+            if percentCount > 1 || (!atEnd && !beforeClosingParen) { return false }
+        } else if ".,:/".unicodeScalars.contains(scalar) {
+            let prevIsDigit = idx > 0 && CharacterSet.decimalDigits.contains(scalars[idx - 1])
+            let nextIsDigit = idx + 1 < scalars.count && CharacterSet.decimalDigits.contains(scalars[idx + 1])
+            guard prevIsDigit && nextIsDigit else { return false }
+            hasInternalSep = true
+        } else if scalar == "(" {
+            openParens += 1
+            parenDepth += 1
+            if openParens > 1 || idx != 0 { return false }
+        } else if scalar == ")" {
+            parenDepth -= 1
+            if parenDepth < 0 || idx != scalars.count - 1 { return false }
+        } else if "+-".unicodeScalars.contains(scalar) {
+            continue
+        } else {
+            return false
+        }
+    }
+    guard parenDepth == 0, digits * 2 >= scalars.count - openParens * 2 else { return false }
+    if (currencyCount > 0 || percentCount > 0) && digits >= 1 { return true }
+    if hasInternalSep && digits >= 2 { return true }
+    return digits >= 4
+}
+
+/// `[P2-8]` 按 `x` 升序并在活跃同带中反向查找左邻批次做水平合并（抗同行各列 1–2px 纵坐标抖动），
+/// 防止宽表格（纵向合批后仍超 24 块）被 24 片上限截断右侧/底部列。
+func mergeHorizontalBandClusters(_ clusters: [PixelRect], maxGapX: Int = 140, maxWidth: Int = 1400) -> [PixelRect] {
+    guard clusters.count >= 2 else { return clusters }
+    let byX = clusters.sorted { a, b in
+        if a.x != b.x { return a.x < b.x }
+        return a.y < b.y
+    }
+    var merged: [PixelRect] = []
+    for c in byX {
+        var didMerge = false
+        for i in merged.indices.reversed() {
+            let b = merged[i]
+            if abs(c.y - b.y) <= 28,
+               abs(c.bottom - b.bottom) <= 28,
+               c.x - b.right >= -16,
+               c.x - b.right <= maxGapX,
+               max(b.right, c.right) - min(b.x, c.x) <= maxWidth {
+                let nx = min(b.x, c.x)
+                let ny = min(b.y, c.y)
+                let nr = max(b.right, c.right)
+                let nb = max(b.bottom, c.bottom)
+                merged[i] = PixelRect(x: nx, y: ny, w: nr - nx, h: nb - ny)
+                didMerge = true
+                break
+            }
+        }
+        if !didMerge {
+            merged.append(c)
+        }
+    }
+    return merged.sorted { a, b in
+        if a.y != b.y { return a.y < b.y }
+        return a.x < b.x
+    }
+}
+
+/// `[P2-7]` 协调阶段一可疑窄高框与阶段二补救结果：
+/// - 纯标点无字无数字窄高框直接移除；
+/// - 框内救回 `>=2` 条横排格时移除旧窄高框并保留全部横排格；
+/// - 其余存在重叠的情形按更可信者择一，严禁新旧双框叠加输出。
+func reconcileSuspiciousTallBoxes(
+    chosen: [OcrCandidateLine],
+    rescued: [OcrCandidateLine]
+) -> (chosen: [OcrCandidateLine], keptRescued: [OcrCandidateLine]) {
+    guard !rescued.isEmpty else { return (chosen, rescued) }
+    var indicesToRemove = Set<Int>()
+    var rescuedDropIndices = Set<Int>()
+    var rescuedProtected = Set<Int>()
+    for (ci, line) in chosen.enumerated() {
+        guard isSuspiciousTallColumnBox(line) else { continue }
+        let trimmed = line.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if letterCounts(trimmed).all == 0 && !trimmed.contains(where: \.isNumber) {
+            indicesToRemove.insert(ci)
+            continue
+        }
+        let overlappingIdx = rescued.indices.filter { ri in
+            linesOverlap(line, rescued[ri], threshold: 0.35)
+        }
+        let horizontalHits = overlappingIdx.filter { ri in
+            let r = rescued[ri]
+            return r.w >= r.h * 0.8
+        }
+        if horizontalHits.count >= 2 {
+            indicesToRemove.insert(ci)
+            for ri in overlappingIdx { rescuedProtected.insert(ri) }
+        } else if !overlappingIdx.isEmpty {
+            let bestIdx = overlappingIdx.max { a, b in
+                let la = rescued[a], lb = rescued[b]
+                if la.confidence != lb.confidence { return la.confidence < lb.confidence }
+                return la.text.count < lb.text.count
+            }!
+            let best = rescued[bestIdx]
+            let bestIsCleaner = best.confidence > line.confidence + 0.1
+                || (best.w >= best.h * 0.8 && !isSuspiciousTallColumnBox(best) && best.confidence >= 0.5)
+            if bestIsCleaner {
+                indicesToRemove.insert(ci)
+                rescuedProtected.insert(bestIdx)
+                for ri in overlappingIdx where ri != bestIdx {
+                    rescuedDropIndices.insert(ri)
+                }
+            } else {
+                for ri in overlappingIdx {
+                    rescuedDropIndices.insert(ri)
+                }
+            }
+        }
+    }
+    let finalDrop = rescuedDropIndices.subtracting(rescuedProtected)
+    let nextChosen = indicesToRemove.isEmpty
+        ? chosen
+        : chosen.enumerated().compactMap { indicesToRemove.contains($0.offset) ? nil : $0.element }
+    let keptRescued = finalDrop.isEmpty
+        ? rescued
+        : rescued.enumerated().compactMap { finalDrop.contains($0.offset) ? nil : $0.element }
+    return (nextChosen, keptRescued)
+}
+
 /// 阶段二漏检补救（仅在大图且允许完整多遍时启用）：
 /// - `[P2-4]` 先将相邻宽松行距集群合批，再按水平空白谷拆成 `<= 240px` 可 2× 放大的子条；
 /// - 超宽漏检块走水平重叠瓦片并行识别 + 跨缝拼接；
 /// - `[P1-3 / R2-P2-2 / R2-P2-3]` 双语并行择优，并在图表零有效产出且已有充足正文时跳过无谓 `auto: true`，
 ///   同时对「混排卡片中仅命中少数中文行而大部切片仍未覆盖」的情形定向补跑 `auto: true` 并合并新增外文行；
-/// - 全程过滤 `isLikelyGibberishRescue` 乱码幻觉与已有行重叠。
+/// - 纵跨多行的低置信/纯标点可疑窄高框不遮挡补救也不拦截救回的横排格；高置信结构化金额/数值在非乱码切片内正常救回。
 private func rescueMissedLines(
     cg: CGImage,
     raster: Raster,
@@ -4699,7 +4976,8 @@ private func rescueMissedLines(
     guard Date().timeIntervalSince(startedAt) < 15.0 else { return [] }
     let fullW = Double(cg.width)
     let fullH = Double(cg.height)
-    let covered = existing.map { line in
+    let trustedExisting = existing.filter { !isSuspiciousTallColumnBox($0) }
+    let covered = trustedExisting.map { line in
         PixelRect(
             x: clampPixel(line.x.rounded(.down)),
             y: clampPixel(line.y.rounded(.down)),
@@ -4707,12 +4985,16 @@ private func rescueMissedLines(
             h: max(1, clampPixel(line.h.rounded(.up)))
         )
     }
-    let rawClusters = findUncoveredTextClusters(raster, covered: covered, maxClusters: 48)
+    let rawClusters = findUncoveredTextClusters(raster, covered: covered, maxClusters: 256)
     guard !rawClusters.isEmpty else { return [] }
-    // 常规 <=24 簇时保持逐簇紧裁剪（每条单行独立 2× 放大召回最高）；仅当宽松行距全漏超过 24 簇时合批压缩防截断丢末行
-    let batchedClusters = rawClusters.count > 24
+    // 常规 <=24 簇时保持逐簇紧裁剪（每条单行独立 2× 放大召回最高）；超过 24 簇时合批压缩防截断丢末行或丢窄单元格（如 4K 5×12 报价表 60 格）
+    var batchedClusters = rawClusters.count > 24
         ? batchUncoveredClusters(rawClusters, maxGapY: 64, maxBatchH: 180)
         : rawClusters
+    // 若合批后仍超 24 块（如 15 列宽表格），按 x 升序抗纵坐标抖动做同带左邻水平合并至 <=1400px 宽，避免 24 片上限截断右侧列
+    if batchedClusters.count > 24 {
+        batchedClusters = mergeHorizontalBandClusters(batchedClusters, maxGapX: 140, maxWidth: 1400)
+    }
 
     var slices: [PixelRect] = []
     for cluster in batchedClusters {
@@ -4766,13 +5048,12 @@ private func rescueMissedLines(
 
         // [R3-P2-1 / R3-P2-2] 按切片独立统计多字母非乱码产出与乱码拒收数：
         // - 纯数字刻度（`0`/`25`/`100`）与单字符杂点不计入 rawMultiLetter，避免图表刻度触发慢速 auto: true；
-        // - 某一张图表切片产生乱码拒收，绝不全局否决同页另一张外文/混排卡片切片的 auto: true 补救。
+        // - 某一张图表切片产生乱码拒收，绝不全局否决同页另一张外文/混排卡片切片的 auto: true 补救，同时禁止该图表切片泄出纯数字刻度。
         var stats = Array(repeating: SliceStat(), count: targetSlices.count)
         var allLines: [OcrCandidateLine] = []
         for (idx, sliceLines) in collector.perSlice.enumerated() {
-            allLines.append(contentsOf: sliceLines)
             for line in sliceLines {
-                if existing.contains(where: { linesOverlap($0, line, threshold: 0.35) }) { continue }
+                if trustedExisting.contains(where: { linesOverlap($0, line, threshold: 0.35) }) { continue }
                 if isAllBoxLike(line.text) { continue }
                 if isLikelyGibberishRescue(line.text) {
                     stats[idx].rejectedGibberish += 1
@@ -4782,6 +5063,11 @@ private func rescueMissedLines(
                     stats[idx].rawMultiLetter += 1
                 }
             }
+            if stats[idx].rejectedGibberish > 0 {
+                allLines.append(contentsOf: sliceLines.filter { letterCounts($0.text).all >= 2 })
+            } else {
+                allLines.append(contentsOf: sliceLines)
+            }
         }
 
         // 统一去重、质量过滤与防幻觉校验
@@ -4789,12 +5075,14 @@ private func rescueMissedLines(
         let deduped = mergeRegionLines(wrapped, fullWidth: fullW, fullHeight: fullH)
         var kept: [OcrCandidateLine] = []
         for line in deduped {
-            if existing.contains(where: { linesOverlap($0, line, threshold: 0.35) }) { continue }
+            if trustedExisting.contains(where: { linesOverlap($0, line, threshold: 0.35) }) { continue }
             if kept.contains(where: { linesOverlap($0, line, threshold: 0.35) }) { continue }
             if isAllBoxLike(line.text) { continue }
             if isLikelyGibberishRescue(line.text) { continue }
             let counts = letterCounts(line.text)
-            let strongEnough = (line.confidence >= 0.5 && counts.all >= 2) || (line.confidence >= 0.3 && counts.all >= 4)
+            let strongEnough = (line.confidence >= 0.5 && counts.all >= 2)
+                || (line.confidence >= 0.3 && counts.all >= 4)
+                || isStrongNumericRescue(line)
             guard strongEnough else { continue }
             kept.append(line)
         }
@@ -4875,7 +5163,7 @@ private func rescueMissedLines(
         func sliceEligibleForAuto(_ idx: Int) -> Bool {
             let slice = slices[idx]
             let st = idx < combinedStats.count ? combinedStats[idx] : SliceStat()
-            if existing.count < 4 { return true }
+            if trustedExisting.count < 4 { return true }
             if horizontalTextValleys(raster, in: slice).count >= 2 { return true }
             return st.rawMultiLetter > 0 && st.rejectedGibberish == 0
         }
@@ -5132,9 +5420,13 @@ func recognizeImage(_ cg: CGImage, startedAt: Date, environment: [String: String
             hasTransparency: false
         )
         if !rescued.isEmpty {
-            rescuedCount = rescued.count
-            chosen.append(contentsOf: rescued)
-            chosen.sort(by: readingOrderBefore)
+            let reconciled = reconcileSuspiciousTallBoxes(chosen: chosen, rescued: rescued)
+            chosen = reconciled.chosen
+            rescuedCount = reconciled.keptRescued.count
+            if !reconciled.keptRescued.isEmpty {
+                chosen.append(contentsOf: reconciled.keptRescued)
+                chosen.sort(by: readingOrderBefore)
+            }
         }
     }
 

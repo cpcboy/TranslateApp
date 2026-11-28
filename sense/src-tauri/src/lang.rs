@@ -251,7 +251,7 @@ fn outside_quotes(text: &str) -> String {
 /// （「机」「国」「学」「会」这类日语里也用的字不在里面。）
 const CHINESE_ONLY: &str = "们这个说话为对时发过还开关么吗吧呢啊请谢译语书门见车长马鸟鱼风电买卖读听课问题认让给从边进动现样经业应间线义实两东谁哪怎你您嘛咱啥";
 
-fn has_chinese_only(text: &str) -> bool {
+pub(crate) fn has_chinese_only(text: &str) -> bool {
     text.chars().any(|ch| CHINESE_ONLY.contains(ch))
 }
 
