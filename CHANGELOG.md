@@ -4,6 +4,34 @@
 
 ## [Unreleased]
 
+### 修复 · 2026-11-28（二次独立复核全量闭环） — 4K 位移表格与单字母币种/量纲 OCR、引号字面防误杀、散落漏译/专名/错语修复与文档口径勘误
+
+**背景**
+
+- 针对 2026-11-28 二次独立复核报告（`2026-11-28_SENSE_截屏修复二次独立复核_83dc836.html`）检出的 **2 项 P1 + 3 项 P2 + 2 项 P3**（含 88 条协议复现包与 4K 位移表/报价单复现包），逐条在真机复现并全量修复（代码提交 `7be97c6`；分支合主干、升级版本号、重打通用 `.dmg` 与发布 Release 仍待用户单次授权）。
+
+**改动内容**
+
+1. **4K 表格位置敏感与单字母币种/量纲漏检修复（`[R4-P1-1]` `[R4-P2-2]`）**（`sense/src-tauri/tools/ocr.swift`）：
+   - **消除奇数行位移盲区**：`findUncoveredTextClusters` 扫描行步进由 `stepY = 2` 改为逐行 `stepY = 1`，消除奇数纵坐标位移导致单行漏扫。
+   - **宽图 1× 低清微字框 2× 复核替换**：新增 `isUnderResolvedWideMicroBox`（仅对 `maxRegionCropW >= 2200` 宽图单区里 `w <= 140, h <= 40` 且实际笔画纵高 `4..13px` 的 1× 极小字框标记待阶段二 2× 复核），并在 `reconcileSuspiciousTallBoxes` 中以强纵对齐（`vOv >= 0.45*minH && midDiff <= 0.45*maxH`）、干净新框过滤（`!isSuspiciousTallColumnBox && conf >= 0.5`）及水平并集覆盖 `>= 70%` 或截断词展开（`hOv >= 0.55*line.w && r.w >= 1.1*line.w && len+2`）作替换守卫，既彻底修好 4K 平移表上的 `Green coal`→`Green coat`、`dres`→`Purple dress`、`CS216 6*`→`C$216.62`、`8$203 59`→`R$203.59`，又绝不因紧邻行擦边、局部碎片或低置信噪点误删合法阶段一行；同步补齐 `isSuspiciousTallColumnBox` 竖条幻觉规则（拦截 `MIlI`/`ПІШЕ`/`ПИЛИНІ`/`ШИННІ`，保护 CJK/谚文及 `Min`/`Max`/`Sum`/`USD`/`Line`/`Limit`/`Minimum`/`Million`/`Тонн`/`ТОНН`/`Линия`/`ЛИНИЯ`/`ЛІНІЯ`/`サイズ`/`합계` 等 15 类合法旋转轴标签）。
+   - **单字母币种/量纲报价单全召回**：`isStrongNumericRescue` 补齐单字母美元/比索前缀（`A$`/`C$`/`R$`/`S$`）、单字母 SI/东亚货币单位后缀（`g`/`m`/`L`/`k`/`°C`/`元`/`円`/`원`）与多币种符号（`₽`/`₹`/`₩` 等）并追踪 `hadLeadingSign` 拦截双正负号（`--12.50`/`+-12%`/`-$+12`）；移除阶段二 `counts.all == 1` 过滤死区。实测 10 组 4K 位移/小字号商品表全部 **`50/50`** 零乱码，6 组 4K 报价表（`USD`/`AUD`/`kg(g)`/`CAD`/`BRL`/`HKD`）全部 **`60/60`** 精确命中币种/单位与数值。
+2. **引号字面短语误杀、散落漏译、专名保留、错语回复与提示文案修复（`[R4-P1-2]` `[R4-P2-1]` `[R4-P2-3]` `[R4-P3-UX]`）**（`sense/src-tauri/src/lang.rs`、`sense/src-tauri/src/capture.rs`、`sense/src-tauri/src/capture/protocol.rs`）：
+   - **原文引号字面短语对称剥离**：新增 `extract_source_quoted_spans`、`remove_verbatim_literal`（统一弯/直撇号与破折号，区分英文缩写撇号与闭合单引号）与 `strip_source_quoted_literals`，当外层正文实质（拉丁 `>=16` 字母或非拉丁 `>=6` 字符）且已真实译入目标语时，无论译文使用英文直引号、中文弯引号、反引号、`「」`/`《》`、括号或空格均一致放行（复核包 42 条引号变体 100% 通过），同时排除括号从句、`>64` 字符或带句末标点的整句对话绕过。
+   - **散落普通英文短语与独立 3 词未译句**：`has_untranslated_latin_span` 聚合多处纯小写普通英文短语（精准检出用户原图 Block 5 `bead jewelry`/`sticker-by-number set`/`painting kit` 与 Block 15 `novel series`/`popular book` 的散落漏译），并结合 `extract_latin_spans_with_context` 独立分句标记检出 3 词未译英文句（如 `Bring photo identification.`、`Read the instructions.`，含俄/韩文后无尾句号与句首情形），同时豁免双语括号技术注释（`机器学习（machine learning）`）及句中/句末品牌修饰短语（`Next.js 支持 React server components 和 Tailwind utility classes。`）。
+   - **专名保留、混排政策句、跨脚本/拉丁错语与删正文兜底**：`lang.rs` 拆分 `has_simp_chinese_only`（33 字经 JIS X 0208 核验的非日文简体字，移出常用汉字 `据`/`装`/`网`，补齐 `办换务费账项邮签购运联复载`）与 `has_trad_chinese_non_jp`（移出 `應` 保护 `慶應義塾大学病院`，且仅在原文含汉字且存在实质重合时触发），兼顾 `東京大学医学部附属病院`（裸写及 `「」`）放行与无句号简/繁照抄拦截；`strip_short_gloss_parens` 修复对称直引号未剥离时吞掉中间未译正文的奇偶错位，并放行中→英引号公司名 `“广州黑田贸易有限公司”`；`has_independent_untranslated_latin_sentence` 扩展至中/英前后顺序、分号与韩/俄 ASCII 句点混排；`strip_shared_source_latin_tokens` 按拉丁片段提取以支持无空格混排品牌列表译法语；拉丁与非拉丁目标均关闭保留少量原字（`200元`/`東京`/`Москва`/`上海市浦东`）时的错语回复死区，并拦截删光正文仅留 URL 或纯数字回复。
+   - **诚实失败文案**：`Why::Untranslated::describe` 更新为「模型未完整译成目标语言」，避免对部分漏译、改写或错语回复误报成「原样返回了原文」。
+3. **文档口径勘误（`[R4-P3-DOC]`）**（`CHANGELOG.md`、`sense/README.md`、`MAINTENANCE_RULES.md`）：
+   - 修正上条记录中两处细节误差：复核包 6 张 4K 局部透明条 PNG（`alpha_{266,300,333}_{0,1}.png`）实际为**黑字**（本仓真 Vision 回归单测 `real_ocr_r3_...` 的局部透明条为**白字**）；窄于 `1400px` 多带切分（如 `1400×821`）的目标带高与代码 `ocr.swift` 一致为 **`640px`**（非 `540px`）；并明确区分真 Vision 旋转轴标题单测与 `--selftest` 真中文竖排保护测试范围。
+
+**对抗 Review 与验证**
+
+- **独立对抗复核（`3ad3c2fb`）**：三轮只读深审——首轮检出 `0 P0 / 7 P1 / 3 P2 / 1 P3`（日语常用汉字 `据`/`應` 与 JIS 非重叠简体字、对称直引号未剥离吞正文、括号/长对话/外层 `12..15` 阈值缝隙、英前中后/分号/韩俄句点、无空格混排品牌译法语、留少量原字错语死区、微字框 `0.25` 碎片/邻行/低置信误删、单弯引号弯撇号边界、双语括号注解与品牌技术短语误杀、旋转轴标签误判与双正负号）；全部修复补测后二轮确认 `ocr.swift`/`lang.rs`/`protocol.rs` 全清并检出 `capture.rs` `1 P1 + 1 P2`（句末 `。` 前 3 词品牌短语误杀、`5` 汉字/`5..7` 西里尔错语死区）；逐条修复补测后三轮终审签发 **`APPROVED`（`P0 = 0, P1 = 0, P2 = 0, P3 = 0`）**。
+- **验证证据**：
+  - 双架构 `swiftc -O`（`arm64`/`x86_64` `macos13.0`）零警告、`vtool minos 13.0`、`otool -L` 无 `SystemConfiguration`、双架构 `--selftest ok`；`npm run typecheck`、Vitest **32 文件 / 671 用例**、`cargo test --locked` **444 用例**（含新增 `r4_quoted_literals_scattered_leaks_proper_nouns_and_wrong_lang_guards` 与真 Vision `real_ocr_r4_shifted_4k_tables_and_single_letter_currency_unit_prices`）全绿。
+  - 二次复核证据包全量通过：88 条协议矩阵 **`88/88`（`WRONG = 0`）**；10 组 4K 位移/小字号商品表全部 **`50/50`** 零乱码；6 组 4K 报价表（`USD`/`AUD`/`kg(g)`/`CAD`/`BRL`/`HKD`）全部 **`60/60`** 精确命中；复核员原脚本 `replay.py ocr`、`replay.py app`、`replay.py original` 全部通过；既有 R3 对抗矩阵、R2 压测（6K RGBA `n=21` RSS `475.4 MB < 旧版 492.2 MB`、5/5 `--capture` `rc=0`）与 17 画布 + 27 夹具 A/B 压测（`diffs = 0`）零退化。
+- **回滚方式**：代码回滚执行 `git revert 7be97c6`（及对应文档提交，无数据迁移）；本机已安装应用退出 SENSE 后执行 `rm -rf /Applications/SENSE.app && cp -R ~/cpcsoft/SENSE-app-backups/SENSE-before-r4-audit-fix.app /Applications/SENSE.app && open /Applications/SENSE.app`（或回退至最初备份 `SENSE-before-ocr-missing-lines-fix.app`）。
+
 ### 修复 · 2026-11-28（独立复核与三审全量闭环） — 半截漏译/改写检测、4K 表列遮挡与报价单救回、聊天词防误杀、局部透明检测与短尾拼合修复
 
 **背景**
@@ -20,9 +48,9 @@
    - **可疑窄高列框防遮挡与防叠框**：新增 `isSuspiciousTallColumnBox`（识别 4K 密集表格整列误识出的 `П!!!!!!`、`ПП!!`、`.. ...` 等低置信/纯标点窄高框，同时保护高置信旋转轴标题 `Revenue` 与真竖排 CJK 正文）与 `reconcileSuspiciousTallBoxes`（阶段二扫描与去重改用 `trustedExisting`，救回 `>=2` 横排格或纯标点时移除旧框，单框重叠时择优替换绝不叠框）；`wordtable-3840x2160-13.png` 从 `30/50`（含 2 条乱码框）升至 **`50/50` 零乱码**，5 种规格商品表全部 100% 命中。
    - **结构化高置信金额救回与宽表合批**：新增 `isStrongNumericRescue`（放行 `conf >= 0.5` 且结构合法的金额/小数/货币/百分比/括号百分比/4+ 位编号，屏蔽 1–3 位纯整数图表刻度及 `..12`/`12.`/`///12///`/`(((($1))))` 杂点）；阶段二集群上限放宽至 `256` 并新增抗纵坐标 1–2px 抖动的 `mergeHorizontalBandClusters` 同带水平合批；对触发 `rejectedGibberish > 0` 的图表切片禁止泄出纯数字行；`compact_1280_920_11.png` `32/40 → 40/40`，4K `prices-currency.png` `0/60 → 60/60` 零 `.. ...` 杂框。
    - **聊天表达放行与严格子集定理**：`isLikelyGibberishRescue` 规则 1/2/3 引入多竖笔 `distinctStems >= 2`、双字母拉长叹词豁免与 `maxRun` 并列优先 `bhlid`，`isExtremeBarChartGibberish` 入口 `guard isLikelyGibberishRescue(text)` 数学保证严格子集并统一 `İ` 先折叠再小写；`titlewords.png` 恢复 **`12/12`**（保住 `Hahahahaha`、`Wooooooo`、`Hullabaloo`、`Hiiiiiii`、`Ohhhhhhh` 及罗马数字，仍 100% 拦截 `dolaoaohoh.`、`koooollll`、`hbhbhlhl.co` 等柱图幻觉）。
-   - **大图局部透明条检测与水平短尾拼合**：`cgHasTransparentPixels` 对 `> 4MP` 改用 `256×256`（256KB）`.medium` 区域平均缩采样（`< 252`），`<= 4MP` 步长封顶 `min(16, max(1, dim / 256))`，6 张 4K 局部透明条测试图（`alpha_{266,300,333}_{0,1}.png`）与细长透明图全部 **100% 检出并读出白字**；`mergeRegionLines` 水平瓦片模式 `staggerMaxRatio` 由 `0.85` 放宽至 `1.0`（保留纵带 `0.75` 与拼接后 `>= 0.70` 去重兜底），修复 `SEAM 35.0` 丢尾词 `today`；`sliceEligibleForAuto` 改用 `trustedExisting.count < 4`。
+   - **大图局部透明条检测与水平短尾拼合**：`cgHasTransparentPixels` 对 `> 4MP` 改用 `256×256`（256KB）`.medium` 区域平均缩采样（`< 252`），`<= 4MP` 步长封顶 `min(16, max(1, dim / 256))`，6 张 4K 局部透明条复核图（`alpha_{266,300,333}_{0,1}.png`，透明条内为黑字）与本仓白字局部透明回归图、细长透明图全部 **100% 检出并读出**；`mergeRegionLines` 水平瓦片模式 `staggerMaxRatio` 由 `0.85` 放宽至 `1.0`（保留纵带 `0.75` 与拼接后 `>= 0.70` 去重兜底），修复 `SEAM 35.0` 丢尾词 `today`；`sliceEligibleForAuto` 改用 `trustedExisting.count < 4`。
 3. **文档口径统一（`[R3-P3-1]` `[R3-P3-4]`）**（`CHANGELOG.md`、`sense/README.md`、`MAINTENANCE_RULES.md`）：
-   - 明确收窄分带纵横比表述：仅对**宽栏（`cw > 1400`）在触发多带纵向切分时**严格保证每带纵横比 `<= 2.2`（本身扁长如 `3840×780` 保持单区不切，窄于 `1400` 的多带如 `1400×821` 按 `540px` 目标带高切分最大约 `2.95`）。
+   - 明确收窄分带纵横比表述：仅对**宽栏（`cw > 1400`）在触发多带纵向切分时**严格保证每带纵横比 `<= 2.2`（本身扁长如 `3840×780` 保持单区不切，窄于 `1400` 的多带如 `1400×821` 按 `640px` 目标带高切分最大约 `2.95`）。
    - 统一 6K 内存指标口径：同时报告 `maximum resident set size (RSS)` 与 `peak memory footprint`，并注明画布规格（21 行 6K XDR `6016×3384` 不透明 RGBA：`OLD(08e0135)` `n=0, RSS 485.7–504.8 MiB, FP 471.1–486.6 MiB`；`R1(a7dbc1d)` `n=21, RSS 601–678 MiB, FP 604–729 MiB`；`NEW(83dc836)` `n=21, RSS 473.3–478.9 MiB, FP 345.2 MiB`；独立三审 40 行密集 6K 画布由 `993.4 MB` 降至 `589.3 MB`）。
 
 **对抗 Review 与验证**
