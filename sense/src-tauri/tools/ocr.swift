@@ -2790,11 +2790,11 @@ func runSelfTest() -> Never {
           "[R3] 2 位纯整数图表刻度 40 不应走金额救回")
     check(!isStrongNumericRescue(OcrCandidateLine(text: "218.24", normalizedBox: .zero, x: 0, y: 0, w: 40, h: 12, confidence: 0.3, words: [])),
           "[R3] 低置信 0.3 数字不应走金额救回")
-    for junkNum in ["..12", "12.", "///12///", "(((($1))))", "A1", "I0", "l1", "O2", "1g", "2m", "1q", "A$1", "12$34", "--12.50", "+-12.50", "++12.50", "--1234", "+-12%", "-$+12", "-$-12"] {
+    for junkNum in ["..12", "12.", "///12///", "(((($1))))", "A1", "I0", "l1", "O2", "1g", "2m", "1q", "A$1", "12$34", "--12.50", "+-12.50", "++12.50", "--1234", "+-12%", "-$+12", "-$-12", "$125.13%", "₺249.85%", "€12.5%"] {
         check(!isStrongNumericRescue(OcrCandidateLine(text: junkNum, normalizedBox: .zero, x: 0, y: 0, w: 40, h: 12, confidence: 1.0, words: [])),
-              "[P3-2 / R4] 杂点标点数字串或单字母图表噪点不得走金额救回：\(junkNum)")
+              "[P3-2 / R4 / R5] 杂点标点数字串、单字母图表噪点或币号+百分号冲突不得走金额救回：\(junkNum)")
     }
-    for validNum in ["A$125.13", "C$138.20", "R$ 125.13", "(A$125.13)", "125.13 ₽", "125.13g", "250 g", "12.5k", "37.5°C", "125.13元", "1980円", "2026-11-28", "$-12.50", "-$12.50"] {
+    for validNum in ["A$125.13", "C$138.20", "R$ 125.13", "(A$125.13)", "125.13 ₽", "125.13g", "250 g", "12.5k", "37.5°C", "125.13元", "1980円", "2026-11-28", "$-12.50", "-$12.50", "≥169.38%", "≤125.13%", "−161.35%", "±197.57%"] {
         check(isStrongNumericRescue(OcrCandidateLine(text: validNum, normalizedBox: .zero, x: 0, y: 0, w: 50, h: 12, confidence: 0.9, words: [])),
               "[R4-P2] 高置信单字母币种/量纲/多币种结构化数值应允许救回：\(validNum)")
     }
@@ -2850,6 +2850,68 @@ func runSelfTest() -> Never {
             let rExp = reconcileSuspiciousTallBoxes(chosen: [truncLine], rescued: [expanded], raster: microRaster, maxRegionCropW: 3840)
             check(rExp.chosen.isEmpty && rExp.keptRescued.count == 1 && rExp.keptRescued[0].text == "Purple dress",
                   "[R4-P1-7] 截断词被高置信整词展开时应替换旧截断框")
+            // 6) [R5-P1-1 / R5-P2-1 / R5-P2-2] 2560px/3840px 宽下的 10px 笔画框允许 2× 复核，同时语义守卫绝不让阶段二把已读对（含 conf=0.5 档）的比较符/正负号/币值改坏
+            check(isUnderResolvedWideMicroBox(origLine, in: microRaster, maxRegionCropW: 2560),
+                  "[R5-P2-1] 2560px QHD 宽下 10px 微字框仍应允许阶段二 2× 复核修复损坏格")
+            let geOld = OcrCandidateLine(text: "≥169.38%", normalizedBox: .zero, x: 20, y: 18, w: 70, h: 16, confidence: 0.5, words: [])
+            let geBad = OcrCandidateLine(text: "2169.38%", normalizedBox: .zero, x: 21, y: 18, w: 67, h: 18, confidence: 1.0, words: [])
+            let rGe = reconcileSuspiciousTallBoxes(chosen: [geOld], rescued: [geBad], raster: microRaster, maxRegionCropW: 3840)
+            check(rGe.chosen.count == 1 && rGe.chosen[0].text == "≥169.38%" && rGe.keptRescued.isEmpty,
+                  "[R5-P1-1 / R5-P2-2] 阶段二不得把 conf=0.5 的 ≥169.38% 改坏为 2169.38%")
+            let geDropPct = OcrCandidateLine(text: "≥169.38", normalizedBox: .zero, x: 21, y: 18, w: 67, h: 18, confidence: 1.0, words: [])
+            let rGeDropPct = reconcileSuspiciousTallBoxes(chosen: [geOld], rescued: [geDropPct], raster: microRaster, maxRegionCropW: 3840)
+            check(rGeDropPct.chosen.count == 1 && rGeDropPct.chosen[0].text == "≥169.38%" && rGeDropPct.keptRescued.isEmpty,
+                  "[R5-P2-2] 阶段二不得把 ≥169.38% 丢掉百分号改为 ≥169.38")
+            let geDropDot = OcrCandidateLine(text: "≥169 38%", normalizedBox: .zero, x: 21, y: 18, w: 67, h: 18, confidence: 1.0, words: [])
+            let rGeDropDot = reconcileSuspiciousTallBoxes(chosen: [geOld], rescued: [geDropDot], raster: microRaster, maxRegionCropW: 3840)
+            check(rGeDropDot.chosen.count == 1 && rGeDropDot.chosen[0].text == "≥169.38%" && rGeDropDot.keptRescued.isEmpty,
+                  "[R5-P2-2] 阶段二不得把 ≥169.38% 丢掉小数点改为 ≥169 38%")
+            let smallPctOld = OcrCandidateLine(text: "+5%", normalizedBox: .zero, x: 20, y: 18, w: 40, h: 16, confidence: 0.5, words: [])
+            let smallPctBad = OcrCandidateLine(text: "5%", normalizedBox: .zero, x: 20, y: 18, w: 40, h: 16, confidence: 1.0, words: [])
+            check(shouldPreserveMicroStage1(old: smallPctOld, over: [smallPctBad]),
+                  "[R5-P2-2] 单位数字比较/正负百分比（+5%）也受守卫保护")
+            let leOld = OcrCandidateLine(text: "≤125.13%", normalizedBox: .zero, x: 20, y: 18, w: 70, h: 16, confidence: 1.0, words: [])
+            let leBad = OcrCandidateLine(text: "$125.13%", normalizedBox: .zero, x: 21, y: 18, w: 67, h: 18, confidence: 1.0, words: [])
+            let rLe = reconcileSuspiciousTallBoxes(chosen: [leOld], rescued: [leBad], raster: microRaster, maxRegionCropW: 3840)
+            check(rLe.chosen.count == 1 && rLe.chosen[0].text == "≤125.13%" && rLe.keptRescued.isEmpty,
+                  "[R5-P1-1] 阶段二不得把 ≤125.13% 改坏为 $125.13%")
+            let plusOld = OcrCandidateLine(text: "+249.85%", normalizedBox: .zero, x: 20, y: 18, w: 70, h: 16, confidence: 1.0, words: [])
+            let plusBad = OcrCandidateLine(text: "₺249.85%", normalizedBox: .zero, x: 21, y: 18, w: 67, h: 18, confidence: 1.0, words: [])
+            let rPlus = reconcileSuspiciousTallBoxes(chosen: [plusOld], rescued: [plusBad], raster: microRaster, maxRegionCropW: 3840)
+            check(rPlus.chosen.count == 1 && rPlus.chosen[0].text == "+249.85%" && rPlus.keptRescued.isEmpty,
+                  "[R5-P1-1] 阶段二不得把 +249.85% 改坏为 ₺249.85%")
+            let audOld = OcrCandidateLine(text: "A$125.13", normalizedBox: .zero, x: 20, y: 18, w: 70, h: 16, confidence: 0.5, words: [])
+            let audDropPrefix = OcrCandidateLine(text: "$125.13", normalizedBox: .zero, x: 21, y: 18, w: 67, h: 18, confidence: 1.0, words: [])
+            let audTrunc = OcrCandidateLine(text: "A$125.1", normalizedBox: .zero, x: 21, y: 18, w: 67, h: 18, confidence: 1.0, words: [])
+            check(shouldPreserveMicroStage1(old: audOld, over: [audDropPrefix]),
+                  "[R5-P2-2] 阶段二不得把 A$125.13 丢掉前缀 A 改为 $125.13")
+            check(shouldPreserveMicroStage1(old: audOld, over: [audTrunc]),
+                  "[R5-P2-2] 阶段二不得把 A$125.13 截断为 A$125.1")
+            check(!shouldPreserveMicroStage1(old: audDropPrefix, over: [audOld]),
+                  "[R5-R2-P2-2] 阶段二从裸 $125.13 补回前缀 A$125.13 应允许替换")
+            check(isWellFormedCurrencyNumeric("¥1,234") && isWellFormedCurrencyNumeric("125.13 ₽") && isWellFormedCurrencyNumeric("($125.13)"),
+                  "[R5-P2-2] 零小数/后缀币种/括号负数应识别为结构完整币值")
+            check(isStrongNumericRescue(OcrCandidateLine(text: "$−12.50", normalizedBox: .zero, x: 0, y: 0, w: 50, h: 14, confidence: 0.9, words: []))
+                  && isStrongNumericRescue(OcrCandidateLine(text: ">=169.38%", normalizedBox: .zero, x: 0, y: 0, w: 60, h: 14, confidence: 0.9, words: [])),
+                  "[R5-P3-2] 支持 $−12.50（U+2212）与双字符 ASCII 比较符 >=169.38%")
+            let brokenOld = OcrCandidateLine(text: "$164.34%", normalizedBox: .zero, x: 20, y: 18, w: 70, h: 16, confidence: 1.0, words: [])
+            let fixedNew = OcrCandidateLine(text: "≤164.34%", normalizedBox: .zero, x: 21, y: 18, w: 67, h: 18, confidence: 1.0, words: [])
+            let rFix = reconcileSuspiciousTallBoxes(chosen: [brokenOld], rescued: [fixedNew], raster: microRaster, maxRegionCropW: 3840)
+            check(rFix.chosen.isEmpty && rFix.keptRescued.count == 1 && rFix.keptRescued[0].text == "≤164.34%",
+                  "[R5-P1-1] 阶段一冲突框 $164.34% 被阶段二干净修复为 ≤164.34% 时应正常替换")
+            // 7) [R5-P1-2 / R5-P2-3 / R5-R2-P3-1] parseAmbiguousDollarCell 对 `A5156.31` 仅提取尾部数字 `15631`，匹配 `A$156.31` 并拒绝幻觉 `A$5156.31` 及丢负号
+            let prefs: Set<String> = ["A", "HK"]
+            let p5 = parseAmbiguousDollarCell("A5156.31", confirmedPrefixes: prefs)
+            check(p5?.prefix == "A" && p5?.tailDigits == "15631" && p5?.hasMinus == false,
+                  "[R5-P1-2] A5156.31 的尾部数字应为 15631（不含误读位 5）")
+            check(matchesRecoveredCurrencyCandidate("A$156.31", wantPrefix: "A", origTailDigits: "15631")
+                  && !matchesRecoveredCurrencyCandidate("A$5156.31", wantPrefix: "A", origTailDigits: "15631"),
+                  "[R5-P1-2] 复读候选 A$156.31 应通过且幻觉 A$5156.31 应被拒")
+            let pHk = parseAmbiguousDollarCell("-HKS1,234.56", confirmedPrefixes: prefs)
+            check(pHk?.prefix == "HK" && pHk?.tailDigits == "123456" && pHk?.hasMinus == true
+                  && matchesRecoveredCurrencyCandidate("-HK$1,234.56", wantPrefix: "HK", origTailDigits: "123456", origHasMinus: true)
+                  && !matchesRecoveredCurrencyCandidate("HK$1,234.56", wantPrefix: "HK", origTailDigits: "123456", origHasMinus: true),
+                  "[R5-P2-3 / R5-R2-P3-1] 应支持两位字母前缀与千分位复读并保持负号形态一致")
         }
     }
     if let spaceLocA = CGColorSpace(name: CGColorSpace.sRGB),
@@ -4904,9 +4966,9 @@ func isSuspiciousTallColumnBox(_ line: OcrCandidateLine) -> Bool {
 }
 
 /// `[R4-P1-1 / R4-P2-2]` 判断宽幅阶段一裁剪区（`maxRegionCropW >= 2200`）中的短小识别框是否属于
-/// 1× 大图下低于 Vision 清晰分辨率的极小字号单元格（如 4K 11–14px 表格里的 `Green coal`、`dres`、`CS216 6*`、`8$203 59`）。
+/// 1× 大图下低于 Vision 清晰分辨率的极小字号单元格（如 2.5K/4K 11–14px 表格里的 `Green coal`、`dres`、`CS216 6*`、`8$203 59`）。
 /// 按框内逐行横向笔画跳变（`>= 2` 次）量出最大连续笔画纵高（桥接 1px 点画间隙），与背景色/表格实线无关；
-/// 仅当实际笔画纵高 `4..14px` 时标记为待阶段二 2× 复核（若阶段二未产出更优结果，原框完整保留，单调不降）。
+/// 仅当实际笔画纵高 `4..13px` 时标记为待阶段二 2× 复核（配合 `shouldPreserveMicroStage1` 语义守卫，未产出更优结果时原框完整保留，单调不降）。
 func isUnderResolvedWideMicroBox(_ line: OcrCandidateLine, in raster: Raster, maxRegionCropW: Int) -> Bool {
     guard maxRegionCropW >= 2200 else { return false }
     guard line.w <= 140.0, line.h <= 40.0, line.w >= line.h * 0.7 else { return false }
@@ -4950,6 +5012,177 @@ func isUnderResolvedWideMicroBox(_ line: OcrCandidateLine, in raster: Raster, ma
     return maxBandH >= 4 && maxBandH <= 13
 }
 
+/// 文本是否同时包含货币符号与百分号（如 `$125.13%`、`₺249.85%`），属典型 OCR 把 `≤`/`+` 误读成币号的语义冲突。
+func hasCurrencyPercentConflict(_ text: String) -> Bool {
+    let currencySymbols: Set<UnicodeScalar> = Set("$€£¥₹₩₽฿₫₴₺₪₱₦¢".unicodeScalars)
+    var hasCurrency = false
+    var hasPercent = false
+    for scalar in text.unicodeScalars {
+        if currencySymbols.contains(scalar) { hasCurrency = true }
+        if scalar == "%" { hasPercent = true }
+    }
+    return hasCurrency && hasPercent
+}
+
+/// 提取前导比较符/正负号（支持单字符 `≤≥±<>+-−≈≠` 与双字符 `<=`/`>=`/`!=`/`~=`）。
+private func extractLeadingComparator(_ trimmed: String) -> (prefix: String, rest: String)? {
+    for two in ["<=", ">=", "!=", "~="] {
+        if trimmed.hasPrefix(two) {
+            return (two, String(trimmed.dropFirst(2)).trimmingCharacters(in: .whitespaces))
+        }
+    }
+    guard let first = trimmed.first else { return nil }
+    let comparators: Set<Character> = Set("≤≥±<>+-−≈≠")
+    guard comparators.contains(first) else { return nil }
+    return (String(first), String(trimmed.dropFirst()).trimmingCharacters(in: .whitespaces))
+}
+
+/// 判断文本是否为结构完整、无杂字的「比较符/正负号 + 数值/百分比」单元格（如 `≥169.38%`、`≤125.13%`、`+5%`、`>=169.38%`、`+249.85%`、`±197.57%`、`-161.35%`）。
+func isWellFormedComparatorNumeric(_ text: String) -> Bool {
+    let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard trimmed.count >= 2, let (_, rest) = extractLeadingComparator(trimmed) else { return false }
+    let scalars = Array(rest.unicodeScalars)
+    guard !scalars.isEmpty, CharacterSet.decimalDigits.contains(scalars[0]) else { return false }
+    var digits = 0
+    for (idx, scalar) in scalars.enumerated() {
+        if CharacterSet.decimalDigits.contains(scalar) {
+            digits += 1
+        } else if scalar == "." || scalar == "," {
+            let prevOk = idx > 0 && CharacterSet.decimalDigits.contains(scalars[idx - 1])
+            let nextOk = idx + 1 < scalars.count && CharacterSet.decimalDigits.contains(scalars[idx + 1])
+            guard prevOk && nextOk else { return false }
+        } else if scalar == "%" {
+            guard idx == scalars.count - 1 else { return false }
+        } else {
+            return false
+        }
+    }
+    return digits >= 1
+}
+
+/// 提取结构完整货币单元格的规范币种标记（如 `A$`、`HK$`、`$`、`€`、`¥`、`₩`、`₽`、`元`、`円`、`원`）；不合法时返回 `nil`。
+/// 支持前缀币种（`$19.99`/`A$125.13`/`HK$45.00`/`¥1,234`/`₩50,000`）、后缀币种（`125.13 ₽`/`125.13 €`/`125.13元`/`1980円`）与括号负数（`($125.13)`）；
+/// 拒绝残缺小数（`A$125.1`/`C$156.3`）、空格断裂数字（`C$268 90`）、数字误读前缀（`8$203.59`）与币号+百分号冲突。
+private func extractWellFormedCurrencyMarker(_ text: String) -> String? {
+    var body = text.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !body.isEmpty, !hasCurrencyPercentConflict(body) else { return nil }
+    if body.contains("*") || body.contains("[") || body.contains("]") { return nil }
+    if body.hasPrefix("(") && body.hasSuffix(")") && body.count >= 4 {
+        body = String(body.dropFirst().dropLast()).trimmingCharacters(in: .whitespaces)
+    }
+    if let first = body.first, "+-−".contains(first) {
+        body = String(body.dropFirst()).trimmingCharacters(in: .whitespaces)
+    }
+    guard !body.isEmpty else { return nil }
+
+    let currencySymbols: Set<UnicodeScalar> = Set("$€£¥₹₩₽฿₫₴₺₪₱₦¢".unicodeScalars)
+    let cjkCurrencySuffixes: Set<Character> = Set(["元", "块", "円", "원"])
+
+    var marker: String?
+    var numPart = ""
+    let chars = Array(body)
+
+    // 1) 前缀型：1..=2 大写 ASCII 字母 + `$`（如 `A$`/`C$`/`R$`/`S$`/`HK$`/`US$`/`AU$`）
+    if chars.count >= 4,
+       chars[0].isASCII && chars[0].isUppercase,
+       chars[1] == "$" {
+        marker = String(chars[0...1])
+        numPart = String(chars.dropFirst(2)).trimmingCharacters(in: .whitespaces)
+    } else if chars.count >= 5,
+              chars[0].isASCII && chars[0].isUppercase,
+              chars[1].isASCII && chars[1].isUppercase,
+              chars[2] == "$" {
+        marker = String(chars[0...2])
+        numPart = String(chars.dropFirst(3)).trimmingCharacters(in: .whitespaces)
+    } else if let firstScalar = body.unicodeScalars.first, currencySymbols.contains(firstScalar) {
+        // 2) 单符号前缀（如 `$19.99`/`€45.00`/`¥1,234`/`₩50,000`）
+        marker = String(firstScalar)
+        numPart = String(body.unicodeScalars.dropFirst()).trimmingCharacters(in: .whitespaces)
+    } else if let lastChar = chars.last,
+              cjkCurrencySuffixes.contains(lastChar)
+                || (lastChar.unicodeScalars.count == 1 && currencySymbols.contains(lastChar.unicodeScalars.first!)) {
+        // 3) 后缀币种（如 `125.13 ₽`/`125.13 €`/`125.13元`/`1980円`）
+        marker = String(lastChar)
+        numPart = String(chars.dropLast()).trimmingCharacters(in: .whitespaces)
+    }
+
+    guard let foundMarker = marker, !numPart.isEmpty else { return nil }
+    // 允许币号紧跟一次负号（如 `$-12.50` / `$−12.50`）
+    if let first = numPart.first, "+-−".contains(first) {
+        numPart = String(numPart.dropFirst()).trimmingCharacters(in: .whitespaces)
+    }
+    // 校验数值本体：无内部空白、仅含数字与位置合法的 `.`/`,`；若含小数点则须有 2 位小数（防 `A$125.1` 截断），无小数点则至少 2 位数字（`¥1,234`/`₩50,000`/`1980円`）
+    let numScalars = Array(numPart.unicodeScalars)
+    guard !numScalars.isEmpty, CharacterSet.decimalDigits.contains(numScalars[0]) else { return nil }
+    var digits = 0
+    var dotCount = 0
+    for (idx, scalar) in numScalars.enumerated() {
+        if CharacterSet.decimalDigits.contains(scalar) {
+            digits += 1
+        } else if scalar == "." || scalar == "," {
+            let prevOk = idx > 0 && CharacterSet.decimalDigits.contains(numScalars[idx - 1])
+            let nextOk = idx + 1 < numScalars.count && CharacterSet.decimalDigits.contains(numScalars[idx + 1])
+            guard prevOk && nextOk else { return nil }
+            if scalar == "." { dotCount += 1 }
+        } else {
+            return nil
+        }
+    }
+    if dotCount > 1 { return nil }
+    if dotCount == 1 {
+        let parts = numPart.split(separator: ".")
+        guard parts.count == 2, parts[1].count == 2, parts[1].allSatisfy(\.isNumber) else { return nil }
+    } else {
+        guard digits >= 2 else { return nil }
+    }
+    return foundMarker
+}
+
+/// 判断文本是否为结构完整的纯货币数值单元格（如 `A$125.13`、`HK$45.00`、`¥1,234`、`125.13 ₽`、`($125.13)`）。
+func isWellFormedCurrencyNumeric(_ text: String) -> Bool {
+    extractWellFormedCurrencyMarker(text) != nil
+}
+
+/// `[R5-P1-1]` 微字替换语义守卫：绝不让阶段二 2× 放大结果把阶段一已读对（`conf >= 0.5`）的比较符/正负号/完整币值单元格改成语义冲突或退化结果
+///（如 `≥169.38% → 2169.38%` / `≥169.38` / `≥169 38%`、`≤125.13% → $125.13%`、`+249.85% → ₺249.85%`、`A$125.13 → AS125.13` / `$125.13` / `A$125.1`），
+/// 同时保留阶段二对残缺/冲突阶段一框的修复能力（如 `$164.34% → ≤164.34%`、`CS216 6* → C$216.62`、`8$203 59 → R$203.59`、`Green coal → Green coat`）。
+func shouldPreserveMicroStage1(old: OcrCandidateLine, over cleanLines: [OcrCandidateLine]) -> Bool {
+    let oldTrim = old.text.trimmingCharacters(in: .whitespacesAndNewlines)
+    let newJoined = cleanLines
+        .sorted { $0.x < $1.x }
+        .map { $0.text.trimmingCharacters(in: .whitespacesAndNewlines) }
+        .joined(separator: " ")
+    // 1) 新候选出现「币号 + 百分号」互斥冲突，而旧框没有冲突 -> 拒绝替换
+    if !hasCurrencyPercentConflict(oldTrim) && cleanLines.contains(where: { hasCurrencyPercentConflict($0.text) }) {
+        return true
+    }
+    // 2) 旧框已是结构完整的比较符/正负号数值（Vision 对 `≥`/`≤`/`±` 常给 0.5 档置信度），新候选丢失比较符、百分号、小数点或结构破损 -> 拒绝替换
+    if old.confidence >= 0.5 && isWellFormedComparatorNumeric(oldTrim) {
+        guard isWellFormedComparatorNumeric(newJoined),
+              let oldCmp = extractLeadingComparator(oldTrim)?.prefix,
+              let newCmp = extractLeadingComparator(newJoined)?.prefix,
+              oldCmp == newCmp else {
+            return true
+        }
+        if oldTrim.hasSuffix("%") && !newJoined.hasSuffix("%") {
+            return true
+        }
+        if oldTrim.contains(".") && !newJoined.contains(".") {
+            return true
+        }
+    }
+    // 3) 旧框已是结构完整的币值（如 `A$125.13`/`HK$45.00`/`¥1,234`/`125.13 ₽`），新候选丢掉币种前缀/币号或结构破损（如 `A$125.13 → $125.13`/`A$125.1`/`AS125.13`）-> 拒绝替换；
+    //    但允许阶段二从裸 `$` 向左补回缺失的 1..=2 字母币种前缀（如 `$125.13 → A$125.13`、`$45.00 → HK$45.00`）
+    if old.confidence >= 0.5, let oldMarker = extractWellFormedCurrencyMarker(oldTrim) {
+        guard let newMarker = extractWellFormedCurrencyMarker(newJoined),
+              newMarker == oldMarker
+                || (oldMarker == "$" && newMarker.hasSuffix("$") && newMarker.count > oldMarker.count) else {
+            return true
+        }
+    }
+    return false
+}
+
 /// 阶段二高置信数值/金额/规格救回判据：
 /// 放行价格、多币种金额（如 `218.24`、`$19.99`、`A$125.13`、`C$138.20`、`R$ 125.13`、`125.13 ₽`、`125.13元`、`1980円`）、
 /// 带常见单字母量纲/数量后缀的结构化数值（如 `125.13g`、`250 g`、`5.5m`、`2.5L`、`3.5h`、`12.5k`、`37.5°C`）、
@@ -4977,18 +5210,24 @@ func isStrongNumericRescue(_ line: OcrCandidateLine) -> Bool {
     var hasUnitSuffix = false
     var hadLeadingSign = false
     var work = body
-    if let first = work.first, first == "+" || first == "-" {
+    if let cmp = extractLeadingComparator(work) {
         hadLeadingSign = true
-        work = String(work.dropFirst()).trimmingCharacters(in: .whitespaces)
+        work = cmp.rest
     }
 
-    // 1) 单大写字母美元/比索前缀（如 `A$125.13`、`C$138.20`、`R$ 125.13`、`S$49.00`）
+    // 1) 1..=2 大写字母美元/比索前缀（如 `A$125.13`、`C$138.20`、`R$ 125.13`、`S$49.00`、`HK$45.00`、`US$19.99`）
     let workChars = Array(work)
     if workChars.count >= 3,
        workChars[0].isASCII && workChars[0].isUppercase,
        workChars[1] == "$" {
         hasCurrencyPrefixLetter = true
         work = String(workChars.dropFirst()).trimmingCharacters(in: .whitespaces)
+    } else if workChars.count >= 4,
+              workChars[0].isASCII && workChars[0].isUppercase,
+              workChars[1].isASCII && workChars[1].isUppercase,
+              workChars[2] == "$" {
+        hasCurrencyPrefixLetter = true
+        work = String(workChars.dropFirst(2)).trimmingCharacters(in: .whitespaces)
     }
 
     // 2) 尾部单字母 SI/数量/东亚货币单位（如 `125.13g`、`250 g`、`12.5k`、`37.5°C`、`125.13元`、`1980円`）
@@ -5027,14 +5266,14 @@ func isStrongNumericRescue(_ line: OcrCandidateLine) -> Bool {
             if currencyCount > 1 || !atBoundary { return false }
         } else if scalar == "%" {
             percentCount += 1
-            if percentCount > 1 || idx != scalars.count - 1 || hasUnitSuffix || hasCurrencyPrefixLetter { return false }
+            if percentCount > 1 || currencyCount > 0 || idx != scalars.count - 1 || hasUnitSuffix || hasCurrencyPrefixLetter { return false }
         } else if ".,:/".unicodeScalars.contains(scalar) {
             let prevIsDigit = idx > 0 && CharacterSet.decimalDigits.contains(scalars[idx - 1])
             let nextIsDigit = idx + 1 < scalars.count && CharacterSet.decimalDigits.contains(scalars[idx + 1])
             guard prevIsDigit && nextIsDigit else { return false }
             hasInternalSep = true
-        } else if "+-".unicodeScalars.contains(scalar) {
-            // [R4-P3-11] 前导正负号至多出现一次（已在顶部剥离的不得在 `$` 后再出现第二次，拦截 `--12.50`/`+-12%`/`-$+12`）
+        } else if "+-−".unicodeScalars.contains(scalar) {
+            // [R4-P3-11 / R5-P3-2] 前导正负号至多出现一次（含 `$−12.50` 里的 U+2212，已在顶部剥离的不得在 `$` 后再出现第二次，拦截 `--12.50`/`+-12%`/`-$+12`）
             let validLeading = !hadLeadingSign && idx == 1 && currencySymbols.contains(scalars[0])
             let validInternalHyphen = scalar == "-"
                 && idx > 0 && CharacterSet.decimalDigits.contains(scalars[idx - 1])
@@ -5050,6 +5289,7 @@ func isStrongNumericRescue(_ line: OcrCandidateLine) -> Bool {
     if hasUnitSuffix {
         return currencyCount == 0 && percentCount == 0 && digits >= 2 && digits * 2 >= scalars.count
     }
+    guard !(currencyCount > 0 && percentCount > 0) else { return false }
     guard scalars.count >= 2 || (hadOuterParens && digits >= 1 && (currencyCount > 0 || percentCount > 0)) else { return false }
     guard digits * 2 >= scalars.count else { return false }
     if (currencyCount > 0 || percentCount > 0) && digits >= 1 { return true }
@@ -5159,7 +5399,9 @@ func reconcileSuspiciousTallBoxes(
                     let hOv = min(line.x + line.w, r.x + r.w) - max(line.x, r.x)
                     return hOv >= line.w * 0.55 && r.w >= line.w * 1.1 && r.text.count >= line.text.count + 2
                 }
-                if !cleanIdx.isEmpty && (unionHOv >= line.w * 0.70 || expandsTruncated) {
+                let cleanLines = cleanIdx.map { rescued[$0] }
+                let preserveOld = !cleanLines.isEmpty && shouldPreserveMicroStage1(old: line, over: cleanLines)
+                if !cleanIdx.isEmpty && !preserveOld && (unionHOv >= line.w * 0.70 || expandsTruncated) {
                     indicesToRemove.insert(ci)
                     for ri in cleanIdx { rescuedProtected.insert(ri) }
                     for ri in badIdx { rescuedDropIndices.insert(ri) }
@@ -5221,6 +5463,188 @@ func reconcileSuspiciousTallBoxes(
         ? rescued
         : rescued.enumerated().compactMap { finalDrop.contains($0.offset) ? nil : $0.element }
     return (nextChosen, keptRescued)
+}
+
+/// 提取同页已确认的 1..=2 大写字母美元/比索前缀（支持前导正负号或括号，如 `A$125.13`、`HK$45.00`、`-C$12.00`、`(A$99.00)`）。
+func extractConfirmedDollarPrefix(_ text: String) -> String? {
+    var body = text.trimmingCharacters(in: .whitespacesAndNewlines)
+    if body.hasPrefix("(") && body.hasSuffix(")") && body.count >= 5 {
+        body = String(body.dropFirst().dropLast()).trimmingCharacters(in: .whitespaces)
+    }
+    if let first = body.first, "+-−".contains(first) {
+        body = String(body.dropFirst()).trimmingCharacters(in: .whitespaces)
+    }
+    let chars = Array(body)
+    if chars.count >= 4,
+       chars[0].isASCII && chars[0].isUppercase,
+       chars[1] == "$",
+       chars.dropFirst(2).contains(where: \.isNumber) {
+        return String(chars[0])
+    }
+    if chars.count >= 5,
+       chars[0].isASCII && chars[0].isUppercase,
+       chars[1].isASCII && chars[1].isUppercase,
+       chars[2] == "$",
+       chars.dropFirst(3).contains(where: \.isNumber) {
+        return String(chars[0...1])
+    }
+    return nil
+}
+
+/// 解析小字号单元格里疑似把 `$` 误读成 `S`/`5`/`[` 的币值文本（如 `AS156.31`、`A5156.31`、`-AS1,234.56`、`HK5125`），
+/// 严格仅从「前缀 + 误读符」之后的数值尾部提取 `tailDigits`（避免把误读的 `'5'` 混入原数字串），并保留负号/括号形态供复读校验对齐。
+func parseAmbiguousDollarCell(_ text: String, confirmedPrefixes: Set<String>) -> (prefix: String, tailDigits: String, hasMinus: Bool, hasParens: Bool)? {
+    var body = text.trimmingCharacters(in: .whitespacesAndNewlines)
+    var hasParens = false
+    if body.hasPrefix("(") && body.hasSuffix(")") && body.count >= 5 {
+        body = String(body.dropFirst().dropLast()).trimmingCharacters(in: .whitespaces)
+        hasParens = true
+    }
+    var hasMinus = false
+    if let first = body.first, "+-−".contains(first) {
+        hasMinus = (first == "-" || first == "−")
+        body = String(body.dropFirst()).trimmingCharacters(in: .whitespaces)
+    }
+    let chars = Array(body)
+    // 按 2 字母前缀优先、再 1 字母前缀匹配
+    for pLen in [2, 1] {
+        guard chars.count >= pLen + 3 else { continue }
+        let pref = String(chars[0..<pLen])
+        guard confirmedPrefixes.contains(pref) else { continue }
+        let sym = chars[pLen]
+        guard sym == "S" || sym == "5" || sym == "[" else { continue }
+        let tail = String(chars.dropFirst(pLen + 1)).trimmingCharacters(in: .whitespaces)
+        let tailScalars = Array(tail.unicodeScalars)
+        guard !tailScalars.isEmpty, CharacterSet.decimalDigits.contains(tailScalars[0]) else { continue }
+        var digits = ""
+        var dotCount = 0
+        var valid = true
+        for (idx, scalar) in tailScalars.enumerated() {
+            if CharacterSet.decimalDigits.contains(scalar) {
+                digits.unicodeScalars.append(scalar)
+            } else if scalar == "." || scalar == "," {
+                let prevOk = idx > 0 && CharacterSet.decimalDigits.contains(tailScalars[idx - 1])
+                let nextOk = idx + 1 < tailScalars.count && CharacterSet.decimalDigits.contains(tailScalars[idx + 1])
+                if !prevOk || !nextOk { valid = false; break }
+                if scalar == "." { dotCount += 1 }
+            } else {
+                valid = false
+                break
+            }
+        }
+        guard valid, dotCount <= 1, digits.count >= 2 else { continue }
+        if dotCount == 1 {
+            let parts = tail.split(separator: ".")
+            guard parts.count == 2, parts[1].count == 2, parts[1].allSatisfy(\.isNumber) else { continue }
+        }
+        return (pref, digits, hasMinus, hasParens)
+    }
+    return nil
+}
+
+/// 校验 2× Vision 复读候选是否真正读出了 `<prefix>$` 且 `$` 后的数字序列与原单元格数值尾部完全一致（同时校验负号/括号形态一致，防把 `A5156.31` 错配成 `A$5156.31` 或把 `-AS156.31` 丢负号改成 `A$156.31`）。
+func matchesRecoveredCurrencyCandidate(
+    _ candText: String,
+    wantPrefix: String,
+    origTailDigits: String,
+    origHasMinus: Bool = false,
+    origHasParens: Bool = false
+) -> Bool {
+    let ct = candText.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !hasCurrencyPercentConflict(ct) else { return false }
+    var body = ct
+    var candParens = false
+    if body.hasPrefix("(") && body.hasSuffix(")") && body.count >= 5 {
+        body = String(body.dropFirst().dropLast()).trimmingCharacters(in: .whitespaces)
+        candParens = true
+    }
+    var candMinus = false
+    if let first = body.first, "+-−".contains(first) {
+        candMinus = (first == "-" || first == "−")
+        body = String(body.dropFirst()).trimmingCharacters(in: .whitespaces)
+    }
+    guard candMinus == origHasMinus && candParens == origHasParens else { return false }
+    let wantHead = "\(wantPrefix)$"
+    guard body.hasPrefix(wantHead) else { return false }
+    let tail = String(body.dropFirst(wantHead.count))
+    let tailDigits = tail.filter(\.isNumber)
+    return !tailDigits.isEmpty && tailDigits == origTailDigits
+}
+
+/// `[R5-P2-AUD]` 对同页已出现 `<X>$<digits>` 币种前缀（如 `A$`/`C$`/`R$`/`S$`/`HK$`/`US$`）、但个别极小字号单元格在 1× Vision 下将 `$` 误读为 `S`/`5`/`[`
+///（如 `AS156.31`、`A5156.31`、`CS216.62`、`-AS1,234.56`）的情形，仅对该单元格裁剪 `±10px` 并 `2×` 放大交由真实 Vision（`en-US`, `automatic: false`）并行复读；
+/// 最多复检 64 格且受 2.5 秒局部预算与 4 并发保护；若真实像素确为字母 `S`（如 SKU 编号），2× Vision 仍读出 `AS...` 而保持原样；仅当 2× 真实读出 `<X>$` 且尾部数字与符号一致时替换。
+/// 常规页面无此类配对时 O(N) 预检零开销直接返回，绝不改变已有夹具输出。
+private func recheckAmbiguousSmallCurrencyCells(
+    cg: CGImage,
+    chosen: [OcrCandidateLine],
+    startedAt: Date
+) -> [OcrCandidateLine] {
+    guard Date().timeIntervalSince(startedAt) < 15.0 else { return chosen }
+    var confirmedPrefixes = Set<String>()
+    for line in chosen {
+        if let pref = extractConfirmedDollarPrefix(line.text) {
+            confirmedPrefixes.insert(pref)
+        }
+    }
+    guard !confirmedPrefixes.isEmpty else { return chosen }
+
+    let targets: [(idx: Int, prefix: String, tailDigits: String, hasMinus: Bool, hasParens: Bool)] = chosen.enumerated().compactMap { idx, line in
+        guard line.w <= 140.0, line.h <= 34.0,
+              let parsed = parseAmbiguousDollarCell(line.text, confirmedPrefixes: confirmedPrefixes) else {
+            return nil
+        }
+        return (idx, parsed.prefix, parsed.tailDigits, parsed.hasMinus, parsed.hasParens)
+    }
+    guard !targets.isEmpty else { return chosen }
+
+    let capped = Array(targets.prefix(64))
+    let fullW = Double(cg.width)
+    let fullH = Double(cg.height)
+    let pad = 10
+    let recheckStarted = Date()
+    let lock = NSLock()
+    var replacements: [Int: OcrCandidateLine] = [:]
+    let queue = OperationQueue()
+    queue.maxConcurrentOperationCount = 4
+    for target in capped {
+        queue.addOperation {
+            guard Date().timeIntervalSince(startedAt) < 16.0,
+                  Date().timeIntervalSince(recheckStarted) < 2.5 else { return }
+            let orig = chosen[target.idx]
+            let cx0 = max(0, clampPixel(orig.x.rounded(.down)) - pad)
+            let cy0 = max(0, clampPixel(orig.y.rounded(.down)) - pad)
+            let cx1 = min(cg.width, clampPixel((orig.x + orig.w).rounded(.up)) + pad)
+            let cy1 = min(cg.height, clampPixel((orig.y + orig.h).rounded(.up)) + pad)
+            let cropRect = PixelRect(x: cx0, y: cy0, w: cx1 - cx0, h: cy1 - cy0)
+            guard cropRect.w >= 12, cropRect.h >= 8,
+                  let subCG = materializeCrop(cg, rect: cropRect, scale: 2, hasTransparency: false) else { return }
+            let req = makeTextRequest(languages: ["en-US"], automatic: false)
+            let handler = VNImageRequestHandler(cgImage: subCG, options: [:])
+            guard (try? handler.perform([req])) != nil else { return }
+            let cands = extractCandidateLines(from: req, crop: cropRect, fullWidth: fullW, fullHeight: fullH, minConfidence: 0.5)
+            if let best = cands.first(where: { cand in
+                matchesRecoveredCurrencyCandidate(
+                    cand.text,
+                    wantPrefix: target.prefix,
+                    origTailDigits: target.tailDigits,
+                    origHasMinus: target.hasMinus,
+                    origHasParens: target.hasParens
+                ) && linesOverlap(orig, cand, threshold: 0.35)
+            }) {
+                lock.lock()
+                replacements[target.idx] = best
+                lock.unlock()
+            }
+        }
+    }
+    queue.waitUntilAllOperationsAreFinished()
+    guard !replacements.isEmpty else { return chosen }
+    var updated = chosen
+    for (idx, line) in replacements {
+        updated[idx] = line
+    }
+    return updated
 }
 
 /// 阶段二漏检补救（仅在大图且允许完整多遍时启用）：
@@ -5706,6 +6130,13 @@ func recognizeImage(_ cg: CGImage, startedAt: Date, environment: [String: String
                 chosen.sort(by: readingOrderBefore)
             }
         }
+    }
+    if thirdPassAllowed {
+        chosen = recheckAmbiguousSmallCurrencyCells(
+            cg: workCG,
+            chosen: chosen,
+            startedAt: startedAt
+        )
     }
 
     if environment["SENSE_OCR_TRACE"] != nil {

@@ -4391,12 +4391,71 @@ fn ordinary_latin_words(text: &str) -> Vec<String> {
     words
 }
 
-/// 按非拉丁字母及全角中文标点切出译文中的连续拉丁文本段，并记录其是否处于独立分句位置（前有句读分界，或位于整块开头且以句读收尾）以及是否位于括号注释内，
+/// 判断括号前的文本是否以实词名词收尾（真实双语括号技术注解如 `机器学习（machine learning）`、`开源软件（open source software）`、`“黑天鹅”（black swans）`），
+/// 排除标点（`、`）、虚词/连词/介词（`的`/`或`/`和`/`与`/`了`/`过`）、数词/指示词+量词（`一套`/`一本`/`这个`）及举例/动词引导词（`比如`/`例如`/`喜欢`/`读过`），
+/// 防止将 `一套手工材料，比如（bead jewelry）、（sticker-by-number set）或（painting kit）。` 或 `她喜欢（novel series）` 误当作双语注释放行，
+/// 同时不误杀以 `件`/`本`/`类`/`款`/`为`/`项`/`条`/`份`/`种`/`套`/`向`/`张` 收尾的复合名词（如 `软件`/`组件`/`脚本`/`品类`/`行为`/`条款`）。
+fn before_paren_is_content_noun(before_trim: &str) -> bool {
+    let prefix = before_trim
+        .trim_end_matches(|c: char| {
+            matches!(c, '（' | '(' | ' ' | '\t' | '”' | '」' | '』' | '》' | '"' | '\'')
+        })
+        .trim_end();
+    let Some(last) = prefix.chars().last() else {
+        return false;
+    };
+    if !last.is_alphabetic() || is_latin_letter(last) {
+        return false;
+    }
+    if matches!(
+        last,
+        '的' | '或' | '和' | '与' | '與' | '及' | '如' | '把' | '被' | '在' | '是' | '对' | '對'
+            | '给' | '給' | '从' | '從' | '以' | '像' | '了' | '过' | '過' | '着' | '著'
+    ) {
+        return false;
+    }
+    // 仅当量词单字独立出现、或紧跟在数词/指示词（`一`/`两`/`这`/`那`/`每`/`几`/`该`/`各`/`某`/`多`/`数`/`单`/`另`/数字）之后时视为量词而非复合名词（如 `一套` vs `外套`、`一本` vs `脚本`、`一件` vs `软件`）
+    if matches!(
+        last,
+        '个' | '個' | '种' | '種' | '套' | '款' | '本' | '件' | '条' | '條' | '张' | '張'
+            | '份' | '项' | '項' | '类' | '類' | '只' | '隻' | '支' | '台' | '部' | '副'
+    ) {
+        let mut rev = prefix.chars().rev();
+        let _ = rev.next();
+        match rev.next() {
+            None => return false,
+            Some(prev) if !prev.is_alphabetic() || prev.is_ascii_digit() => return false,
+            Some(prev)
+                if matches!(
+                    prev,
+                    '一' | '二' | '两' | '兩' | '三' | '四' | '五' | '六' | '七' | '八' | '九'
+                        | '十' | '百' | '千' | '万' | '几' | '幾' | '这' | '這' | '那' | '每'
+                        | '该' | '該' | '各' | '某' | '多' | '数' | '數' | '单' | '單' | '另'
+                ) =>
+            {
+                return false;
+            }
+            _ => {}
+        }
+    }
+    for intro in [
+        "比如", "例如", "像是", "包括", "包含", "诸如", "譬如", "以及", "或者", "喜欢", "读过",
+        "看过", "买过", "用过", "想要", "需要", "带有", "配有", "附带", "提供", "成为", "作为",
+        "称为", "叫做",
+    ] {
+        if prefix.ends_with(intro) {
+            return false;
+        }
+    }
+    true
+}
+
+/// 按非拉丁字母及全角中文标点切出译文中的连续拉丁文本段，并记录其是否处于独立分句位置（前有句读分界，或位于整块开头且以句读收尾）以及是否属于实词后的双语括号注释，
 /// 用于检出「只译开头/结尾」「加『译文：』前缀」「散落多处普通英文短语未译」及「独立未译短句」（同时避免误杀中文句末句号前的句中技术词组）。
-fn extract_latin_spans_with_context<'a>(text: &'a str) -> Vec<(&'a str, bool, bool)> {
-    let mut spans: Vec<(&'a str, bool, bool)> = Vec::new();
+fn extract_latin_spans_with_context<'a>(text: &'a str) -> Vec<(&'a str, bool, bool, bool)> {
+    let mut spans: Vec<(&'a str, bool, bool, bool)> = Vec::new();
     let mut start: Option<usize> = None;
-    let push_span = |spans: &mut Vec<(&'a str, bool, bool)>, s: usize, e: usize| {
+    let push_span = |spans: &mut Vec<(&'a str, bool, bool, bool)>, s: usize, e: usize| {
         let raw = &text[s..e];
         let seg = raw.trim();
         if seg.is_empty() {
@@ -4417,11 +4476,19 @@ fn extract_latin_spans_with_context<'a>(text: &'a str) -> Vec<(&'a str, bool, bo
                 .chars()
                 .next()
                 .is_some_and(|c| matches!(c, '。' | '！' | '？' | '；' | '\n'));
-        let independent_sent = prev_break || (before_trim.is_empty() && next_break);
-        let in_parens = (before_trim.ends_with('（') && after_trim.starts_with('）'))
-            || ((before_trim.ends_with('(') || seg.starts_with('('))
-                && (after_trim.starts_with(')') || seg.ends_with(')')));
-        spans.push((seg, independent_sent, in_parens));
+        let independent_sent = (prev_break && (next_break || after_trim.is_empty()))
+            || (before_trim.is_empty() && next_break);
+        let seg_trimmed_punct = seg.trim_end_matches(|c: char| matches!(c, ',' | '.' | ';' | ':' | '!' | '?'));
+        let ascii_paren_enclosed = if seg_trimmed_punct.starts_with('(') && seg_trimmed_punct.ends_with(')') {
+            let inner = &seg_trimmed_punct[1..seg_trimmed_punct.len() - 1];
+            !inner.is_empty() && !inner.contains(')')
+        } else {
+            (before_trim.ends_with('(') && (after_trim.starts_with(')') || seg_trimmed_punct.ends_with(')')))
+                || (seg_trimmed_punct.starts_with('(') && after_trim.starts_with(')'))
+        };
+        let in_parens = (before_trim.ends_with('（') && after_trim.starts_with('）')) || ascii_paren_enclosed;
+        let is_bilingual_gloss = in_parens && before_paren_is_content_noun(before_trim);
+        spans.push((seg, independent_sent, in_parens, is_bilingual_gloss));
     };
     for (idx, ch) in text.char_indices() {
         let is_break = (ch.is_alphabetic() && !is_latin_letter(ch))
@@ -4482,9 +4549,9 @@ fn ordinary_latin_raw_tokens(text: &str) -> Vec<&str> {
     toks
 }
 
-/// 从原文提取显式引号包裹的原样字面短语（不含括号从句、不含多句或带句末标点的整句对话、且排除英文缩写直/弯撇号），
-/// 用于在「外层正文已被正确翻译」时放行合法保留的原样短语（如 `"I accept the terms and conditions"`、`“广州黑田贸易有限公司”`），
-/// 无论译文改用直引号、弯引号、反引号、直角引号、书名号、括号或空格分隔。
+/// 从原文提取显式引号包裹的候选字面短语（不含括号从句、不含多句内部分句断句、排除英文缩写直/弯撇号），
+/// 是否允许原样保留由调用方 `strip_source_quoted_literals` 严格按原文「原样输入/复制/保留」语境判定，
+/// 避免把普通顾客引语/客服发言误当原样字面短语放行。
 fn extract_source_quoted_spans(src: &str) -> Vec<(usize, usize, String)> {
     const PAIRS: &[(char, char)] = &[
         ('"', '"'),
@@ -4494,6 +4561,7 @@ fn extract_source_quoted_spans(src: &str) -> Vec<(usize, usize, String)> {
         ('「', '」'),
         ('『', '』'),
         ('《', '》'),
+        ('«', '»'),
     ];
     let mut out = Vec::new();
     let mut chars = src.char_indices().peekable();
@@ -4532,16 +4600,8 @@ fn extract_source_quoted_spans(src: &str) -> Vec<(usize, usize, String)> {
                     || inner
                         .chars()
                         .any(|c| matches!(c, '。' | '！' | '？' | '；' | '\n'));
-                // [R4-P1-3] 带句末句读或超过 64 字符的整句对话引语（如发言人声明）不是「原样键入的确认短语」，不得剥离
-                let ends_with_sentence_punct = inner
-                    .chars()
-                    .last()
-                    .is_some_and(|c| matches!(c, '.' | '!' | '?' | ';' | '。' | '！' | '？' | '；'));
-                if !inner.is_empty()
-                    && inner_chars <= 64
-                    && !has_internal_sent_break
-                    && !ends_with_sentence_punct
-                {
+                // 仅允许单句/短语级字面确认串（<=160 字符、不含内部多句断句；尾随句点在明确原样输入语境下允许保留）
+                if !inner.is_empty() && inner_chars <= 160 && !has_internal_sent_break {
                     let ih = script_histogram(inner);
                     if ih.latin >= 3 || ih.han >= 2 || ih.non_latin_foreign() >= 2 {
                         out.push((idx, end_byte, inner.to_string()));
@@ -4564,18 +4624,19 @@ fn extract_source_quoted_spans(src: &str) -> Vec<(usize, usize, String)> {
 }
 
 #[inline]
-fn fold_literal_match_char(c: char) -> char {
+fn fold_literal_match_char(c: char, exact_case: bool) -> char {
     match c {
         '’' | '‘' => '\'',
         '–' | '—' => '-',
+        _ if exact_case => c,
         _ => c.to_ascii_lowercase(),
     }
 }
 
-/// 在清晰词边界处移除译文中原样保留的字面短语（统一弯/直撇号与破折号、ASCII 不区分大小写，不伤及相邻单词或缩写内部）。
-fn remove_verbatim_literal(haystack: &str, needle: &str) -> (String, bool) {
+/// 在清晰词边界处移除译文中原样保留的字面短语（统一弯/直撇号与破折号；当原文要求区分大小写时严格区分大小写，不伤及相邻单词或缩写内部）。
+fn remove_verbatim_literal(haystack: &str, needle: &str, exact_case: bool) -> (String, bool) {
     let h_chars: Vec<(usize, char)> = haystack.char_indices().collect();
-    let n_chars: Vec<char> = needle.chars().map(fold_literal_match_char).collect();
+    let n_chars: Vec<char> = needle.chars().map(|c| fold_literal_match_char(c, exact_case)).collect();
     if n_chars.is_empty() || n_chars.len() > h_chars.len() {
         return (haystack.to_string(), false);
     }
@@ -4590,7 +4651,7 @@ fn remove_verbatim_literal(haystack: &str, needle: &str) -> (String, bool) {
     while i + n_chars.len() <= h_chars.len() {
         let mut ok = true;
         for (k, &nc) in n_chars.iter().enumerate() {
-            if fold_literal_match_char(h_chars[i + k].1) != nc {
+            if fold_literal_match_char(h_chars[i + k].1, exact_case) != nc {
                 ok = false;
                 break;
             }
@@ -4633,76 +4694,648 @@ fn remove_verbatim_literal(haystack: &str, needle: &str) -> (String, bool) {
     (out, true)
 }
 
-/// 当原文中带引号的字面短语外层存在实质正文（拉丁 >=16 字母与下游同口径、或非拉丁 >=6 字符）、且译文已把外层正文真实译入目标语种时，
-/// 对称剥离原文与译文中原样保留的该字面短语，避免把合法原样短语（无论直引号/弯引号/反引号/书名号/括号/空格）误判为漏译。
-/// 整句都在引号内、外层仅极短标签（如 `Note: "..."` → `注意："..."`）或拉丁目标外层仍为外语改写时一律不剥离。
-fn strip_source_quoted_literals(src: &str, dst: &str, target_code: &str) -> (String, String, bool) {
-    let spans = extract_source_quoted_spans(src);
-    if spans.is_empty() {
-        return (src.to_string(), dst.to_string(), false);
+/// 判断英文文本中是否出现带完整词边界的目标词或短语（首尾为 ASCII 字母数字时必须处在词边界，防止 `"as is"` 误匹配 `"was issued"` / `"has issues"`）。
+fn contains_ascii_phrase(lower: &str, phrase: &str) -> bool {
+    let bytes = lower.as_bytes();
+    let pbytes = phrase.as_bytes();
+    if pbytes.is_empty() || pbytes.len() > bytes.len() {
+        return false;
     }
-    let mut order: Vec<usize> = (0..spans.len()).collect();
-    order.sort_by(|&a, &b| spans[b].2.len().cmp(&spans[a].2.len()));
+    let starts_alnum = pbytes[0].is_ascii_alphanumeric();
+    let ends_alnum = pbytes[pbytes.len() - 1].is_ascii_alphanumeric();
+    let mut start = 0usize;
+    while let Some(pos) = lower[start..].find(phrase) {
+        let abs = start + pos;
+        let before_ok = !starts_alnum || abs == 0 || !bytes[abs - 1].is_ascii_alphanumeric();
+        let after_ok = !ends_alnum || abs + pbytes.len() >= bytes.len() || !bytes[abs + pbytes.len()].is_ascii_alphanumeric();
+        if before_ok && after_ok {
+            return true;
+        }
+        start = abs + 1;
+    }
+    false
+}
 
-    let mut dst_work = dst.to_string();
-    let mut matched_span_indices = Vec::new();
-    for idx in order {
-        let (next_dst, hit) = remove_verbatim_literal(&dst_work, &spans[idx].2);
-        if hit {
-            dst_work = next_dst;
-            matched_span_indices.push(idx);
+/// 检查原文外层是否明确要求区分大小写（如 `case-sensitive` / `区分大小写`）。
+fn requires_exact_case(src_outer: &str) -> bool {
+    let low = src_outer.to_ascii_lowercase();
+    contains_ascii_phrase(&low, "case-sensitive")
+        || contains_ascii_phrase(&low, "case sensitive")
+        || src_outer.contains("区分大小写")
+        || src_outer.contains("大文字と小文字を区別")
+        || src_outer.contains("대소문자 구분")
+}
+
+/// 提取原文中某引号短语所在同句的前后语境 `(before_in_sent, after_in_sent)`，防止同块另一句的指令错误授权无关顾客引语。
+fn extract_sentence_context(src: &str, span_start: usize, span_end: usize) -> (&str, &str) {
+    let is_period_break = |byte_idx: usize| -> bool {
+        let after = &src[byte_idx + 1..];
+        after.chars().next().map_or(true, |nc| {
+            nc.is_whitespace() || (nc.is_alphabetic() && !is_latin_letter(nc))
+        })
+    };
+    let mut sent_start = 0usize;
+    for (idx, ch) in src[..span_start].char_indices() {
+        if matches!(ch, '。' | '！' | '？' | '；' | '!' | '?' | ';' | '\n')
+            || (ch == '.' && is_period_break(idx))
+        {
+            sent_start = idx + ch.len_utf8();
         }
     }
-    if matched_span_indices.is_empty() {
-        return (src.to_string(), dst.to_string(), false);
-    }
-    matched_span_indices.sort_unstable();
-    let mut src_outer = String::with_capacity(src.len());
-    let mut cursor = 0usize;
-    for idx in matched_span_indices {
-        let (s, e, _) = &spans[idx];
-        if *s >= cursor {
-            src_outer.push_str(&src[cursor..*s]);
-            src_outer.push(' ');
-            cursor = *e;
+    let mut sent_end = src.len();
+    for (rel_idx, ch) in src[span_end..].char_indices() {
+        let abs = span_end + rel_idx;
+        if matches!(ch, '。' | '！' | '？' | '；' | '!' | '?' | ';' | '\n')
+            || (ch == '.' && is_period_break(abs))
+        {
+            sent_end = abs;
+            break;
         }
     }
-    src_outer.push_str(&src[cursor..]);
-    let src_outer_trim = src_outer.trim();
-    let dst_outer_trim = dst_work.trim();
+    (src[sent_start..span_start].trim(), src[span_end..sent_end].trim())
+}
 
-    let outer_src_hist = script_histogram(src_outer_trim);
-    // [R4-P1-3] 外层拉丁门槛与下游 has_untranslated_latin_span / foreign_latin 统一为 >= 16，消除 12..15 阈值缝隙
-    let src_outer_substantial = outer_src_hist.latin >= 16
-        || outer_src_hist.han >= 6
-        || outer_src_hist.non_latin_foreign() >= 6;
-    if !src_outer_substantial {
-        return (src.to_string(), dst.to_string(), false);
+/// 是否包含显式不可覆写的「不翻译 / 逐字 / 区分大小写」最高优先级指令（即使句中存在转述动词仍生效）。
+fn has_unconditional_non_translate_directive(outer: &str) -> bool {
+    let low = outer.to_ascii_lowercase();
+    for cue in [
+        "without translating",
+        "do not translate",
+        "don't translate",
+        "don’t translate",
+        "leave untranslated",
+        "keep untranslated",
+        "untranslated",
+        "verbatim",
+        "case-sensitive",
+        "case sensitive",
+        "sans traduire",
+        "nicht übersetzen",
+        "sin traducir",
+        "без перевода",
+    ] {
+        if contains_ascii_phrase(&low, cue) {
+            return true;
+        }
     }
+    if (contains_ascii_phrase(&low, "keep")
+        || contains_ascii_phrase(&low, "leave")
+        || contains_ascii_phrase(&low, "remain")
+        || contains_ascii_phrase(&low, "stay"))
+        && contains_ascii_phrase(&low, "in english")
+    {
+        return true;
+    }
+    for cjk_cue in [
+        "不要翻译", "不翻译", "请勿翻译", "勿翻译", "无需翻译", "保留英文", "保留原文", "区分大小写",
+        "翻訳せず", "翻訳しない", "大文字と小文字を区別", "번역하지", "대소문자",
+    ] {
+        if outer.contains(cjk_cue) {
+            return true;
+        }
+    }
+    false
+}
 
-    let outer_dst_hist = script_histogram(dst_outer_trim);
+/// 在排除普通转述/评价引语后，检查同句内是否包含字面保留指令（如 `exact phrase`、`as-is`、`keep ... unchanged`、`match ... exactly`、`original slogan`、`原样`、`逐字`）。
+fn has_general_literal_directive(outer: &str) -> bool {
+    let low = outer.to_ascii_lowercase();
+    for cue in [
+        "as-is",
+        "as is",
+        "exact phrase",
+        "exact words",
+        "exact text",
+        "exact string",
+        "exact search",
+        "exact name",
+        "exact term",
+        "exact field",
+        "exact match",
+        "exactly as",
+        "original slogan",
+        "original name",
+        "original text",
+        "tel quel",
+        "как есть",
+    ] {
+        if contains_ascii_phrase(&low, cue) {
+            return true;
+        }
+    }
+    if (contains_ascii_phrase(&low, "keep")
+        || contains_ascii_phrase(&low, "leave")
+        || contains_ascii_phrase(&low, "preserve")
+        || contains_ascii_phrase(&low, "retain"))
+        && contains_ascii_phrase(&low, "unchanged")
+    {
+        return true;
+    }
+    if (contains_ascii_phrase(&low, "match")
+        || contains_ascii_phrase(&low, "type")
+        || contains_ascii_phrase(&low, "enter")
+        || contains_ascii_phrase(&low, "copy")
+        || contains_ascii_phrase(&low, "paste")
+        || contains_ascii_phrase(&low, "keep")
+        || contains_ascii_phrase(&low, "leave")
+        || contains_ascii_phrase(&low, "input")
+        || contains_ascii_phrase(&low, "search")
+        || contains_ascii_phrase(&low, "spell")
+        || contains_ascii_phrase(&low, "write"))
+        && (contains_ascii_phrase(&low, "exactly") || contains_ascii_phrase(&low, "exact"))
+    {
+        return true;
+    }
+    for cjk_cue in ["原样", "逐字", "原名", "原名称", "そのまま", "그대로"] {
+        if outer.contains(cjk_cue) {
+            return true;
+        }
+    }
+    false
+}
+
+/// 引号前紧邻短语是否属于普通转述/评价动词（如 `wrote`/`said`/`saying`/`described`/`complained`/`replied`/`told`/`写道`/`说`/`抱怨`）。
+fn has_reporting_verb_before(before_in_sent: &str) -> bool {
+    let tail_words: Vec<String> = before_in_sent
+        .split_whitespace()
+        .rev()
+        .take(6)
+        .map(|w| trim_token_punct(w).to_ascii_lowercase())
+        .collect();
+    for w in &tail_words {
+        if matches!(
+            w.as_str(),
+            "wrote" | "written" | "said" | "saying" | "says" | "replied" | "replying" | "replies"
+                | "told" | "described" | "complained" | "complaining" | "commented" | "noted"
+                | "asked" | "stated" | "stating" | "explained" | "mentioned" | "claimed"
+                | "posted" | "reviewed" | "messaged" | "emailed" | "texted" | "responded"
+        ) {
+            return true;
+        }
+    }
+    let cjk_tail: String = before_in_sent.chars().rev().take(16).collect::<String>().chars().rev().collect();
+    for verb in ["写道", "写着", "说道", "说", "回复", "表示", "抱怨", "投诉", "评论", "描述", "告诉", "问道"] {
+        if cjk_tail.contains(verb) {
+            return true;
+        }
+    }
+    false
+}
+
+/// `[R5-P1-2]` 严格基于**原文同句局部语境**判断该引号短语是否属于「原样输入/复制/搜索/不翻译/保留原名」语境：
+/// - 放行确认框/搜索框/表单键入、逐字复制、保留原标语/原名、不翻译与区分大小写指令；
+/// - 绝不放行普通转述引语（`wrote`/`described`/`told`/`replied`/`said`/`saying`/`complained` 等顾客评价或客服回复），
+///   亦不因 `"was issued"`/`"has issues"`/`"color type"`/`"enter the return portal"`/`"in the box"`/`"not an exact match and wrote"` 等子串或前句描述误放行。
+fn has_literal_context_for_span(before_in_sent: &str, after_in_sent: &str) -> bool {
+    let combined = format!("{before_in_sent} {after_in_sent}");
+    if has_unconditional_non_translate_directive(&combined) {
+        return true;
+    }
+    // 普通转述/评价/投诉引语直接否决（先于 `exact match` / `search box` 等一般提示，防止 `"not an exact match and wrote \"...\""` 绕过）
+    if has_reporting_verb_before(before_in_sent) {
+        return false;
+    }
+    if has_general_literal_directive(&combined) {
+        return true;
+    }
+    let comb_low = combined.to_ascii_lowercase();
+    for box_cue in [
+        "search box",
+        "confirmation box",
+        "confirm deletion",
+        "confirm the request",
+        "exactement",
+        "exactamente",
+        "введите",
+    ] {
+        if contains_ascii_phrase(&comb_low, box_cue) {
+            return true;
+        }
+    }
+    for cjk_box in ["搜索框", "确认框", "输入框", "文本框", "请输入", "请键入", "请复制", "入力してください", "입력하세요"] {
+        if combined.contains(cjk_box) {
+            return true;
+        }
+    }
+    // 仅检查引号**之前**紧邻的祈使/输入动词（防止后半句 `enter the return portal` 反向污染引号）
+    let before_low = before_in_sent
+        .trim_end_matches(|c: char| matches!(c, ':' | '：' | ',' | '，' | '-' | '—' | '–' | ' '))
+        .to_ascii_lowercase();
+    if before_low.is_empty() {
+        return false;
+    }
+    let raw_words: Vec<&str> = before_low.split_whitespace().collect();
+    let words: Vec<String> = raw_words
+        .iter()
+        .map(|w| trim_token_punct(w).to_string())
+        .collect();
+    if words.is_empty() {
+        return false;
+    }
+    let is_imperative_prefix = |idx: usize| -> bool {
+        if idx == 0 {
+            return true;
+        }
+        if raw_words[idx].starts_with(|c: char| matches!(c, '(' | '（' | '[' | '【' | '—' | '–')) {
+            return true;
+        }
+        if raw_words[idx - 1].ends_with(|c: char| matches!(c, ',' | ':' | '(' | '—' | '–' | '，' | '：')) {
+            return true;
+        }
+        matches!(
+            words[idx - 1].as_str(),
+            "please" | "to" | "must" | "should" | "just" | "then" | "simply" | "now"
+                | "always" | "only" | "can" | "will" | "and" | "or"
+        )
+    };
+    let is_literal_obj_modifier = |w: &str| -> bool {
+        matches!(
+            w,
+            "the" | "this" | "these" | "that" | "exact" | "following" | "same" | "above"
+                | "below" | "phrase" | "text" | "words" | "word" | "string" | "message"
+                | "code" | "value" | "term" | "terms" | "name" | "names" | "query" | "slogan"
+                | "label" | "key" | "field" | "fields" | "header" | "column" | "command"
+                | "sentence" | "confirmation" | "line" | "both" | "two" | "three" | "english"
+                | "original" | "for" | "in" | "into"
+        )
+    };
+    // 从引号紧前词反向最多看 5 个词，定位直接支配该引号的输入/复制动词
+    let scan_start = words.len().saturating_sub(6);
+    for idx in (scan_start..words.len()).rev() {
+        let w = words[idx].as_str();
+        if w.is_empty() {
+            continue;
+        }
+        let tail_ok = words[idx + 1..]
+            .iter()
+            .all(|tw| tw.is_empty() || is_literal_obj_modifier(tw.as_str()));
+        if !tail_ok {
+            break;
+        }
+        let is_enter = w == "enter" || w == "re-enter" || w == "input" || w == "paste" || w == "retype";
+        let is_type_or_copy = (w == "type" || w == "copy") && is_imperative_prefix(idx);
+        let is_search = w == "search" && (idx + 1 == words.len() || words[idx + 1] == "for");
+        if is_enter || is_type_or_copy || is_search {
+            return true;
+        }
+    }
+    false
+}
+
+/// `[R5-P2-2]` 判断冒号前子句是否明确要求原样保留冒号后的无引号字段名/搜索词列表（严格词边界，排除 `The contract terms remain unchanged:` 与 `has issues:`）。
+fn has_explicit_colon_verbatim_cue(clause_prefix: &str) -> bool {
+    let low = clause_prefix.to_ascii_lowercase();
+    for cue in [
+        "without translating",
+        "do not translate",
+        "don't translate",
+        "don’t translate",
+        "untranslated",
+        "exact search",
+        "exact name",
+        "exact phrase",
+        "exact term",
+        "exact field",
+        "exact words",
+        "verbatim",
+        "as-is",
+        "as is",
+    ] {
+        if contains_ascii_phrase(&low, cue) {
+            return true;
+        }
+    }
+    // `"unchanged"` 须同时搭配祈使/动作动词（`keep`/`leave`/`preserve`/`retain`/`copy`/`type`/`enter`）与字段/词条名词，避免 `The contract terms remain unchanged:` 误放行
+    if contains_ascii_phrase(&low, "unchanged") {
+        let has_directive_verb = [
+            "keep", "leave", "preserve", "retain", "copy", "type", "enter", "use", "include",
+        ]
+        .iter()
+        .any(|v| contains_ascii_phrase(&low, v));
+        let has_literal_noun = [
+            "field", "fields", "name", "names", "search term", "search terms", "keyword",
+            "keywords", "key", "keys", "column", "columns", "header", "headers", "label",
+            "labels", "code", "codes", "phrase", "phrases", "word", "words", "string",
+            "strings", "tag", "tags", "query", "queries", "value", "values", "identifier",
+            "identifiers", "parameter", "parameters",
+        ]
+        .iter()
+        .any(|n| contains_ascii_phrase(&low, n));
+        if has_directive_verb && has_literal_noun {
+            return true;
+        }
+    }
+    for cjk_cue in ["原样", "逐字", "不要翻译", "不翻译", "请勿翻译", "勿翻译", "保留英文", "保留原文", "そのまま", "그대로"] {
+        if clause_prefix.contains(cjk_cue) {
+            return true;
+        }
+    }
+    false
+}
+
+/// 从冒号后拆出明确要求原样保留的无引号短字段名/搜索词（如 `delivery status and payment method`、`id, delivery status, and payment method`、`订单状态和支付方式`），
+/// 反向扫描所有冒号（兼容 `Note: Keep both field names unchanged: ...`），仅接受 1..=6 个短名词项（每项 1..=4 词、无句读），不接受长句。
+fn extract_unquoted_colon_literals(src: &str) -> Option<(usize, Vec<String>)> {
+    let colons: Vec<(usize, usize)> = src
+        .char_indices()
+        .filter(|&(_, c)| c == ':' || c == '：')
+        .map(|(i, c)| (i, c.len_utf8()))
+        .collect();
+    for &(colon_idx, colon_len) in colons.iter().rev() {
+        // 仅检本冒号之前的最近子句（不跨越更早冒号或句号），避免无关前置说明串扰
+        let clause_start = src[..colon_idx]
+            .char_indices()
+            .rev()
+            .find(|&(_, c)| matches!(c, ':' | '：' | '。' | '！' | '？' | '；' | '!' | '?' | ';' | '\n'))
+            .map_or(0, |(i, c)| i + c.len_utf8());
+        let clause_prefix = src[clause_start..colon_idx].trim();
+        let full_prefix = src[..colon_idx].trim();
+        if full_prefix.is_empty() || !has_explicit_colon_verbatim_cue(clause_prefix) {
+            continue;
+        }
+        let raw_suffix = src[colon_idx + colon_len..].trim();
+        let suffix = raw_suffix.trim_end_matches(|c: char| matches!(c, '.' | '。' | '!' | '！'));
+        if suffix.is_empty()
+            || suffix
+                .chars()
+                .any(|c| matches!(c, '.' | '!' | '?' | ';' | ':' | '：' | '。' | '！' | '？' | '；' | '\n'))
+        {
+            continue;
+        }
+        // 统一将中英文列表分隔符换成 `\0` 再拆项（含全角逗号 `，`、顿号 `、`、空格/无空格中文 `和`/`或`）
+        let norm_sep = suffix
+            .replace(" and ", "\0")
+            .replace(" or ", "\0")
+            .replace(", ", "\0")
+            .replace('、', "\0")
+            .replace('，', "\0")
+            .replace(" 和 ", "\0")
+            .replace(" 或 ", "\0");
+        let mut raw_pieces: Vec<String> = Vec::new();
+        for piece in norm_sep.split('\0') {
+            let p = piece.trim().trim_matches(|c: char| matches!(c, ',' | '，'));
+            if p.is_empty() {
+                continue;
+            }
+            // 无空格纯汉字列表（如 `订单状态和支付方式`）：两侧均有 >=2 汉字时按 `和`/`或` 拆开
+            if !p.contains(' ') && p.chars().any(is_han_char) && (p.contains('和') || p.contains('或')) {
+                let mut split_done = false;
+                for sep_ch in ['和', '或'] {
+                    if let Some(pos) = p.find(sep_ch) {
+                        let left = p[..pos].trim();
+                        let right = p[pos + sep_ch.len_utf8()..].trim();
+                        if left.chars().filter(|&c| is_han_char(c)).count() >= 2
+                            && right.chars().filter(|&c| is_han_char(c)).count() >= 2
+                        {
+                            raw_pieces.push(left.to_string());
+                            raw_pieces.push(right.to_string());
+                            split_done = true;
+                            break;
+                        }
+                    }
+                }
+                if split_done {
+                    continue;
+                }
+            }
+            raw_pieces.push(p.to_string());
+        }
+        let mut terms = Vec::new();
+        let mut ok = true;
+        for t in raw_pieces {
+            let wc = t.split_whitespace().count();
+            let hist = script_histogram(&t);
+            if wc == 0 || wc > 4 || (hist.latin < 2 && hist.han < 2 && hist.non_latin_foreign() < 2) {
+                ok = false;
+                break;
+            }
+            terms.push(t);
+        }
+        if ok && !terms.is_empty() && terms.len() <= 6 {
+            return Some((colon_idx, terms));
+        }
+    }
+    None
+}
+
+/// 检查跨脚本非拉丁译文外层是否残留未译英文正文或指令词，同时放行合法保留的品牌名/缩写（如 `GitHub`、`SQL`、`API`、`AWS`、`macOS`、`EGGKA`）。
+fn outer_dst_has_untranslated_latin(
+    src_outer: &str,
+    outer_src_hist: &ScriptHistogram,
+    dst_outer: &str,
+    outer_dst_hist: &ScriptHistogram,
+    target_code: &str,
+) -> bool {
+    if outer_dst_hist.latin == 0 {
+        return false;
+    }
+    if has_untranslated_latin_span(src_outer, outer_src_hist, dst_outer, outer_dst_hist, target_code, false) {
+        return true;
+    }
+    for (span, _, _, _) in extract_latin_spans_with_context(dst_outer) {
+        for raw in span.split_whitespace() {
+            let tok = trim_token_punct(raw);
+            if tok.len() < 2 || !tok.chars().any(is_latin_letter) || is_technical_token(tok) {
+                continue;
+            }
+            let all_lower = tok.chars().all(|c| !c.is_alphabetic() || c.is_lowercase());
+            let low = tok.to_ascii_lowercase();
+            let is_directive_word = matches!(
+                low.as_str(),
+                "enter" | "re-enter" | "type" | "retype" | "copy" | "paste" | "please" | "input"
+                    | "keep" | "leave" | "confirm" | "exact" | "verbatim" | "unchanged"
+                    | "without" | "translating" | "translate"
+            );
+            if all_lower || is_directive_word {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// 校验外层剥离后的原文与译文是否已把外层真实译入目标语种：
+/// - 跨脚本允许短指令（如 `Enter "..."` → `请输入"..."` 或 `输入"..."`，放行外层合法品牌/缩写如 `GitHub`/`SQL`，拦截残余英文指令词与 `译文`/`翻译` 标签）；
+/// - 同拉丁脚本对短指令（`4..15` 字母，如 `Enter "..."` → `Saisissez "..."` / `Geben Sie "..." ein.`）同样放行，同时拦截原语照抄或全英文改写。
+fn outer_literal_shell_translated(src_outer: &str, dst_outer: &str, target_code: &str) -> bool {
+    let outer_src_hist = script_histogram(src_outer);
+    let outer_dst_hist = script_histogram(dst_outer);
     let target_is_latin = !matches!(
         target_code,
         "zh" | "zh-Hant" | "ja" | "ko" | "ru" | "uk" | "ar" | "he" | "th" | "hi" | "el"
     );
-    let dst_outer_translated = if target_is_latin {
-        outer_dst_hist.latin >= 16
-            && !looks_like_untranslated_latin_prose(
-                dst_outer_trim,
-                outer_dst_hist.accented_latin,
-                target_code,
-                true,
-                false,
-            )
-    } else if target_code == "ja" {
-        outer_dst_hist.kana >= 4 || outer_dst_hist.kana + outer_dst_hist.han >= 6
+    let src_is_non_latin = outer_src_hist.han >= 2 || outer_src_hist.non_latin_foreign() >= 2;
+    let cross_script = (!target_is_latin && outer_src_hist.latin >= 4 && outer_src_hist.count_for_target(target_code) == 0)
+        || (target_is_latin && src_is_non_latin);
+
+    let src_outer_substantial = if cross_script || (target_is_latin && !src_is_non_latin) {
+        outer_src_hist.latin >= 4 || outer_src_hist.han >= 2 || outer_src_hist.non_latin_foreign() >= 2
     } else {
-        outer_dst_hist.count_for_target(target_code) >= 6
+        outer_src_hist.han >= 4 || outer_src_hist.non_latin_foreign() >= 4
     };
-    if !dst_outer_translated || looks_like_echo(src_outer_trim, dst_outer_trim) {
-        return (src.to_string(), dst.to_string(), false);
+    if !src_outer_substantial {
+        return false;
     }
-    (src_outer_trim.to_string(), dst_outer_trim.to_string(), true)
+
+    let dst_outer_translated = if target_is_latin {
+        if cross_script {
+            outer_dst_hist.latin >= 4
+                && outer_dst_hist.han == 0
+                && outer_dst_hist.non_latin_foreign() == 0
+                && !looks_like_untranslated_latin_prose(dst_outer, outer_dst_hist.accented_latin, target_code, true, false)
+        } else if outer_src_hist.latin >= 16 {
+            outer_dst_hist.latin >= 16
+                && !looks_like_untranslated_latin_prose(dst_outer, outer_dst_hist.accented_latin, target_code, true, false)
+        } else {
+            // 短拉丁指令（如 `Enter "..."` → `Saisissez "..."` / `Escribe "..."` / `Geben Sie "..." ein.`）：
+            // 当目标语不是英文时，防止英文同义改写（如 `Please enter` → `Please type`）绕过
+            let dst_words = ordinary_latin_words(dst_outer);
+            let only_en_directive_words = target_code != "en"
+                && !dst_words.is_empty()
+                && dst_words.iter().all(|w| {
+                    matches!(
+                        w.as_str(),
+                        "enter" | "re-enter" | "type" | "retype" | "copy" | "paste" | "please"
+                            | "input" | "write" | "keep" | "leave" | "exact" | "exactly"
+                            | "phrase" | "text" | "words" | "word" | "string" | "here" | "below"
+                            | "this" | "the" | "to" | "confirm" | "unchanged" | "without"
+                            | "translating" | "do" | "not" | "don't" | "verbatim" | "in" | "box"
+                            | "field" | "name" | "names" | "term" | "terms" | "search"
+                    )
+                });
+            outer_dst_hist.latin >= 4
+                && !only_en_directive_words
+                && !looks_like_untranslated_latin_prose(dst_outer, outer_dst_hist.accented_latin, target_code, true, false)
+        }
+    } else if target_code == "ja" {
+        if cross_script {
+            (outer_dst_hist.kana >= 2 || outer_dst_hist.kana + outer_dst_hist.han >= 2)
+                && !outer_dst_has_untranslated_latin(src_outer, &outer_src_hist, dst_outer, &outer_dst_hist, target_code)
+        } else {
+            outer_dst_hist.kana >= 2 || outer_dst_hist.kana + outer_dst_hist.han >= 4
+        }
+    } else if cross_script {
+        let min_dst = if outer_src_hist.latin <= 12 { 2 } else { 3 };
+        let pure_zh: String = dst_outer.chars().filter(|&c| is_han_char(c)).collect();
+        let is_meta_label = matches!(target_code, "zh" | "zh-Hant")
+            && matches!(pure_zh.as_str(), "译文" | "翻译" | "譯文" | "翻譯" | "原文" | "结果" | "結果" | "备注" | "提示");
+        outer_dst_hist.count_for_target(target_code) >= min_dst
+            && !outer_dst_has_untranslated_latin(src_outer, &outer_src_hist, dst_outer, &outer_dst_hist, target_code)
+            && !is_meta_label
+    } else {
+        outer_dst_hist.count_for_target(target_code) >= 4
+    };
+    dst_outer_translated && !looks_like_echo(src_outer, dst_outer)
+}
+
+/// 当原文中带引号的字面短语（按同句局部语境逐项校验）或冒号后明确要求原样保留的无引号字段/搜索词具备明确「原样输入/复制/不翻译」语境、
+/// 且译文已把外层正文真实译入目标语种时，对称剥离原文与译文中原样保留的该字面短语；
+/// 普通顾客引语/客服发言因不具备原样保留语境一律不剥离，同块内无关引语不受他句指令串扰，区分大小写指令下改错大小写亦不剥离。
+fn strip_source_quoted_literals(src: &str, dst: &str, target_code: &str) -> (String, String, bool) {
+    let mut cur_src = src.to_string();
+    let mut cur_dst = dst.to_string();
+    let mut stripped_any = false;
+
+    let spans = extract_source_quoted_spans(&cur_src);
+    if !spans.is_empty() {
+        // 整块外层若声明了 `case-sensitive`/`区分大小写`（即使在前一句如 `The confirmation is case-sensitive. Please type "..."`），对块内字面短语一律严格区分大小写
+        let mut full_outer = String::with_capacity(cur_src.len());
+        let mut c0 = 0usize;
+        for (s, e, _) in &spans {
+            if *s >= c0 {
+                full_outer.push_str(&cur_src[c0..*s]);
+                full_outer.push(' ');
+                c0 = *e;
+            }
+        }
+        full_outer.push_str(&cur_src[c0..]);
+        let block_exact_case = requires_exact_case(&full_outer);
+        // 逐个引号短语仅按其所在同句的局部前后语境判断是否具原样保留语境（仅信原文，不信模型生成内容）
+        let eligible: Vec<(usize, bool)> = spans
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, (s, e, _))| {
+                let (before_sent, after_sent) = extract_sentence_context(&cur_src, *s, *e);
+                if has_literal_context_for_span(before_sent, after_sent) {
+                    let exact_case = block_exact_case || requires_exact_case(before_sent) || requires_exact_case(after_sent);
+                    Some((idx, exact_case))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        if !eligible.is_empty() {
+            let mut order = eligible;
+            order.sort_by(|&(a, _), &(b, _)| spans[b].2.len().cmp(&spans[a].2.len()));
+            let mut dst_work = cur_dst.clone();
+            let mut matched_span_indices = Vec::new();
+            for (idx, exact_case) in order {
+                let needle = &spans[idx].2;
+                let (mut next_dst, mut hit) = remove_verbatim_literal(&dst_work, needle, exact_case);
+                // 美式英文习惯把句末 `.` / `,` 放在引号内（如 `Enter "I accept the terms and conditions."`），
+                // 译入中文/欧陆语言时常移到引号外（`输入"I accept the terms and conditions"。`），允许去掉尾随 `.`/`,` 匹配
+                if !hit && needle.ends_with(|c: char| matches!(c, '.' | ',')) {
+                    let trimmed_needle = needle.trim_end_matches(|c: char| matches!(c, '.' | ','));
+                    let th = script_histogram(trimmed_needle);
+                    if th.latin >= 3 || th.han >= 2 || th.non_latin_foreign() >= 2 {
+                        let (retry_dst, retry_hit) = remove_verbatim_literal(&dst_work, trimmed_needle, exact_case);
+                        if retry_hit {
+                            next_dst = retry_dst;
+                            hit = true;
+                        }
+                    }
+                }
+                if hit {
+                    dst_work = next_dst;
+                    matched_span_indices.push(idx);
+                }
+            }
+            if !matched_span_indices.is_empty() {
+                matched_span_indices.sort_unstable();
+                let mut src_outer = String::with_capacity(cur_src.len());
+                let mut cursor = 0usize;
+                for idx in matched_span_indices {
+                    let (s, e, _) = &spans[idx];
+                    if *s >= cursor {
+                        src_outer.push_str(&cur_src[cursor..*s]);
+                        src_outer.push(' ');
+                        cursor = *e;
+                    }
+                }
+                src_outer.push_str(&cur_src[cursor..]);
+                cur_src = src_outer.trim().to_string();
+                cur_dst = dst_work.trim().to_string();
+                stripped_any = true;
+            }
+        }
+    }
+
+    // [R5-P2-2 / R5-P2-6] 无引号但冒号前明确要求原样保留字段名/搜索词（支持与普通引号共现，如 `For the "Orders" table, keep both field names unchanged: delivery status and payment method.`）
+    if let Some((colon_idx, terms)) = extract_unquoted_colon_literals(&cur_src) {
+        let prefix = cur_src[..colon_idx].trim();
+        let exact_case = requires_exact_case(prefix);
+        let mut sorted_terms = terms;
+        sorted_terms.sort_by(|a, b| b.len().cmp(&a.len()));
+        let mut dst_work = cur_dst.clone();
+        let mut matched_all = 0usize;
+        for term in &sorted_terms {
+            let (next_dst, hit) = remove_verbatim_literal(&dst_work, term, exact_case);
+            if hit {
+                dst_work = next_dst;
+                matched_all += 1;
+            }
+        }
+        if matched_all > 0 {
+            cur_src = prefix.to_string();
+            cur_dst = dst_work.trim().to_string();
+            stripped_any = true;
+        }
+    }
+
+    if stripped_any && outer_literal_shell_translated(&cur_src, &cur_dst, target_code) {
+        return (cur_src, cur_dst, true);
+    }
+    (src.to_string(), dst.to_string(), false)
 }
 
 /// 按中外文句读边界（含全角 `。！？；`、ASCII `!?;`、换行以及后跟空白/句尾/非拉丁字符的 ASCII `.`，不切 `v2.0`/`example.org`）切分句子，
@@ -4889,7 +5522,7 @@ fn has_untranslated_latin_span(
         }
     }
 
-    // 路径 1：译文未新增目标语种文字（原样照抄 / 仅夹 1–4 噪点字 / 整句改写为英文 / 日韩等非拉丁原文错译成英文）
+    // 路径 1：译文未新增目标语种文字（原样照抄 / 仅夹 1–4 噪点字 / 整句改写为英文）
     if dst_t <= src_t && (dst_t == 0 || (dst_t <= 4 && dst_hist.latin >= dst_t * 6)) {
         if is_echo {
             return looks_like_untranslated_latin_prose(dst_clean, dst_hist.accented_latin, target_code, false, true);
@@ -4900,13 +5533,40 @@ fn has_untranslated_latin_span(
         {
             return true;
         }
-        // [R4-P2-3 / R4-P1-6] 跨脚本错语回复：非拉丁原文（如日/韩/俄/阿/泰）目标设为中文等非拉丁语种，模型却返回整句拉丁正文（允许夹带 0–4 个如 `東京` 的原字）
-        let src_non_latin = src_hist.han + src_hist.non_latin_foreign();
-        if src_non_latin >= 6
-            && dst_hist.latin >= 16
-            && looks_like_untranslated_latin_prose(dst_clean, dst_hist.accented_latin, target_code, false, false)
-        {
-            return true;
+    }
+    // [R4-P2-3 / R4-P1-6 / R5-P2-4 / R5-P2-5] 跨脚本错语回复：非拉丁原文（日/韩/泰/阿/俄等）目标设为中文等非拉丁语种，
+    // 模型返回整句拉丁正文（含 `译文：Please bring...` / `中文译文如下：Please bring...` 前缀或半句已译 + 长段未译英文正文），
+    // 同时放行中文译文中合法保留的 Title Case / 驼峰品牌名（如 `iPhone 16 Pro Max` / `MacBook Air` / `GitHub API`）。
+    let src_non_latin = src_hist.han + src_hist.non_latin_foreign();
+    if src_non_latin >= 6 && dst_hist.latin >= 16 {
+        if dst_t == 0 || (dst_t <= 4 && dst_hist.latin >= dst_t * 6) {
+            if looks_like_untranslated_latin_prose(dst_clean, dst_hist.accented_latin, target_code, false, false) {
+                return true;
+            }
+        } else if src_hist.latin < 15 && dst_hist.latin >= 24 {
+            for (raw_seg, _, _, is_bilingual_gloss) in extract_latin_spans_with_context(dst_clean) {
+                if is_bilingual_gloss {
+                    continue;
+                }
+                let seg = strip_leading_list_or_markdown_prefix(strip_matching_enclosure(
+                    raw_seg
+                        .trim()
+                        .trim_start_matches(|c: char| matches!(c, ':' | '：' | '—' | '–' | '-' | '·' | '•' | '.' | ',' | ';'))
+                        .trim(),
+                ));
+                if seg.is_empty() || looks_like_code_or_command(seg) {
+                    continue;
+                }
+                let sh = script_histogram(seg);
+                let sw = ordinary_latin_words(seg);
+                if sh.latin >= 24
+                    && sw.len() >= 5
+                    && (dst_hist.latin >= dst_t * 3 || sw.len() >= 6)
+                    && looks_like_untranslated_latin_prose(seg, sh.accented_latin, target_code, false, false)
+                {
+                    return true;
+                }
+            }
         }
     }
 
@@ -4922,13 +5582,62 @@ fn has_untranslated_latin_span(
     for w in &src_words {
         *src_freq.entry(w.as_str()).or_insert(0) += 1;
     }
+    // [R5-P2-3 / R5-P2-7] 按行统计原文纯小写普通词频与句首/行首大写词（仅排除原文句中首字母大写的品牌/专名如 `React`/`Tailwind`/`Ticket`/`Princess`）：
+    // 即使模型在译文中把原文普通小写词改成了标题大写（`Bead Jewelry`）、首词大写（`Bead jewelry`），或原文位于句首/行首（`Bead jewelry is...` / `Painting kit is...`），仍能精准抓回。
+    let mut src_proper_words: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut src_sent_start_words: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut src_lower_freq: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    {
+        for line in src_clean.lines() {
+            let mut at_sentence_start = true;
+            for raw in line.split_whitespace() {
+                let sub_tokens: Vec<&str> = if !raw.starts_with("--") && raw.contains("--") {
+                    raw.split("--").collect()
+                } else {
+                    vec![raw]
+                };
+                for sub in sub_tokens {
+                    let tok = trim_token_punct(sub);
+                    if tok.is_empty() || is_technical_token(tok) {
+                        continue;
+                    }
+                    let has_lower = tok.chars().any(char::is_lowercase);
+                    let has_internal_upper = tok.chars().skip(1).any(char::is_uppercase);
+                    if has_lower && has_internal_upper {
+                        src_proper_words.insert(normalize_latin_word(tok));
+                        continue;
+                    }
+                    if !tok.chars().any(is_latin_letter) {
+                        continue;
+                    }
+                    let norm = normalize_latin_word(tok);
+                    let is_all_lower = tok.chars().all(|c| !c.is_alphabetic() || c.is_lowercase());
+                    if is_all_lower {
+                        *src_lower_freq.entry(norm).or_insert(0) += 1;
+                    } else if at_sentence_start {
+                        src_sent_start_words.insert(norm);
+                    } else {
+                        src_proper_words.insert(norm);
+                    }
+                    at_sentence_start = false;
+                }
+                if raw.ends_with(|c: char| matches!(c, '.' | '!' | '?' | ':' | '•' | '·' | '—' | '–')) {
+                    at_sentence_start = true;
+                }
+            }
+        }
+        for p in &src_proper_words {
+            src_lower_freq.remove(p);
+            src_sent_start_words.remove(p);
+        }
+    }
 
-    let mut remaining_src_freq = src_freq.clone();
+    let mut remaining_src_lower_freq = src_lower_freq;
     let mut scattered_spans = 0usize;
     let mut scattered_words = 0usize;
     let mut scattered_letters = 0usize;
 
-    for (raw_seg, independent_sent, in_parens) in extract_latin_spans_with_context(dst_clean) {
+    for (raw_seg, independent_sent, in_parens, is_bilingual_gloss) in extract_latin_spans_with_context(dst_clean) {
         let stripped_lead = raw_seg
             .trim()
             .trim_start_matches(|c: char| {
@@ -4950,8 +5659,8 @@ fn has_untranslated_latin_span(
             continue;
         }
 
-        // [R4-P2-1 / R4-P2-9] 聚合多处散落的纯小写普通英文短语（如 `bead jewelry`、`sticker-by-number set`、`painting kit` 或 `novel series` + `popular book`），
-        // 豁免括号内简短双语注释（`机器学习（machine learning）`）与首词大写品牌修饰词组（`React server components`、`Ticket to Ride`）。
+        // [R4-P2-1 / R4-P2-9 / R5-P2-3] 聚合多处散落的普通英文短语（依据原文是否小写判断，不放过模型改成标题大写、首词大写或无前置实词括号包裹的漏译），
+        // 豁免实词后的简短双语括号注解（`机器学习（machine learning）`）与原文即首字母大写的品牌修饰词组（`React server components`、`Ticket to Ride`）。
         let raw_toks = ordinary_latin_raw_tokens(seg);
         if raw_toks.len() >= 2 {
             let mut span_lower = 0usize;
@@ -4965,8 +5674,8 @@ fn has_untranslated_latin_span(
                     }
                 }
             }
+            let norm_words: Vec<String> = raw_toks.iter().map(|t| normalize_latin_word(t)).collect();
             if span_non_title_lower >= 1 && span_lower * 2 >= raw_toks.len() {
-                let norm_words: Vec<String> = raw_toks.iter().map(|t| normalize_latin_word(t)).collect();
                 // 独立分句边界上的完整 3 词未译英文句（如 `你明天可以领取订单。 Bring photo identification.` / `Bring photo identification. 你明天可以领取订单。` / `Read the instructions.` / 俄语后无句点）；不误杀句中收尾于 `。` 前的品牌短语（`支持 React server components。`）
                 if !in_parens
                     && independent_sent
@@ -4979,24 +5688,53 @@ fn has_untranslated_latin_span(
                         return true;
                     }
                 }
-                let is_short_paren_gloss = in_parens && raw_toks.len() <= 3;
-                if !is_short_paren_gloss && span_lower == raw_toks.len() {
-                    let mut matched_w = 0usize;
-                    let mut matched_l = 0usize;
-                    for nw in &norm_words {
-                        if let Some(c) = remaining_src_freq.get_mut(nw.as_str()) {
-                            if *c > 0 {
-                                *c -= 1;
-                                matched_w += 1;
-                                matched_l += nw.chars().filter(|ch| ch.is_alphabetic()).count();
-                            }
+            }
+            let exempt_bilingual_gloss = is_bilingual_gloss && raw_toks.len() <= 3;
+            let all_tokens_were_lower_in_src = norm_words
+                .iter()
+                .all(|nw| remaining_src_lower_freq.get(nw.as_str()).copied().unwrap_or(0) > 0);
+            let sent_start_tech_phrase = norm_words.len() >= 2
+                && norm_words[1..].iter().any(|w| {
+                    matches!(
+                        w.as_str(),
+                        "components" | "component" | "classes" | "class" | "hooks" | "props"
+                            | "router" | "routing" | "middleware" | "plugins" | "plugin"
+                            | "runtime" | "queries" | "endpoints" | "endpoint" | "schemas"
+                            | "schema" | "headers" | "cookies" | "callbacks" | "workers"
+                            | "containers" | "pipelines" | "modules" | "packages" | "libraries"
+                            | "bindings" | "macros" | "generics" | "traits" | "closures"
+                            | "streams" | "sockets" | "threads" | "buffers" | "caches"
+                            | "utility" | "server" | "client" | "compiler" | "framework"
+                    )
+                });
+            let sent_start_plus_lower = !all_tokens_were_lower_in_src
+                && !sent_start_tech_phrase
+                && norm_words.len() >= 2
+                && src_sent_start_words.contains(norm_words[0].as_str())
+                && norm_words[1..]
+                    .iter()
+                    .all(|nw| remaining_src_lower_freq.get(nw.as_str()).copied().unwrap_or(0) > 0);
+            if !exempt_bilingual_gloss && (all_tokens_were_lower_in_src || sent_start_plus_lower) {
+                let mut matched_w = 0usize;
+                let mut matched_l = 0usize;
+                for (wi, nw) in norm_words.iter().enumerate() {
+                    if wi == 0 && sent_start_plus_lower {
+                        matched_w += 1;
+                        matched_l += nw.chars().filter(|ch| ch.is_alphabetic()).count();
+                        continue;
+                    }
+                    if let Some(c) = remaining_src_lower_freq.get_mut(nw.as_str()) {
+                        if *c > 0 {
+                            *c -= 1;
+                            matched_w += 1;
+                            matched_l += nw.chars().filter(|ch| ch.is_alphabetic()).count();
                         }
                     }
-                    if matched_w >= 2 {
-                        scattered_spans += 1;
-                        scattered_words += matched_w;
-                        scattered_letters += matched_l;
-                    }
+                }
+                if matched_w >= 2 {
+                    scattered_spans += 1;
+                    scattered_words += matched_w;
+                    scattered_letters += matched_l;
                 }
             }
         }
@@ -5012,7 +5750,7 @@ fn has_untranslated_latin_span(
         let (shared_words, shared_letters) = count_shared_words(&seg_words, &src_freq);
         if shared_words >= 4
             && shared_letters >= 18
-            && (shared_words * 10 >= src_words.len() * 3 || shared_words >= 6)
+            && (shared_words * 10 >= src_words.len() * 3 || (shared_words >= 5 && shared_letters >= 22))
         {
             return true;
         }
@@ -5085,7 +5823,7 @@ fn has_untranslated_chinese_for_ja(
     if src_hist.han < 6 {
         return false;
     }
-    // 外层已有充足日语假名时，先剥离引号/括号内简短专名（如 `「東京大学医学部附属病院」`）
+    // 外层已有充足日语假名（>=6）时，先剥离引号/括号内简短专名（`國學院大學博物館` 本身不再命中 `TRAD_NON_JP_HAN`，无需压低假名门槛，避免 3 假名包裹简体中文句绕过）
     let dst_work = strip_short_gloss_parens(dst_clean, dst_hist.kana >= 6);
     // 含假名时的部分漏译（只译首词、逗号半截漏译、或含简/繁非日语特征字的半截照抄）：
     // 按假名与中日文标点切出连续纯汉字片段逐段检查
@@ -5253,7 +5991,7 @@ fn has_untranslated_foreign_latin_for_latin_target(
 /// 避免 `New`/`Make`/`Find`/`My` 等原样保留的产品名把法语译文 `Cet outil prend en charge New Relic, Make, Find My et Apple Pay.` 误判成英文。
 fn strip_shared_source_latin_tokens(src: &str, dst: &str) -> String {
     let mut src_freq: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
-    for (span, _, _) in extract_latin_spans_with_context(src) {
+    for (span, _, _, _) in extract_latin_spans_with_context(src) {
         for w in ordinary_latin_words(span) {
             *src_freq.entry(w).or_insert(0) += 1;
         }
@@ -5319,6 +6057,222 @@ fn has_untranslated_non_latin_residual(
             || (dst_other >= 8 && src_other_significant && dst_other * 10 >= src_other * 3))
 }
 
+/// 中文数值/日期/时间/百分比/货币拼写闭集，用于区分「纯数值表达（如 `百分之二十三点五`、`二〇二六年十一月二十八日`）」与「含实质动作的正文句子」。
+const ZH_NUMERIC_EXPR_CHARS: &str = "零〇一二两兩三四五六七八九十百千万萬亿億兆负負正点點百分之年月日号號星期周週上下午早晚时時分秒刻元圆圓块塊角毛美元美分欧元歐元英镑英鎊日元韩元韓元港币港幣人民币人民幣镑鎊壹貳參肆伍陸柒捌玖拾佰仟";
+const KO_NUMERIC_EXPR_CHARS: &str = "영공일이삼사오육륙칠팔구십백천만억조년월일시분초오전후원달러유로엔위안파운드센트퍼센트점마이너스플러스";
+const JA_NUMERIC_EXPR_CHARS: &str = "ぜろれいいちにさんしよんごろくななしちはちきゅうくじゅうひゃくびゃくぴゃくせんぜんまんおくちょうねんがつにちじふんぷんびょうごぜんごごえんドルユーロポンドセントパーセントてんまいなすぷらす";
+
+fn is_single_numeric_latin_part(w: &str) -> bool {
+    matches!(
+        w,
+        "zero" | "one" | "two" | "three" | "four" | "five" | "six" | "seven" | "eight" | "nine"
+            | "ten" | "eleven" | "twelve" | "thirteen" | "fourteen" | "fifteen" | "sixteen"
+            | "seventeen" | "eighteen" | "nineteen" | "twenty" | "thirty" | "forty" | "fifty"
+            | "sixty" | "seventy" | "eighty" | "ninety" | "hundred" | "thousand" | "million"
+            | "billion" | "trillion" | "point" | "dot" | "percent" | "percentage" | "negative"
+            | "minus" | "plus" | "and" | "of" | "a" | "half" | "quarter" | "past" | "to"
+            | "dollar" | "dollars" | "cent" | "cents" | "euro" | "euros" | "pound" | "pounds"
+            | "yen" | "yuan" | "won" | "am" | "pm" | "noon" | "midnight"
+            | "morning" | "afternoon" | "evening" | "night" | "o'clock"
+            | "january" | "february" | "march" | "april" | "may" | "june" | "july"
+            | "august" | "september" | "october" | "november" | "december"
+            | "first" | "second" | "third" | "fourth" | "fifth" | "sixth" | "seventh"
+            | "eighth" | "ninth" | "tenth" | "eleventh" | "twelfth" | "thirteenth"
+            | "fourteenth" | "fifteenth" | "sixteenth" | "seventeenth" | "eighteenth"
+            | "nineteenth" | "twentieth" | "thirtieth"
+            | "cero" | "uno" | "un" | "una" | "dos" | "tres" | "cuatro" | "cinco" | "seis"
+            | "siete" | "ocho" | "nueve" | "diez" | "once" | "doce" | "trece" | "catorce"
+            | "quince" | "dieciséis" | "diecisiete" | "dieciocho" | "diecinueve" | "veinte"
+            | "veintiuno" | "veintidós" | "veintitrés" | "veinticuatro" | "veinticinco"
+            | "veintiséis" | "veintisiete" | "veintiocho" | "veintinueve" | "treinta"
+            | "cuarenta" | "cincuenta" | "sesenta" | "setenta" | "ochenta" | "noventa"
+            | "cien" | "ciento" | "doscientos" | "trescientos" | "cuatrocientos" | "quinientos"
+            | "seiscientos" | "setecientos" | "ochocientos" | "novecientos" | "mil" | "millón"
+            | "millones" | "enero" | "febrero" | "marzo" | "abril" | "mayo" | "junio"
+            | "julio" | "agosto" | "septiembre" | "octubre" | "noviembre" | "diciembre"
+            | "el" | "la" | "de" | "del" | "y" | "por" | "coma" | "punto" | "menos" | "dólares"
+            | "centavos"
+            | "zéro" | "une" | "deux" | "trois" | "quatre" | "cinq" | "sept" | "huit" | "neuf"
+            | "dix" | "onze" | "douze" | "treize" | "quatorze" | "seize" | "vingt" | "trente"
+            | "quarante" | "cinquante" | "soixante" | "mille" | "millions"
+            | "janvier" | "février" | "mars" | "avril" | "mai" | "juin" | "juillet" | "août"
+            | "septembre" | "octobre" | "novembre" | "décembre" | "le" | "et" | "virgule"
+            | "pour" | "moins"
+            | "null" | "eins" | "ein" | "zwei" | "drei" | "vier" | "fünf" | "sechs" | "sieben"
+            | "acht" | "neun" | "zehn" | "elf" | "zwölf" | "zwanzig" | "dreißig" | "vierzig"
+            | "fünfzig" | "sechzig" | "siebzig" | "achtzig" | "neunzig" | "hundert" | "tausend"
+            | "millionen" | "januar" | "februar" | "märz" | "juni" | "juli" | "oktober"
+            | "dezember" | "den" | "und" | "komma" | "prozent"
+    )
+}
+
+fn is_numeric_latin_word(w: &str) -> bool {
+    if is_single_numeric_latin_part(w) {
+        return true;
+    }
+    if w.contains('-') {
+        let mut any = false;
+        for part in w.split('-') {
+            if part.is_empty() || !is_single_numeric_latin_part(part) {
+                return false;
+            }
+            any = true;
+        }
+        return any;
+    }
+    false
+}
+
+/// `[R5-P2-1]` 判断原文扣除纯数值/日期/时间/货币表达词之后，是否仍含实质正文动作内容。
+fn has_substantial_non_numeric_prose(src: &str, src_hist: &ScriptHistogram, target_code: &str) -> bool {
+    let non_num_han = src
+        .chars()
+        .filter(|&c| is_han_char(c) && !ZH_NUMERIC_EXPR_CHARS.contains(c))
+        .count();
+    let non_num_foreign = src
+        .chars()
+        .filter(|&c| {
+            if !c.is_alphabetic() || is_latin_letter(c) || is_han_char(c) {
+                return false;
+            }
+            let u = c as u32;
+            if matches!(u, 0xAC00..=0xD7AF | 0x1100..=0x11FF | 0x3130..=0x318F) {
+                !KO_NUMERIC_EXPR_CHARS.contains(c)
+            } else if is_kana_char(c) {
+                !JA_NUMERIC_EXPR_CHARS.contains(c)
+            } else {
+                true
+            }
+        })
+        .count();
+    if non_num_han >= 6 || non_num_foreign >= 6 {
+        return true;
+    }
+    if src_hist.latin >= 16 {
+        let non_num_latin_letters: usize = ordinary_latin_words(src)
+            .into_iter()
+            .filter(|w| !is_numeric_latin_word(w.as_str()))
+            .map(|w| w.chars().filter(|c| c.is_alphabetic()).count())
+            .sum();
+        if non_num_latin_letters >= 16
+            && looks_like_untranslated_latin_prose(src, src_hist.accented_latin, target_code, false, true)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// 判断译文是否仅剩孤立的数字/日期/金额/时间短片（如 `2026`、`11/28/2026`、`Nov 28, 2026`、`$25.50`、`USD 25.50`、`25.50 美元`、`23.5%`、`−12.5%`）。
+fn is_bare_numeric_or_date_reply(dst: &str) -> bool {
+    let trimmed = dst.trim();
+    if trimmed.is_empty() || !trimmed.chars().any(|c| c.is_ascii_digit()) {
+        return false;
+    }
+    let mut latin_tokens = 0usize;
+    let mut han_tokens = 0usize;
+    let mut total_alpha_chars = 0usize;
+    let mut cur_latin = String::new();
+    let mut cur_han = String::new();
+    let flush_latin = |buf: &mut String, count: &mut usize, alpha_chars: &mut usize| -> bool {
+        if buf.is_empty() {
+            return true;
+        }
+        let low = buf.to_ascii_lowercase();
+        *alpha_chars += low.chars().count();
+        buf.clear();
+        *count += 1;
+        matches!(
+            low.as_str(),
+            "jan" | "january" | "feb" | "february" | "mar" | "march" | "apr" | "april"
+                | "may" | "jun" | "june" | "jul" | "july" | "aug" | "august" | "sep" | "sept"
+                | "september" | "oct" | "october" | "nov" | "november" | "dec" | "december"
+                | "am" | "pm" | "utc" | "gmt" | "usd" | "eur" | "gbp" | "cny" | "rmb" | "jpy"
+                | "krw" | "aud" | "cad" | "hkd" | "sgd" | "brl" | "rub" | "inr" | "chf"
+                | "dollar" | "dollars" | "cent" | "cents" | "euro" | "euros" | "pound" | "pounds"
+                | "yen" | "yuan" | "won" | "rupee" | "rupees" | "ruble" | "rubles" | "franc"
+                | "francs" | "st" | "nd" | "rd" | "th" | "hr" | "hrs" | "hour" | "hours"
+                | "min" | "mins" | "sec" | "secs" | "percent" | "pct" | "kg" | "g" | "mg"
+                | "km" | "m" | "cm" | "mm" | "ml" | "l"
+        )
+    };
+    let flush_han = |buf: &mut String, count: &mut usize, alpha_chars: &mut usize| -> bool {
+        if buf.is_empty() {
+            return true;
+        }
+        *alpha_chars += buf.chars().count();
+        let ok = buf.chars().all(|c| {
+            "年月日号號时時分秒点點上下午早晚周週星期美元美分欧元歐英镑鎊日元韩韓港币幣人民币元块塊圆圓角毛"
+                .contains(c)
+        });
+        buf.clear();
+        *count += 1;
+        ok
+    };
+    for ch in trimmed.chars() {
+        if ch.is_ascii_alphabetic() {
+            if !flush_han(&mut cur_han, &mut han_tokens, &mut total_alpha_chars) {
+                return false;
+            }
+            cur_latin.push(ch);
+        } else if is_han_char(ch) {
+            if !flush_latin(&mut cur_latin, &mut latin_tokens, &mut total_alpha_chars) {
+                return false;
+            }
+            cur_han.push(ch);
+        } else if ch.is_alphabetic() {
+            return false;
+        } else {
+            if !flush_latin(&mut cur_latin, &mut latin_tokens, &mut total_alpha_chars)
+                || !flush_han(&mut cur_han, &mut han_tokens, &mut total_alpha_chars)
+            {
+                return false;
+            }
+        }
+    }
+    if !flush_latin(&mut cur_latin, &mut latin_tokens, &mut total_alpha_chars)
+        || !flush_han(&mut cur_han, &mut han_tokens, &mut total_alpha_chars)
+    {
+        return false;
+    }
+    latin_tokens <= 3 && han_tokens <= 6 && (latin_tokens + han_tokens) <= 6 && total_alpha_chars <= 14
+}
+
+/// 针对纯数值/日期/金额译文检查目标语脚本一致性：
+/// - 拉丁目标语（如 `en`/`fr`/`de`）残留汉字或非拉丁字（如 `二十五美元五十美分 → 25.50 美元`）判未译；
+/// - 非汉字非拉丁目标语（如 `ko`/`ru`/`uk`/`ar`/`th`）残留汉字（如 `25.50 美元` / `2026年11月28日`）判未译；
+/// - 非拉丁目标语（如 `zh`/`ja`/`ko`）出现未译英文货币/月份拼写词（如 `25.50 dollars` / `November 28, 2026`，放行国际缩写 `USD`/`AM`/`PM`/`kg`）判未译。
+fn bare_numeric_reply_wrong_script(dst: &str, dst_hist: &ScriptHistogram, target_code: &str) -> bool {
+    let target_is_latin = !matches!(
+        target_code,
+        "zh" | "zh-Hant" | "ja" | "ko" | "ru" | "uk" | "ar" | "he" | "th" | "hi" | "el"
+    );
+    if target_is_latin {
+        return dst_hist.han >= 2 || dst_hist.non_latin_foreign() >= 2;
+    }
+    if !matches!(target_code, "zh" | "zh-Hant" | "ja") && dst_hist.han >= 2 {
+        return true;
+    }
+    if dst_hist.latin > 0 {
+        for raw in dst.split(|c: char| !c.is_ascii_alphabetic()) {
+            if raw.is_empty() {
+                continue;
+            }
+            let low = raw.to_ascii_lowercase();
+            if matches!(
+                low.as_str(),
+                "dollar" | "dollars" | "cent" | "cents" | "euro" | "euros" | "pound" | "pounds"
+                    | "yen" | "yuan" | "won" | "rupee" | "rupees" | "ruble" | "rubles"
+                    | "january" | "february" | "march" | "april" | "june" | "july" | "august"
+                    | "september" | "october" | "november" | "december" | "percent"
+            ) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// 保守判定：模型返回的一块文字是否明显属于「本应翻译却未译出」的正文（覆盖原样照抄、加前缀、只译首尾、整句原语种改写）。
 /// 宁可放过短标签、代码、SQL、CLI、URL、文件路径、数字电话与 Title Case 品牌专名，绝不把合法原样保留或合理夹带品牌/代码/网址的译文误判为失败。
 fn is_untranslated_prose(source: &str, translated: &str, target_code: &str) -> bool {
@@ -5343,20 +6297,13 @@ fn is_untranslated_prose(source: &str, translated: &str, target_code: &str) -> b
     }
     let src_no_url_hist = script_histogram(&src_no_url);
     let dst_no_url_hist = script_histogram(&dst_no_url);
-    // 若原文为实质正文，但模型删光全部正文只留 URL/纯数字/标点（如 `https://example.org/returns` 或 `2026`），判为未译出
+    // [R5-P2-1] 区分「纯数值/日期/百分比/金额/时间表达译为阿拉伯数字」与「整句正文被删到只剩 URL、数字、日期或币值（含 2026年11月28日 / Nov 28th, 2026 / USD 25.50 / 25.50 dollars / 25.50 美元）」
     let dst_no_url_letters = dst_no_url_hist.han + dst_no_url_hist.latin + dst_no_url_hist.non_latin_foreign();
-    if dst_no_url_letters == 0 {
-        let src_is_prose = src_no_url_hist.han >= 6
-            || src_no_url_hist.non_latin_foreign() >= 6
-            || (src_no_url_hist.latin >= 16
-                && looks_like_untranslated_latin_prose(
-                    &src_no_url,
-                    src_no_url_hist.accented_latin,
-                    target_code,
-                    false,
-                    true,
-                ));
-        return src_is_prose;
+    if dst_no_url_letters == 0 || is_bare_numeric_or_date_reply(&dst_no_url) {
+        if has_substantial_non_numeric_prose(&src_no_url, &src_no_url_hist, target_code) {
+            return true;
+        }
+        return dst_no_url_letters > 0 && bare_numeric_reply_wrong_script(&dst_no_url, &dst_no_url_hist, target_code);
     }
     // [R4-P1-2 / R4-P2-3] 原文中明确加引号的字面短语在外层正文已正常译出时对称剥离，
     // 无论译文改用英文直引号、中文弯引号、反引号、直角引号、书名号、括号或空格均一致放行。
@@ -9990,7 +10937,7 @@ makePriceTable(prefix: "", suffix: "g", out: args[5])
             ("gram", &gram_prices, "", "g"),
         ] {
             let lines = run_ocr(path).expect("4K 单字母币种/单位报价表 OCR");
-            let text = joined(&lines);
+            let cell_texts: Vec<String> = lines.iter().map(|l| l.text.trim().replace(' ', "")).collect();
             let mut miss = Vec::new();
             for i in 0..12 {
                 for j in 0..5 {
@@ -9999,17 +10946,574 @@ makePriceTable(prefix: "", suffix: "g", out: args[5])
                         125 + i * 13 + j * 18,
                         (13 + 7 * i + 11 * j) % 100
                     );
-                    if !text.contains(&exact) {
+                    if !cell_texts.iter().any(|ct| ct == &exact) {
                         miss.push(exact);
                     }
                 }
             }
             assert!(
                 miss.is_empty(),
-                "[R4-P2-2] 4K {label} 报价表必须 60/60 精确命中币种/单位+数值，漏项 {:?}（共 {} 行）",
+                "[R4-P2-2] 4K {label} 报价表必须 60/60 逐格精确命中币种/单位+数值，漏项 {:?}（共 {} 行）",
                 miss,
                 lines.len()
             );
         }
+    }
+
+    #[test]
+    fn r5_quoted_speech_numeric_unquoted_fields_scattered_variants_and_jp_names() {
+        // 1) [R5-P1-2] 普通顾客引语/客服回复漏译（无论句点在引号内外）必须拦截；明确原样输入/搜索指令照常放行
+        assert!(is_untranslated_prose(
+            "The customer described the jacket as \"too tight around the shoulders\" on the return form.",
+            "顾客在退货单上形容这件夹克 \"too tight around the shoulders\"。",
+            "zh"
+        ));
+        assert!(!is_untranslated_prose(
+            "The customer described the jacket as \"too tight around the shoulders\" on the return form.",
+            "顾客在退货单上形容这件夹克“肩部太紧”。",
+            "zh"
+        ));
+        assert!(is_untranslated_prose(
+            "The buyer wrote \"the zipper broke after the first wash\" in the comments section.",
+            "买家在评论栏里写道：\"the zipper broke after the first wash\"。",
+            "zh"
+        ));
+        assert!(!is_untranslated_prose(
+            "In the search box, enter the exact phrase \"the zipper broke after the first wash\" to find this review.",
+            "要查找这条评论，请在搜索框中原样输入 \"the zipper broke after the first wash\"。",
+            "zh"
+        ));
+        for (src, dst) in [
+            (
+                "The seller wrote \"We will resend the missing item at no extra charge\" in the message to the customer.",
+                "卖家在给顾客的消息中写道：\"We will resend the missing item at no extra charge\"。",
+            ),
+            (
+                "The customer told our support team \"Please cancel the duplicate order and refund my payment\" after receiving the order.",
+                "收到订单后，顾客告诉我们的客服：\"Please cancel the duplicate order and refund my payment\"。",
+            ),
+            (
+                "The doctor told the patient \"Keep the dressing dry until your next appointment\" during the visit.",
+                "就诊时医生告诉病人：\"Keep the dressing dry until your next appointment\"。",
+            ),
+            (
+                "When the buyer asked what would happen next, the seller replied, \"We will replace the damaged item at no extra cost\".",
+                "买家询问接下来会怎样处理，卖家回复说：\"We will replace the damaged item at no extra cost\"。",
+            ),
+            (
+                "When the buyer asked what would happen next, the seller replied, \"The buyer will receive a full refund within seven days\".",
+                "买家询问接下来会怎样处理，卖家回复说：\"The buyer will receive a full refund within seven days\"。",
+            ),
+        ] {
+            assert!(is_untranslated_prose(src, dst, "zh"), "普通引语漏译必须拦截：{src}");
+        }
+        // 明确要求原样输入的短外框、带尾句点、超 64 字、法文书名号及区分大小写对照
+        assert!(!is_untranslated_prose(
+            "Enter \"I accept the terms and conditions\".",
+            "请输入\"I accept the terms and conditions\"。",
+            "zh"
+        ));
+        assert!(!is_untranslated_prose(
+            "Type the exact phrase \"I accept the terms and conditions\" verbatim.",
+            "请原样输入\"I accept the terms and conditions\"。",
+            "zh"
+        ));
+        assert!(!is_untranslated_prose(
+            "Please enter the exact phrase \"I accept the terms and conditions.\" in the field below.",
+            "请在下方框中原样输入\"I accept the terms and conditions.\"。",
+            "zh"
+        ));
+        assert!(!is_untranslated_prose(
+            "Please enter the exact phrase «I accept the terms and conditions» in the field below.",
+            "请在下方框中原样输入\"I accept the terms and conditions\"。",
+            "zh"
+        ));
+        assert!(!is_untranslated_prose(
+            "Enter the exact phrase \"I understand that all my saved records will be permanently removed from this device\" in the box below.",
+            "请在下方框中原样输入\"I understand that all my saved records will be permanently removed from this device\"。",
+            "zh"
+        ));
+        assert!(!is_untranslated_prose(
+            "The confirmation is case-sensitive. Please type the exact phrase \"Delete This Project and All Associated Files\" into the box.",
+            "确认文字区分大小写。请在框中原样输入\"Delete This Project and All Associated Files\"。",
+            "zh"
+        ));
+        assert!(is_untranslated_prose(
+            "The confirmation is case-sensitive. Please type the exact phrase \"Delete This Project and All Associated Files\" into the box.",
+            "确认文字区分大小写。请在框中原样输入\"delete this project and all associated files\"。",
+            "zh"
+        ));
+
+        // 2) [R5-P2-1] 纯数值/日期/百分比/金额/时间译为数字必须一次放行；整句正文被删到只剩日期或币值（含月份/币种词）必须拦截
+        for (src, dst, tgt) in [
+            ("百分之二十三点五", "23.5%", "en"),
+            ("负百分之十二点五", "−12.5%", "en"),
+            ("二〇二六年十一月二十八日", "11/28/2026", "en"),
+            ("二〇二六年二月十四日", "02/14/2026", "en"),
+            ("一百二十三万四千五百六十七", "1,234,567", "en"),
+            ("百分之九十九点九", "99.9%", "en"),
+            ("二十五美元五十美分", "$25.50", "en"),
+            ("上午十一点四十五分", "11:45", "en"),
+            ("two hundred and thirty five thousand", "235,000", "zh"),
+            ("交货日期是二〇二六年十一月二十八日。", "The delivery date is November 28, 2026.", "en"),
+        ] {
+            assert!(!is_untranslated_prose(src, dst, tgt), "合法数值译文不得误拒：{src} -> {dst}");
+        }
+        for (src, dst, tgt) in [
+            ("办理退款之前请携带收据前往服务台。", "2026", "en"),
+            ("客户要求在二〇二六年十一月二十八日之前退款。", "11/28/2026", "en"),
+            ("如有损坏，请在二〇二六年十一月二十八日前寄回原包装，并保留物流凭证。", "11/28/2026", "en"),
+            ("如有损坏，请在二〇二六年十一月二十八日前寄回原包装，并保留物流凭证。", "Nov 28, 2026", "en"),
+            ("退还二十五美元五十美分之前，请先确认买家已经寄回了商品。", "$25.50", "en"),
+            ("退还二十五美元五十美分之前，请先确认买家已经寄回了商品。", "USD 25.50", "en"),
+            ("退还二十五美元五十美分之前，请先确认买家已经寄回了商品。", "25.50 美元", "en"),
+        ] {
+            assert!(is_untranslated_prose(src, dst, tgt), "删正文只剩数值/日期/币值必须拦截：{src} -> {dst}");
+        }
+
+        // 3) [R5-P2-2] 原文冒号前明确要求原样保留无引号字段名/搜索词必须放行；整句照抄仍须拦截
+        for (src, dst) in [
+            (
+                "Keep both field names unchanged: delivery status and payment method.",
+                "请原样保留两个字段名称：delivery status 和 payment method。",
+            ),
+            (
+                "Copy these exact search terms: order status and refund requested.",
+                "请原样复制这两个搜索词：order status 和 refund requested。",
+            ),
+            (
+                "Type these two names without translating them: machine learning and cloud computing.",
+                "请原样键入以下两个名称：machine learning 和 cloud computing。",
+            ),
+        ] {
+            assert!(!is_untranslated_prose(src, dst, "zh"), "明确原样保留字段名不得误拒：{src}");
+            assert!(is_untranslated_prose(src, src, "zh"), "原样照抄整句字段说明必须拦截：{src}");
+        }
+
+        // 4) [R5-P2-3] 原图两块散落英文品类词改成首词大写、标题大写或无前置实词括号包裹均须拦截；真双语注解与原句品牌短语仍放行
+        let src5 = "• A craft kit like bead jewelry, a sticker-by-number set, or a painting kit";
+        for dst in [
+            "一套手工材料，比如 Bead jewelry、Sticker-by-number set 或 Painting kit。",
+            "一套手工材料，比如 Bead Jewelry、Sticker-by-Number Set 或 Painting Kit。",
+            "一套手工材料，比如（bead jewelry）、（sticker-by-number set）或（painting kit）。",
+        ] {
+            assert!(is_untranslated_prose(src5, dst, "zh"), "Block 5 散落漏译变体必须拦截：{dst}");
+        }
+        let src15 = "• A novel series she's into, or a popular book she hasn't read yet";
+        for dst in [
+            "她喜欢的 Novel series，或她还没读过的 Popular book。",
+            "她喜欢的 Novel Series，或她还没读过的 Popular Book。",
+            "她喜欢的（novel series），或她还没读过的（popular book）。",
+        ] {
+            assert!(is_untranslated_prose(src15, dst, "zh"), "Block 15 散落漏译变体必须拦截：{dst}");
+        }
+
+        // 5) [R5-P2-4] 四种非拉丁原文译中时，全英文错语回复加「译文：」前缀必须拦截
+        for src in [
+            "환불을 신청하기 전에 영수증과 원래 포장을 가지고 서비스 창구로 오십시오.",
+            "ก่อนขอคืนเงิน กรุณานำใบเสร็จและบรรจุภัณฑ์เดิมไปที่เคาน์เตอร์บริการ",
+            "قبل طلب استرداد المبلغ يرجى إحضار الإيصال والعبوة الأصلية إلى مكتب الخدمة.",
+            "Перед возвратом денег принесите чек и оригинальную упаковку на стойку обслуживания.",
+        ] {
+            assert!(
+                is_untranslated_prose(
+                    src,
+                    "译文：Please bring your receipt and the original packaging to the service counter before requesting a refund.",
+                    "zh"
+                ),
+                "非拉丁译中加「译文：」的英文错语回复必须拦截：{src}"
+            );
+        }
+
+        // 6) [R5-P2-5] 日本官方旧字体机构名（裸写/引号、短/长句）与含现代常用汉字「請」的日语译文中→日不得误杀；纯繁体照抄与 3 假名包裹简体句须拦截
+        let src_museum = "请按原名列出此次参观的地点：國學院大學博物館。";
+        for dst in [
+            "今回の見学先は國學院大學博物館です。",
+            "今回の見学先は「國學院大學博物館」です。",
+            "今回の見学先として國學院大學博物館をそのまま記載してください。",
+            "今回の見学先として「國學院大學博物館」をそのまま記載してください。",
+        ] {
+            assert!(!is_untranslated_prose(src_museum, dst, "ja"), "日本机构正式旧字体名不得误杀：{dst}");
+        }
+        // [R5-QC P1-1] 日本现代常用汉字 `請`（申請/請求）不得误拒
+        for (src, dst) in [
+            (
+                "请在截止日期前提交年度预算追加申请报告。",
+                "締切日までに年度予算追加申請報告書を提出してください。",
+            ),
+            (
+                "关于本次活动参加申请方法，请查看以下说明。",
+                "今回のイベント参加申請方法については、以下の説明をご確認ください。",
+            ),
+            ("发票请求书发行通知", "請求書発行通知"),
+        ] {
+            assert!(!is_untranslated_prose(src, dst, "ja"), "[P1-1] 合法日语「請」不得误杀：{dst}");
+        }
+        // [R5-QC P2-4] 纯繁体照抄与 3 假名包裹简体中文句必须拦截
+        for (src, dst) in [
+            ("醫院藥局與圖書館開放時間", "醫院藥局與圖書館開放時間"),
+            ("關於系統實際功能與數量統計", "關於系統實際功能與數量統計"),
+            (
+                "注意：“请在三十天内携带原始收据办理退货”以及“确认商品原始包装保持完好无损状态”",
+                "注意：「请在三十天内携带原始收据办理退货」と「确认商品原始包装保持完好无损状态」です",
+            ),
+        ] {
+            assert!(is_untranslated_prose(src, dst, "ja"), "[P2-4] 繁体照抄或 3 假名包裹简体句必须拦截：{dst}");
+        }
+
+        // 7) [R5-QC P1-3 / P1-6 / P2-6 / P3-4] 词边界与同句局部语境：阻断 `was issued`/`has issues`/`color type`/`enter the return portal`/`in the box`/`contract terms remain unchanged` 与跨句串扰，放行短拉丁/简短中文指令、多冒号/无空格中文和/短字段名 `id`/共存引号
+        for (src, dst, tgt) in [
+            (
+                "The customer wrote \"the zipper broke after the first wash\" before a refund was issued.",
+                "在发放退款前，顾客写道：\"the zipper broke after the first wash\"。",
+                "zh",
+            ),
+            (
+                "This jacket has issues: loose buttons and broken zipper.",
+                "这件夹克有问题：loose buttons 和 broken zipper。",
+                "zh",
+            ),
+            (
+                "The contract terms remain unchanged: the buyer pays shipping, and the seller provides warranty.",
+                "合同条款保持不变：the buyer pays shipping, and the seller provides warranty。",
+                "zh",
+            ),
+            (
+                "The customer checked the color type and wrote \"too tight around the shoulders\".",
+                "顾客检查了颜色款式并写道：\"too tight around the shoulders\"。",
+                "zh",
+            ),
+            (
+                "The customer complained \"the zipper broke after the first wash\" before they could even enter the return portal.",
+                "顾客甚至还没进入退货页面就抱怨 \"the zipper broke after the first wash\"。",
+                "zh",
+            ),
+            (
+                "There was a note in the box saying \"please wash in cold water only and hang dry\".",
+                "盒子里有一张纸条写着 \"please wash in cold water only and hang dry\"。",
+                "zh",
+            ),
+            (
+                "Enter \"DELETE\". The customer wrote \"too tight around the shoulders\".",
+                "请输入\"DELETE\"。顾客写道：\"too tight around the shoulders\"。",
+                "zh",
+            ),
+            (
+                "Enter \"I accept the terms and conditions.\"",
+                "译文：\"I accept the terms and conditions.\"",
+                "zh",
+            ),
+            (
+                "Please enter \"I accept the terms and conditions.\"",
+                "Please type \"I accept the terms and conditions.\"",
+                "fr",
+            ),
+        ] {
+            assert!(is_untranslated_prose(src, dst, tgt), "[P1-3/P3-4] 词边界/转述/跨句绕过必须拦截：{dst}");
+        }
+        for (src, dst, tgt) in [
+            (
+                "Enter \"I accept the terms and conditions.\"",
+                "Saisissez \"I accept the terms and conditions.\"",
+                "fr",
+            ),
+            (
+                "Enter \"I accept the terms and conditions.\"",
+                "输入\"I accept the terms and conditions\"。",
+                "zh",
+            ),
+            (
+                "请原样保留以下两个字段：订单状态和支付方式。",
+                "Please keep the following two fields unchanged: 订单状态 and 支付方式.",
+                "en",
+            ),
+            (
+                "Note: Keep both field names unchanged: delivery status and payment method.",
+                "注意：请原样保留两个字段名称：delivery status 和 payment method。",
+                "zh",
+            ),
+            (
+                "For the \"Orders\" table, keep both field names unchanged: delivery status and payment method.",
+                "对于 \"Orders\" 表，请原样保留两个字段名称：delivery status 和 payment method。",
+                "zh",
+            ),
+            (
+                "Keep these field names unchanged: id, delivery status, and payment method.",
+                "请原样保留这些字段名称：id、delivery status 和 payment method。",
+                "zh",
+            ),
+            (
+                "Please keep \"I accept the terms and conditions\" in English.",
+                "请保留英文“I accept the terms and conditions”。",
+                "zh",
+            ),
+            (
+                "Leave \"I accept the terms and conditions\" untranslated.",
+                "请不要翻译“I accept the terms and conditions”。",
+                "zh",
+            ),
+            (
+                "Please match \"ORDER-2026\" exactly.",
+                "请精确匹配“ORDER-2026”。",
+                "zh",
+            ),
+        ] {
+            assert!(!is_untranslated_prose(src, dst, tgt), "[P1-6/P2-6] 合法短指令/无引号字段必须放行：{src} -> {dst}");
+        }
+
+        // 8) [R5-QC P1-4 / P2-7] 复合名词双语括号注解与 ASCII 括号+标点放行；动词+括号与句首/行首散落漏译拦截
+        for (src, dst) in [
+            (
+                "This architecture covers open source software, edge computing components, and automated backup scripts.",
+                "该架构涵盖开源软件（open source software）、边缘计算组件（edge computing components）以及自动化备份脚本（automated backup scripts）。",
+            ),
+            (
+                "The system supports product category classification, user behavior analysis, and instant refund terms.",
+                "系统支持商品品类（product category）、用户行为（user behavior）分析和即时退款条款（refund terms）。",
+            ),
+            (
+                "This paper introduces black swans and dark matter models.",
+                "本文介绍了“黑天鹅”（black swans）和“暗物质”（dark matter）模型。",
+            ),
+            (
+                "This guide introduces machine learning and open source software.",
+                "本指南介绍机器学习 (machine learning), 和开源 (open source).",
+            ),
+        ] {
+            assert!(!is_untranslated_prose(src, dst, "zh"), "[P1-4/P2-7] 合法双语括号注解不得误杀：{dst}");
+        }
+        for (src, dst) in [
+            (
+                "• A novel series she's into, or a popular book she hasn't read yet",
+                "她喜欢（novel series），或她还没读过（popular book）。",
+            ),
+            (
+                "Bead jewelry is a great gift. Painting kit is another fun option.",
+                "Bead jewelry 是很棒的礼物。Painting kit 是另一个有趣的选择。",
+            ),
+        ] {
+            assert!(is_untranslated_prose(src, dst, "zh"), "[P1-4/P2-7] 动词括号/句首散落漏译必须拦截：{dst}");
+        }
+
+        // 9) [R5-QC P1-5] 数值/日期双向边界：删正文留日期/美元/序数或错脚本必须拦截；连字符/繁体金融/韩/西语纯数值必须放行
+        for (src, dst, tgt) in [
+            (
+                "If the item is damaged, please return the original package before November 28, 2026 and keep the shipping receipt.",
+                "2026年11月28日",
+                "zh",
+            ),
+            (
+                "退还二十五美元五十美分之前，请先确认买家已经寄回了商品。",
+                "25.50 dollars",
+                "en",
+            ),
+            (
+                "如有损坏，请在二〇二六年十一月二十八日前寄回原包装，并保留物流凭证。",
+                "Nov 28th, 2026",
+                "en",
+            ),
+            ("二十五美元五十美分", "25.50 美元", "en"),
+        ] {
+            assert!(is_untranslated_prose(src, dst, tgt), "[P1-5] 删正文或错脚本裸数值必须拦截：{src} -> {dst}");
+        }
+        for (src, dst, tgt) in [
+            ("twenty-five dollars and seventy-five cents", "$25.75", "zh"),
+            ("two hundred and thirty-five thousand eight hundred and forty-two", "235,842", "zh"),
+            ("壹佰貳拾參萬肆仟伍佰陸拾柒元", "¥1,234,567", "en"),
+            ("이천이십육년 십일월 이십팔일", "11/28/2026", "en"),
+            ("el veintiocho de noviembre de dos mil veintiséis", "11/28/2026", "en"),
+        ] {
+            assert!(!is_untranslated_prose(src, dst, tgt), "[P1-5] 合法连字符/金融/多语种纯数值译文不得误杀：{src} -> {dst}");
+        }
+
+        // 10) [R5-QC P2-5] 非拉丁→中文长前缀错语英文回复或半截英文正文必须拦截；合理英文品牌名放行
+        for (src, dst) in [
+            (
+                "환불을 신청하기 전에 영수증과 원래 포장을 가지고 서비스 창구로 오십시오.",
+                "中文译文如下：Please bring your receipt and the original packaging to the service counter before requesting a refund.",
+            ),
+            (
+                "返品を申請する前に購入時のレシートを持ってサービスカウンターにお越しください。",
+                "申请退货之前，please bring your purchase receipt and the original packaging to the service counter.",
+            ),
+        ] {
+            assert!(is_untranslated_prose(src, dst, "zh"), "[P2-5] 非拉丁译中长前缀/半截英文错语回复必须拦截：{dst}");
+        }
+        assert!(
+            !is_untranslated_prose(
+                "애플은 새로운 아이폰과 맥북을 발표했습니다.",
+                "苹果公司发布了 iPhone 16 Pro Max 和 MacBook Air。",
+                "zh"
+            ),
+            "[P2-5] 非拉丁译中合理英文品牌名不得误杀"
+        );
+
+        // 11) [R5-QC Round 2] 外层带品牌/缩写（GitHub/SQL）、括号内 `(type "...")`、句首品牌技术短语放行；非汉字目标残留汉字、5 单位中文时间戳与 `"not an exact match and wrote"` 拦截
+        for (src, dst, tgt) in [
+            (
+                "In the GitHub confirmation box, enter \"I accept the terms and conditions\".",
+                "在 GitHub 确认框中，请输入\"I accept the terms and conditions\"。",
+                "zh",
+            ),
+            (
+                "In the GitHub confirmation box, enter \"I accept the terms and conditions\".",
+                "GitHubの確認ボックスに「I accept the terms and conditions」と入力してください。",
+                "ja",
+            ),
+            (
+                "Keep these SQL field names unchanged: delivery status and payment method.",
+                "请原样保留这些 SQL 字段名称：delivery status 和 payment method。",
+                "zh",
+            ),
+            (
+                "Please confirm (type \"I accept the terms and conditions\" below) to continue.",
+                "请确认（在下方输入 \"I accept the terms and conditions\"）以继续。",
+                "zh",
+            ),
+            (
+                "React server components are fast. Tailwind utility classes are flexible.",
+                "React server components 很快。Tailwind utility classes 很灵活。",
+                "zh",
+            ),
+        ] {
+            assert!(!is_untranslated_prose(src, dst, tgt), "[R2-P1/P2] 合法外层品牌/括号指令/句首技术品牌短语不得误杀：{dst}");
+        }
+        for (src, dst, tgt) in [
+            ("二十五美元五十美分", "25.50 美元", "ko"),
+            ("二〇二六年十一月二十八日", "2026年11月28日", "ru"),
+            (
+                "If the item is damaged, please return the original package before November 28, 2026 at 11:45 and keep the shipping receipt.",
+                "2026年11月28日 11时45分",
+                "zh",
+            ),
+            (
+                "The customer said the coat was not an exact match and wrote \"too tight around the shoulders\".",
+                "顾客说这件外套不是完全匹配，并写道：\"too tight around the shoulders\"。",
+                "zh",
+            ),
+            (
+                "In the GitHub confirmation box, enter \"I accept the terms and conditions\".",
+                "在 GitHub 确认框中，enter \"I accept the terms and conditions\"。",
+                "zh",
+            ),
+        ] {
+            assert!(is_untranslated_prose(src, dst, tgt), "[R2-P2/P3] 错脚本数值/5 单位删正文/exact match 转述/外层未译指令必须拦截：{dst}");
+        }
+    }
+
+    #[test]
+    fn real_ocr_r5_comparator_table_and_aud_crop_exact_cells() {
+        let Some(binary) = real_sidecar() else {
+            return;
+        };
+        let _ = binary;
+        let cmp_table = temp_png("r5-comparator-2300");
+        let aud_crop = temp_png("r5-aud-crop");
+        let gen_script = temp_png("gen-r5-qc").with_extension("swift");
+        let _g1 = TempFileGuard(cmp_table.clone());
+        let _g2 = TempFileGuard(aud_crop.clone());
+        let _g3 = TempFileGuard(gen_script.clone());
+
+        let swift_gen = r#"
+import Foundation
+import CoreGraphics
+import CoreText
+import ImageIO
+import UniformTypeIdentifiers
+
+let args = CommandLine.arguments
+func makeCtx(_ w: Int, _ h: Int, corners: Bool) -> CGContext {
+    let space = CGColorSpace(name: CGColorSpace.sRGB)!
+    let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4, space: space, bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue)!
+    ctx.setFillColor(red: 1, green: 1, blue: 1, alpha: 1)
+    ctx.fill(CGRect(x: 0, y: 0, width: w, height: h))
+    if corners {
+        ctx.setFillColor(red: 0.26, green: 0.26, blue: 0.27, alpha: 1)
+        for (ax, ay) in [(3, 3), (w - 15, 3), (3, h - 15), (w - 15, h - 15)] {
+            ctx.fill(CGRect(x: ax, y: ay, width: 12, height: 12))
+        }
+    }
+    return ctx
+}
+func drawText(_ ctx: CGContext, _ text: String, x: CGFloat, y: CGFloat, fontName: String, size: CGFloat) {
+    let font = CTFontCreateWithName(fontName as CFString, size, nil)
+    let color = CGColor(srgbRed: 0, green: 0, blue: 0, alpha: 1)
+    let attr = NSAttributedString(string: text, attributes: [
+        NSAttributedString.Key(kCTFontAttributeName as String): font,
+        NSAttributedString.Key(kCTForegroundColorAttributeName as String): color,
+    ])
+    let line = CTLineCreateWithAttributedString(attr)
+    ctx.textPosition = CGPoint(x: x, y: y)
+    CTLineDraw(line, ctx)
+}
+func savePNG(_ img: CGImage, to path: String) -> Bool {
+    guard let dest = CGImageDestinationCreateWithURL(URL(fileURLWithPath: path) as CFURL, UTType.png.identifier as CFString, 1, nil) else { return false }
+    CGImageDestinationAddImage(dest, img, nil)
+    return CGImageDestinationFinalize(dest)
+}
+
+// 1) 2300×1700 比较符百分比表（复现 rowP.png）
+let ctx1 = makeCtx(2300, 1700, corners: true)
+drawText(ctx1, "Available inventory", x: 40, y: 1700 - 54, fontName: "ArialMT", size: 32)
+let prefixes = ["≤", "≥", "−", "+", "±"]
+for i in 0..<12 {
+    for j in 0..<5 {
+        let val = String(format: "%@%d.%02d%%", prefixes[j], 125 + i * 13 + j * 18, (13 + 7 * i + 11 * j) % 100)
+        let topY = CGFloat(710 + i * 28)
+        drawText(ctx1, val, x: CGFloat(850 + j * 130), y: 1700 - topY - 12, fontName: "Arial-BoldMT", size: 14)
+    }
+}
+guard let img1 = ctx1.makeImage(), savePNG(img1, to: args[1]) else { exit(2) }
+
+// 2) 650×390 紧裁澳元报价表（复现 currency-AUD-crop.png）
+let ctx2 = makeCtx(650, 390, corners: false)
+for i in 0..<12 {
+    for j in 0..<5 {
+        let val = String(format: "A$%d.%02d", 125 + i * 13 + j * 18, (13 + 7 * i + 11 * j) % 100)
+        let topY = CGFloat(24 + i * 28)
+        drawText(ctx2, val, x: CGFloat(55 + j * 104), y: 390 - topY - 12, fontName: "ArialMT", size: 13)
+    }
+}
+guard let img2 = ctx2.makeImage(), savePNG(img2, to: args[2]) else { exit(3) }
+"#;
+        std::fs::write(&gen_script, swift_gen).expect("写 R5 QC 回归图脚本");
+        let st = Command::new("swift")
+            .arg(&gen_script)
+            .arg(&cmp_table)
+            .arg(&aud_crop)
+            .status()
+            .expect("执行 swift 生成 R5 QC 图");
+        assert!(st.success(), "生成 R5 QC 图失败");
+
+        let cmp_lines = run_ocr(&cmp_table).expect("2300×1700 比较符百分比表 OCR");
+        let cmp_texts: Vec<String> = cmp_lines.iter().map(|l| l.text.trim().to_string()).collect();
+        for bad in ["2169.38%", "$125.13%", "2247.80%", "₺249.85%", "₺275.99%"] {
+            assert!(
+                !cmp_texts.iter().any(|t| t == bad),
+                "[R5-P1-1] 比较符百分比表不得出现退化改错 {bad}，实际：{cmp_texts:?}"
+            );
+        }
+        assert!(
+            cmp_texts.iter().any(|t| t == "≥169.38%") && cmp_texts.iter().any(|t| t == "≤125.13%"),
+            "[R5-P1-1] 比较符百分比表必须完整保住 ≥169.38% 与 ≤125.13%，实际：{cmp_texts:?}"
+        );
+
+        let aud_lines = run_ocr(&aud_crop).expect("650×390 澳元裁图 OCR");
+        let aud_cells: Vec<String> = aud_lines.iter().map(|l| l.text.trim().replace(' ', "")).collect();
+        let mut aud_miss = Vec::new();
+        for i in 0..12 {
+            for j in 0..5 {
+                let exact = format!("A${}.{:02}", 125 + i * 13 + j * 18, (13 + 7 * i + 11 * j) % 100);
+                if !aud_cells.iter().any(|c| c == &exact) {
+                    aud_miss.push(exact);
+                }
+            }
+        }
+        assert!(
+            aud_miss.is_empty(),
+            "[R5-P2-AUD] 650×390 澳元裁图必须 60/60 逐格精确命中 A$ 币号与金额，漏项 {:?}（共 {} 行）",
+            aud_miss,
+            aud_lines.len()
+        );
     }
 }
