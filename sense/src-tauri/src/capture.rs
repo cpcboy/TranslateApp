@@ -4438,10 +4438,68 @@ fn before_paren_is_content_noun(before_trim: &str) -> bool {
             _ => {}
         }
     }
+    // 动作/选择单字动词紧跟在停顿/连词/副词/助动词之后时（如 `可以用来做（...）`、`或玩（...）`、`爱看（...）`、`喜欢读（...）`、`还没读（...）`、`自己做（...）`、`动手做（...）`、`一起玩（...）`）属于动词而非名词短语，
+    // 不误伤复合名词（`绘画`/`应用`/`阅读`/`读写`/`科学`/`测试`/`名称` 等）。
+    if matches!(
+        last,
+        '做' | '玩' | '看' | '读' | '讀' | '写' | '寫' | '画' | '畫' | '学' | '學'
+            | '买' | '買' | '选' | '選' | '挑' | '找' | '试' | '試'
+            | '吃' | '喝' | '送' | '带' | '帶' | '拿' | '穿' | '戴'
+    ) {
+        let mut rev = prefix.chars().rev();
+        let _ = rev.next();
+        match rev.next() {
+            None => return false,
+            Some(prev) if !prev.is_alphabetic() => return false,
+            Some(prev)
+                if matches!(
+                    prev,
+                    '或' | '来' | '來' | '去' | '爱' | '愛' | '欢' | '歡' | '没' | '沒'
+                        | '不' | '可' | '能' | '要' | '会' | '會' | '想' | '只' | '都'
+                        | '也' | '再' | '先' | '正' | '刚' | '剛' | '就' | '并' | '並'
+                        | '宜' | '多' | '少' | '好' | '常' | '未' | '己' | '手' | '起'
+                ) =>
+            {
+                return false;
+            }
+            _ => {}
+        }
+    }
+    // 兼类动名词（`建议`/`制作`/`购买`/`推荐`/`尝试`）：仅在句首、标点后或副词/助动词/连词/代词后作动词引导括号时拦截，
+    // 保留名词修饰短语后的合法术语括注（如 `安全建议（...）`、`视频制作（...）`、`应用内购买（...）`、`商品推荐（...）`、`登录尝试（...）`）。
+    for verb_noun in [
+        "制作", "製作", "推荐", "推薦", "建议", "建議", "尝试", "嘗試", "购买", "購買",
+    ] {
+        if let Some(before_vn) = prefix.strip_suffix(verb_noun) {
+            let preceded_by_verb_ctx = match before_vn.chars().next_back() {
+                None => true,
+                Some(ch) if !ch.is_alphabetic() => true,
+                Some(ch)
+                    if matches!(
+                        ch,
+                        '可' | '以' | '能' | '要' | '会' | '會' | '想' | '来' | '來' | '去'
+                            | '再' | '先' | '或' | '和' | '并' | '並' | '及' | '也' | '都'
+                            | '还' | '還' | '就' | '你' | '我' | '他' | '她' | '们' | '們'
+                            | '请' | '請' | '很' | '最' | '更' | '着' | '著' | '不' | '没' | '沒'
+                    ) =>
+                {
+                    true
+                }
+                _ => false,
+            };
+            if preceded_by_verb_ctx {
+                return false;
+            }
+        }
+    }
     for intro in [
         "比如", "例如", "像是", "包括", "包含", "诸如", "譬如", "以及", "或者", "喜欢", "读过",
         "看过", "买过", "用过", "想要", "需要", "带有", "配有", "附带", "提供", "成为", "作为",
-        "称为", "叫做",
+        "称为", "叫做", "首选", "首選", "备选", "備選", "可选", "可選", "考虑", "考慮",
+        "挑选", "挑選", "选购", "選購", "入手", "寻找", "尋找", "用来做", "用來做", "爱看", "愛看",
+        "没看", "沒看", "未看", "没读", "沒讀", "未读", "未讀", "喜欢读", "喜歡讀", "爱读", "愛讀",
+        "爱玩", "愛玩", "来做", "來做", "去玩", "玩玩", "看看", "买买", "自己做", "动手做", "動手做",
+        "一起玩",
     ] {
         if prefix.ends_with(intro) {
             return false;
@@ -4711,7 +4769,7 @@ fn contains_ascii_phrase(lower: &str, phrase: &str) -> bool {
         if before_ok && after_ok {
             return true;
         }
-        start = abs + 1;
+        start = abs + lower[abs..].chars().next().map_or(1, char::len_utf8);
     }
     false
 }
@@ -4726,8 +4784,15 @@ fn requires_exact_case(src_outer: &str) -> bool {
         || src_outer.contains("대소문자 구분")
 }
 
-/// 提取原文中某引号短语所在同句的前后语境 `(before_in_sent, after_in_sent)`，防止同块另一句的指令错误授权无关顾客引语。
-fn extract_sentence_context(src: &str, span_start: usize, span_end: usize) -> (&str, &str) {
+/// 提取原文中某引号短语所在同句及紧邻分句的前后语境 `(before_clause, after_clause, before_sent, after_sent)`：
+/// 既防止同块另一句的指令跨句串扰，也防止同一长句内通过并列连词/逗号/相邻引号相连的两个独立子句互相串扰
+///（如 `The seller said "...", but type "ORDER RETURN" verbatim...` 或 `...not to copy the reply verbatim and wrote "..."`）。
+fn extract_clause_context<'a>(
+    src: &'a str,
+    span_idx: usize,
+    spans: &[(usize, usize, String)],
+) -> (&'a str, &'a str, &'a str, &'a str) {
+    let (span_start, span_end, _) = spans[span_idx];
     let is_period_break = |byte_idx: usize| -> bool {
         let after = &src[byte_idx + 1..];
         after.chars().next().map_or(true, |nc| {
@@ -4752,10 +4817,189 @@ fn extract_sentence_context(src: &str, span_start: usize, span_end: usize) -> (&
             break;
         }
     }
-    (src[sent_start..span_start].trim(), src[span_end..sent_end].trim())
+    let before_sent = src[sent_start..span_start].trim();
+    let after_sent = src[span_end..sent_end].trim();
+
+    let is_list_connector = |between: &str| -> bool {
+        let low = between.trim().to_ascii_lowercase();
+        matches!(
+            low.as_str(),
+            "" | "," | "，" | "、" | "/" | "&" | "and" | "or" | ", and" | ", or" | "和" | "或" | "与" | "與" | "及"
+        )
+    };
+
+    // 1) 不跨越同句内由不同动词/从句支配的相邻引号短语；但若是纯列表并列（如 `"A" and "B"`、`"A", "B", and "C"`），允许跨过同级兄弟引号继承共享的前置/后置指令
+    let mut clause_start = sent_start;
+    let mut prev_i = span_idx;
+    while prev_i > 0 && spans[prev_i - 1].1 > sent_start && spans[prev_i - 1].1 <= spans[prev_i].0 {
+        let gap = &src[spans[prev_i - 1].1..spans[prev_i].0];
+        if is_list_connector(gap) {
+            prev_i -= 1;
+        } else {
+            clause_start = spans[prev_i - 1].1;
+            break;
+        }
+    }
+    let mut clause_end = sent_end;
+    let mut next_i = span_idx;
+    while next_i + 1 < spans.len() && spans[next_i + 1].0 >= spans[next_i].1 && spans[next_i + 1].0 < sent_end {
+        let gap = &src[spans[next_i].1..spans[next_i + 1].0];
+        if is_list_connector(gap) {
+            next_i += 1;
+        } else {
+            clause_end = spans[next_i + 1].0;
+            break;
+        }
+    }
+
+    // 2) 在同句内再按并列分句连接词切分（如 `, but ` / `, while ` / ` and wrote ` / ` but type ` / `，但`）
+    //    若跨过了纯并列兄弟引号（prev_i < span_idx），取首个兄弟引号之前的前置指令切片，避免把兄弟引号内容误当指令词
+    let before_slice_end = spans[prev_i].0;
+    let before_slice = &src[clause_start..before_slice_end];
+    let before_low = before_slice.to_ascii_lowercase();
+    let mut trim_before_offset = 0usize;
+    for sep in [
+        ", but ", ", while ", ", whereas ", ", however ", ", yet ", ", then ", "，但", "，并", "，並",
+        "，而", "，然后", "，然後",
+    ] {
+        if let Some(pos) = before_low.rfind(sep) {
+            let after_sep = pos + sep.len();
+            if after_sep > trim_before_offset && before_slice.is_char_boundary(after_sep) {
+                trim_before_offset = after_sep;
+            }
+        }
+    }
+    // 与 has_reporting_verb_before 全量对齐的分句切分动词列表，防止前一并列分句里的 `verbatim` 等指令泄漏至后一转述分句
+    const CLAUSE_SPLIT_VERBS: &[&str] = &[
+        "wrote", "said", "replied", "told", "described", "complained", "commented", "stated",
+        "noted", "asked", "explained", "mentioned", "claimed", "posted", "reviewed", "messaged",
+        "emailed", "texted", "responded", "type", "enter", "copy",
+    ];
+    for conj in [" and ", " but "] {
+        for &verb in CLAUSE_SPLIT_VERBS {
+            let pat = format!("{conj}{verb}");
+            let mut search_from = 0usize;
+            while let Some(rel) = before_low[search_from..].find(&pat) {
+                let abs = search_from + rel;
+                let verb_start = abs + conj.len();
+                let verb_end = verb_start + verb.len();
+                let after_ok = verb_end >= before_low.len()
+                    || !before_low.as_bytes()[verb_end].is_ascii_alphanumeric();
+                if after_ok && verb_start > trim_before_offset && before_slice.is_char_boundary(verb_start) {
+                    trim_before_offset = verb_start;
+                }
+                search_from = abs + 1;
+            }
+        }
+    }
+    let before_clause = before_slice[trim_before_offset..].trim();
+
+    let after_slice_start = spans[next_i].1;
+    let after_slice = &src[after_slice_start..clause_end];
+    let after_low = after_slice.to_ascii_lowercase();
+    let mut trim_after_end = after_slice.len();
+    for sep in [
+        ", but ", ", while ", ", whereas ", ", however ", ", yet ", ", and ", "，但", "，并", "，並", "，而",
+    ] {
+        if let Some(pos) = after_low.find(sep) {
+            if pos < trim_after_end && after_slice.is_char_boundary(pos) {
+                trim_after_end = pos;
+            }
+        }
+    }
+    for conj in [" and ", " but "] {
+        for &verb in CLAUSE_SPLIT_VERBS {
+            let pat = format!("{conj}{verb}");
+            let mut search_from = 0usize;
+            while let Some(rel) = after_low[search_from..].find(&pat) {
+                let abs = search_from + rel;
+                let verb_end = abs + pat.len();
+                let after_ok = verb_end >= after_low.len()
+                    || !after_low.as_bytes()[verb_end].is_ascii_alphanumeric();
+                if after_ok && abs < trim_after_end && after_slice.is_char_boundary(abs) {
+                    trim_after_end = abs;
+                    break;
+                }
+                search_from = abs + 1;
+            }
+        }
+    }
+    let after_clause = after_slice[..trim_after_end].trim();
+    (before_clause, after_clause, before_sent, after_sent)
 }
 
-/// 是否包含显式不可覆写的「不翻译 / 逐字 / 区分大小写」最高优先级指令（即使句中存在转述动词仍生效）。
+/// 检查分句内某个原样保留提示词是否被明确否定（如 `not to copy ... verbatim`、`do not ... verbatim`、`never ... as-is`、`不要逐字`）。
+/// 绝不跨越逗号/分号边界（防 `If there is no warning, keep "..." unchanged` 或 `Without changing capitalization, preserve "..." verbatim` 被误判为否定），
+/// 且枚举所有命中位置：只要存在至少一处未被否定的出现，即视为有效指令。
+fn is_directive_negated_in_clause(clause: &str, cue_lower: &str) -> bool {
+    if cue_lower.is_empty() {
+        return false;
+    }
+    if ["不要逐字", "不要原样", "勿逐字", "勿原样", "不必逐字", "不必原样", "不用逐字", "不用原样"]
+        .iter()
+        .any(|n| clause.contains(n))
+    {
+        return true;
+    }
+    let low = clause.to_ascii_lowercase();
+    let mut found_any = false;
+    let mut all_negated = true;
+    let mut start = 0usize;
+    while let Some(rel) = low[start..].find(cue_lower) {
+        let pos = start + rel;
+        let end = pos + cue_lower.len();
+        let before_ok = !cue_lower.as_bytes()[0].is_ascii_alphanumeric()
+            || pos == 0
+            || !low.as_bytes()[pos - 1].is_ascii_alphanumeric();
+        let after_ok = !cue_lower.as_bytes()[cue_lower.len() - 1].is_ascii_alphanumeric()
+            || end == low.len()
+            || !low.as_bytes()[end].is_ascii_alphanumeric();
+        if before_ok && after_ok {
+            found_any = true;
+            // 仅看当前逗号/分号/冒号子句内位于该提示词之前的词，绝不跨越逗号条件状语
+            let sub_start = low[..pos]
+                .char_indices()
+                .rev()
+                .find(|&(_, c)| matches!(c, ',' | ';' | ':' | '，' | '；' | '：'))
+                .map_or(0, |(i, c)| i + c.len_utf8());
+            let sub_prefix = &low[sub_start..pos];
+            let tail_words: Vec<&str> = sub_prefix
+                .split_whitespace()
+                .rev()
+                .take(9)
+                .map(trim_token_punct)
+                .collect();
+            let has_verb_negator = tail_words.iter().any(|w| {
+                matches!(
+                    *w,
+                    "not" | "never" | "don't" | "don’t" | "avoid" | "instead" | "rather" | "neither" | "nor"
+                )
+            });
+            // `without` 仅在直接修饰原样动作（如 `without copying ... verbatim`）时视为否定，绝不误判 `without changing capitalization, preserve ... verbatim`
+            let has_without_action = [
+                "without copying",
+                "without keeping",
+                "without leaving",
+                "without typing",
+                "without entering",
+                "without quoting",
+                "without repeating",
+                "without preserving",
+            ]
+            .iter()
+            .any(|p| contains_ascii_phrase(sub_prefix, p));
+            if !has_verb_negator && !has_without_action {
+                all_negated = false;
+                break;
+            }
+        }
+        // 按 UTF-8 字符边界推进，杜绝多字节 cue（如 `逐字`/`原样`/`как есть`）落入字节中间引发 panic
+        start = pos + low[pos..].chars().next().map_or(1, char::len_utf8);
+    }
+    found_any && all_negated
+}
+
+/// 是否包含显式不可覆写的「不翻译 / 逐字 / 区分大小写」最高优先级指令（排除被否定的 `not to ... verbatim` 与纯形容词状态描写 `the untranslated email`）。
 fn has_unconditional_non_translate_directive(outer: &str) -> bool {
     let low = outer.to_ascii_lowercase();
     for cue in [
@@ -4765,8 +5009,12 @@ fn has_unconditional_non_translate_directive(outer: &str) -> bool {
         "don’t translate",
         "leave untranslated",
         "keep untranslated",
-        "untranslated",
-        "verbatim",
+        "leave it untranslated",
+        "keep it untranslated",
+        "leave them untranslated",
+        "keep them untranslated",
+        "remain untranslated",
+        "stay untranslated",
         "case-sensitive",
         "case sensitive",
         "sans traduire",
@@ -4778,11 +5026,15 @@ fn has_unconditional_non_translate_directive(outer: &str) -> bool {
             return true;
         }
     }
+    if contains_ascii_phrase(&low, "verbatim") && !is_directive_negated_in_clause(outer, "verbatim") {
+        return true;
+    }
     if (contains_ascii_phrase(&low, "keep")
         || contains_ascii_phrase(&low, "leave")
         || contains_ascii_phrase(&low, "remain")
         || contains_ascii_phrase(&low, "stay"))
         && contains_ascii_phrase(&low, "in english")
+        && !is_directive_negated_in_clause(outer, "in english")
     {
         return true;
     }
@@ -4797,12 +5049,13 @@ fn has_unconditional_non_translate_directive(outer: &str) -> bool {
     false
 }
 
-/// 在排除普通转述/评价引语后，检查同句内是否包含字面保留指令（如 `exact phrase`、`as-is`、`keep ... unchanged`、`match ... exactly`、`original slogan`、`原样`、`逐字`）。
-fn has_general_literal_directive(outer: &str) -> bool {
+/// 在排除普通转述/评价引语及否定指令后，检查同分句内是否包含**明确指向引号文本本身的强制原样保留指令**
+///（如 `exact phrase/words/text/string/name/term/field/match`、`as-is`、`keep ... unchanged`、`exactly as printed/written/shown`、`逐字`、`原样输入/复制/保留`）；
+/// 故意排除泛指其他名词的宽松表述（如 `enter the exact date for "Summer Sale"`、`sells "Vintage Denim" as is`、`海报按原样张贴`，这些改入 Optional）。
+fn has_mandatory_literal_directive(outer: &str) -> bool {
     let low = outer.to_ascii_lowercase();
     for cue in [
         "as-is",
-        "as is",
         "exact phrase",
         "exact words",
         "exact text",
@@ -4812,14 +5065,20 @@ fn has_general_literal_directive(outer: &str) -> bool {
         "exact term",
         "exact field",
         "exact match",
-        "exactly as",
+        "exactly as printed",
+        "exactly as written",
+        "exactly as shown",
+        "exactly as typed",
+        "exactly as listed",
+        "exactly as it appears",
+        "exactly as they appear",
         "original slogan",
         "original name",
         "original text",
         "tel quel",
         "как есть",
     ] {
-        if contains_ascii_phrase(&low, cue) {
+        if contains_ascii_phrase(&low, cue) && !is_directive_negated_in_clause(outer, cue) {
             return true;
         }
     }
@@ -4828,8 +5087,41 @@ fn has_general_literal_directive(outer: &str) -> bool {
         || contains_ascii_phrase(&low, "preserve")
         || contains_ascii_phrase(&low, "retain"))
         && contains_ascii_phrase(&low, "unchanged")
+        && !is_directive_negated_in_clause(outer, "unchanged")
     {
         return true;
+    }
+    if (contains_ascii_phrase(&low, "type")
+        || contains_ascii_phrase(&low, "enter")
+        || contains_ascii_phrase(&low, "copy")
+        || contains_ascii_phrase(&low, "paste")
+        || contains_ascii_phrase(&low, "input")
+        || contains_ascii_phrase(&low, "spell")
+        || contains_ascii_phrase(&low, "search"))
+        && contains_ascii_phrase(&low, "exactly")
+        && !is_directive_negated_in_clause(outer, "exactly")
+    {
+        return true;
+    }
+    for cjk_cue in [
+        "逐字", "原名", "原名称", "原样输入", "原样键入", "原样复制", "原样保留", "原样写出",
+        "原样抄写", "原样粘贴", "原樣輸入", "原樣鍵入", "原樣複製", "原樣保留",
+        "そのまま入力", "そのままコピー", "そのまま残", "그대로 입력", "그대로 복사", "그대로 유지",
+    ] {
+        if outer.contains(cjk_cue) && !is_directive_negated_in_clause(outer, cjk_cue) {
+            return true;
+        }
+    }
+    false
+}
+
+/// 宽松字面语境提示（允许保留原文，同时也允许合法译成目标语，不因未逐字照抄而误判重试）。
+fn has_optional_literal_directive(outer: &str) -> bool {
+    let low = outer.to_ascii_lowercase();
+    for cue in ["as is", "exactly as"] {
+        if contains_ascii_phrase(&low, cue) && !is_directive_negated_in_clause(outer, cue) {
+            return true;
+        }
     }
     if (contains_ascii_phrase(&low, "match")
         || contains_ascii_phrase(&low, "type")
@@ -4842,27 +5134,37 @@ fn has_general_literal_directive(outer: &str) -> bool {
         || contains_ascii_phrase(&low, "search")
         || contains_ascii_phrase(&low, "spell")
         || contains_ascii_phrase(&low, "write"))
-        && (contains_ascii_phrase(&low, "exactly") || contains_ascii_phrase(&low, "exact"))
+        && (contains_ascii_phrase(&low, "exact") && !is_directive_negated_in_clause(outer, "exact"))
     {
         return true;
     }
-    for cjk_cue in ["原样", "逐字", "原名", "原名称", "そのまま", "그대로"] {
-        if outer.contains(cjk_cue) {
+    for cjk_cue in ["原样", "原樣", "そのまま", "그대로"] {
+        if outer.contains(cjk_cue) && !is_directive_negated_in_clause(outer, cjk_cue) {
             return true;
         }
     }
     false
 }
 
-/// 引号前紧邻短语是否属于普通转述/评价动词（如 `wrote`/`said`/`saying`/`described`/`complained`/`replied`/`told`/`写道`/`说`/`抱怨`）。
-fn has_reporting_verb_before(before_in_sent: &str) -> bool {
-    let tail_words: Vec<String> = before_in_sent
+/// 引号前紧邻短语是否由普通转述/评价动词直接支配（如 `wrote`/`said`/`replied`/`told`/`described`/`complained`/`asked`）；
+/// 若在转述动词与引号之间存在更靠近引号的直接操作/输入/界面动词（如 `The clerk asked me to type "..."` / `told us to click "..."`），则实际支配引号的是动作指令而非转述引语，不予否决。
+fn has_reporting_verb_before(before_in_clause: &str) -> bool {
+    let tail_words: Vec<String> = before_in_clause
         .split_whitespace()
         .rev()
         .take(6)
         .map(|w| trim_token_punct(w).to_ascii_lowercase())
         .collect();
     for w in &tail_words {
+        // 反向扫描：先遇到更贴近引号的输入/复制/界面操作动词时，外层 `asked me to ...` / `told me to ...` 不再视为普通转述
+        if matches!(
+            w.as_str(),
+            "type" | "retype" | "enter" | "re-enter" | "input" | "paste" | "copy"
+                | "click" | "tap" | "press" | "select" | "choose"
+                | "labeled" | "labelled" | "marked" | "titled" | "named" | "called"
+        ) {
+            return false;
+        }
         if matches!(
             w.as_str(),
             "wrote" | "written" | "said" | "saying" | "says" | "replied" | "replying" | "replies"
@@ -4873,7 +5175,20 @@ fn has_reporting_verb_before(before_in_sent: &str) -> bool {
             return true;
         }
     }
-    let cjk_tail: String = before_in_sent.chars().rev().take(16).collect::<String>().chars().rev().collect();
+    let cjk_tail: String = before_in_clause
+        .chars()
+        .rev()
+        .take(16)
+        .collect::<String>()
+        .chars()
+        .rev()
+        .collect();
+    if ["输入", "键入", "复制", "点击", "点选", "选择", "标有", "标为"]
+        .iter()
+        .any(|act| cjk_tail.ends_with(act))
+    {
+        return false;
+    }
     for verb in ["写道", "写着", "说道", "说", "回复", "表示", "抱怨", "投诉", "评论", "描述", "告诉", "问道"] {
         if cjk_tail.contains(verb) {
             return true;
@@ -4882,21 +5197,36 @@ fn has_reporting_verb_before(before_in_sent: &str) -> bool {
     false
 }
 
-/// `[R5-P1-2]` 严格基于**原文同句局部语境**判断该引号短语是否属于「原样输入/复制/搜索/不翻译/保留原名」语境：
-/// - 放行确认框/搜索框/表单键入、逐字复制、保留原标语/原名、不翻译与区分大小写指令；
-/// - 绝不放行普通转述引语（`wrote`/`described`/`told`/`replied`/`said`/`saying`/`complained` 等顾客评价或客服回复），
-///   亦不因 `"was issued"`/`"has issues"`/`"color type"`/`"enter the return portal"`/`"in the box"`/`"not an exact match and wrote"` 等子串或前句描述误放行。
-fn has_literal_context_for_span(before_in_sent: &str, after_in_sent: &str) -> bool {
-    let combined = format!("{before_in_sent} {after_in_sent}");
+/// 引号短语的字面保留语境分级：
+/// - `None`：普通顾客评价/客服转述引语，必须翻译，严禁放行原文；
+/// - `Optional`：界面控件/菜单名（如 `click the button labeled "..."`、`select "..." from the finance menu`）或一般键入提示，保留原文或译出均可接受；
+/// - `Mandatory`：原文含明确强制原样指令（`verbatim`、`exactly as printed/written`、`without translating`、`keep ... unchanged`、`exact phrase/name`、`case-sensitive`、`原样`/`逐字`），译文必须逐字保留该串，若被译掉或漏项则应重试。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LiteralContext {
+    None,
+    Optional,
+    Mandatory,
+}
+
+/// `[R5-P1-2 / R6-P2-QUOTE]` 严格基于**原文同分句局部语境**判定该引号短语的字面保留级别。
+fn classify_literal_context_for_span(
+    before_in_clause: &str,
+    after_in_clause: &str,
+    sentence_outer: &str,
+) -> LiteralContext {
+    let combined = format!("{before_in_clause} {after_in_clause}");
     if has_unconditional_non_translate_directive(&combined) {
-        return true;
+        return LiteralContext::Mandatory;
     }
-    // 普通转述/评价/投诉引语直接否决（先于 `exact match` / `search box` 等一般提示，防止 `"not an exact match and wrote \"...\""` 绕过）
-    if has_reporting_verb_before(before_in_sent) {
-        return false;
+    // 普通转述/评价/投诉引语直接否决（`asked me to type` 已在 has_reporting_verb_before 中让位给紧邻的 `type`）
+    if has_reporting_verb_before(before_in_clause) {
+        return LiteralContext::None;
     }
-    if has_general_literal_directive(&combined) {
-        return true;
+    if has_mandatory_literal_directive(&combined) {
+        return LiteralContext::Mandatory;
+    }
+    if has_optional_literal_directive(&combined) {
+        return LiteralContext::Optional;
     }
     let comb_low = combined.to_ascii_lowercase();
     for box_cue in [
@@ -4909,20 +5239,20 @@ fn has_literal_context_for_span(before_in_sent: &str, after_in_sent: &str) -> bo
         "введите",
     ] {
         if contains_ascii_phrase(&comb_low, box_cue) {
-            return true;
+            return LiteralContext::Optional;
         }
     }
     for cjk_box in ["搜索框", "确认框", "输入框", "文本框", "请输入", "请键入", "请复制", "入力してください", "입력하세요"] {
         if combined.contains(cjk_box) {
-            return true;
+            return LiteralContext::Optional;
         }
     }
-    // 仅检查引号**之前**紧邻的祈使/输入动词（防止后半句 `enter the return portal` 反向污染引号）
-    let before_low = before_in_sent
+    // 仅检查引号**之前**紧邻的祈使/输入/界面操作动词
+    let before_low = before_in_clause
         .trim_end_matches(|c: char| matches!(c, ':' | '：' | ',' | '，' | '-' | '—' | '–' | ' '))
         .to_ascii_lowercase();
     if before_low.is_empty() {
-        return false;
+        return LiteralContext::None;
     }
     let raw_words: Vec<&str> = before_low.split_whitespace().collect();
     let words: Vec<String> = raw_words
@@ -4930,7 +5260,7 @@ fn has_literal_context_for_span(before_in_sent: &str, after_in_sent: &str) -> bo
         .map(|w| trim_token_punct(w).to_string())
         .collect();
     if words.is_empty() {
-        return false;
+        return LiteralContext::None;
     }
     let is_imperative_prefix = |idx: usize| -> bool {
         if idx == 0 {
@@ -4956,10 +5286,24 @@ fn has_literal_context_for_span(before_in_sent: &str, after_in_sent: &str) -> bo
                 | "code" | "value" | "term" | "terms" | "name" | "names" | "query" | "slogan"
                 | "label" | "key" | "field" | "fields" | "header" | "column" | "command"
                 | "sentence" | "confirmation" | "line" | "both" | "two" | "three" | "english"
-                | "original" | "for" | "in" | "into"
+                | "original" | "for" | "in" | "into" | "button" | "menu" | "option" | "tab"
+                | "link" | "icon" | "item" | "checkbox" | "switch" | "toggle" | "labeled"
+                | "labelled" | "marked" | "titled" | "named" | "called"
         )
     };
-    // 从引号紧前词反向最多看 5 个词，定位直接支配该引号的输入/复制动词
+    let sent_low = sentence_outer.to_ascii_lowercase();
+    let has_ui_noun_in_sent = [
+        "button", "menu", "option", "tab", "link", "icon", "item", "interface", "ui",
+        "toolbar", "sidebar", "dropdown", "dialog", "window", "screen", "panel", "settings",
+        "checkbox", "switch", "toggle", "bar", "heading", "control",
+    ]
+    .iter()
+    .any(|n| contains_ascii_phrase(&sent_low, n))
+        || ["按钮", "菜单", "选项", "界面", "窗口", "对话框", "工具栏", "侧边栏", "标签页"]
+            .iter()
+            .any(|n| sentence_outer.contains(n));
+
+    // 从引号紧前词反向最多看 5 个词，定位直接支配该引号的输入/复制/界面控件操作动词
     let scan_start = words.len().saturating_sub(6);
     for idx in (scan_start..words.len()).rev() {
         let w = words[idx].as_str();
@@ -4976,13 +5320,25 @@ fn has_literal_context_for_span(before_in_sent: &str, after_in_sent: &str) -> bo
         let is_type_or_copy = (w == "type" || w == "copy") && is_imperative_prefix(idx);
         let is_search = w == "search" && (idx + 1 == words.len() || words[idx + 1] == "for");
         if is_enter || is_type_or_copy || is_search {
-            return true;
+            return LiteralContext::Optional;
+        }
+        let is_ui_label_cue = matches!(w, "labeled" | "labelled" | "marked" | "titled" | "named" | "called")
+            && idx + 1 == words.len()
+            && has_ui_noun_in_sent;
+        let is_ui_action = matches!(
+            w,
+            "click" | "tap" | "press" | "select" | "choose" | "open" | "check" | "uncheck"
+                | "toggle" | "enable" | "disable"
+        ) && has_ui_noun_in_sent;
+        if is_ui_label_cue || is_ui_action {
+            return LiteralContext::Optional;
         }
     }
-    false
+    LiteralContext::None
 }
 
-/// `[R5-P2-2]` 判断冒号前子句是否明确要求原样保留冒号后的无引号字段名/搜索词列表（严格词边界，排除 `The contract terms remain unchanged:` 与 `has issues:`）。
+/// `[R5-P2-2 / R6-P1-5]` 判断冒号前子句是否明确要求原样保留冒号后的无引号字段名/搜索词列表
+///（严格词边界 + 否定守卫 + 排除形容词状态描写 `The untranslated email...:`、否定指令 `Do not copy ... verbatim:` 与零售语境 `Items sold as is:`/`请原样退回以下物品：`）。
 fn has_explicit_colon_verbatim_cue(clause_prefix: &str) -> bool {
     let low = clause_prefix.to_ascii_lowercase();
     for cue in [
@@ -4990,7 +5346,20 @@ fn has_explicit_colon_verbatim_cue(clause_prefix: &str) -> bool {
         "do not translate",
         "don't translate",
         "don’t translate",
-        "untranslated",
+        "leave untranslated",
+        "keep untranslated",
+        "leave it untranslated",
+        "keep it untranslated",
+        "leave them untranslated",
+        "keep them untranslated",
+        "remain untranslated",
+        "stay untranslated",
+    ] {
+        if contains_ascii_phrase(&low, cue) {
+            return true;
+        }
+    }
+    for cue in [
         "exact search",
         "exact name",
         "exact phrase",
@@ -4998,35 +5367,64 @@ fn has_explicit_colon_verbatim_cue(clause_prefix: &str) -> bool {
         "exact field",
         "exact words",
         "verbatim",
-        "as-is",
-        "as is",
     ] {
-        if contains_ascii_phrase(&low, cue) {
+        if contains_ascii_phrase(&low, cue) && !is_directive_negated_in_clause(clause_prefix, cue) {
             return true;
         }
     }
-    // `"unchanged"` 须同时搭配祈使/动作动词（`keep`/`leave`/`preserve`/`retain`/`copy`/`type`/`enter`）与字段/词条名词，避免 `The contract terms remain unchanged:` 误放行
-    if contains_ascii_phrase(&low, "unchanged") {
-        let has_directive_verb = [
-            "keep", "leave", "preserve", "retain", "copy", "type", "enter", "use", "include",
-        ]
-        .iter()
-        .any(|v| contains_ascii_phrase(&low, v));
-        let has_literal_noun = [
-            "field", "fields", "name", "names", "search term", "search terms", "keyword",
-            "keywords", "key", "keys", "column", "columns", "header", "headers", "label",
-            "labels", "code", "codes", "phrase", "phrases", "word", "words", "string",
-            "strings", "tag", "tags", "query", "queries", "value", "values", "identifier",
-            "identifiers", "parameter", "parameters",
-        ]
-        .iter()
-        .any(|n| contains_ascii_phrase(&low, n));
-        if has_directive_verb && has_literal_noun {
+    let has_directive_verb = [
+        "keep", "leave", "preserve", "retain", "copy", "type", "enter", "use", "include", "input",
+    ]
+    .iter()
+    .any(|v| contains_ascii_phrase(&low, v));
+    let has_literal_noun = [
+        "field", "fields", "name", "names", "search term", "search terms", "keyword",
+        "keywords", "key", "keys", "column", "columns", "header", "headers", "label",
+        "labels", "code", "codes", "phrase", "phrases", "word", "words", "string",
+        "strings", "tag", "tags", "query", "queries", "value", "values", "identifier",
+        "identifiers", "parameter", "parameters", "text",
+    ]
+    .iter()
+    .any(|n| contains_ascii_phrase(&low, n));
+    // `"unchanged"` / `"as is"` / `"as-is"` 须同时搭配祈使动作与字段/词条名词且未被否定，排除 `The contract terms remain unchanged:` 与 `Items sold as is:`
+    if contains_ascii_phrase(&low, "unchanged")
+        && !is_directive_negated_in_clause(clause_prefix, "unchanged")
+        && has_directive_verb
+        && has_literal_noun
+    {
+        return true;
+    }
+    for as_is_cue in ["as-is", "as is"] {
+        if contains_ascii_phrase(&low, as_is_cue)
+            && !is_directive_negated_in_clause(clause_prefix, as_is_cue)
+            && has_directive_verb
+            && has_literal_noun
+        {
             return true;
         }
     }
-    for cjk_cue in ["原样", "逐字", "不要翻译", "不翻译", "请勿翻译", "勿翻译", "保留英文", "保留原文", "そのまま", "그대로"] {
-        if clause_prefix.contains(cjk_cue) {
+    for cjk_cue in [
+        "逐字", "不要翻译", "不翻译", "请勿翻译", "勿翻译", "保留英文", "保留原文",
+        "原样输入", "原样键入", "原样复制", "原样保留", "原样写出", "原样抄写",
+        "原樣輸入", "原樣鍵入", "原樣複製", "原樣保留",
+        "そのまま入力", "そのままコピー", "そのまま残", "그대로 입력", "그대로 복사", "그대로 유지",
+    ] {
+        if clause_prefix.contains(cjk_cue) && !is_directive_negated_in_clause(clause_prefix, cjk_cue) {
+            return true;
+        }
+    }
+    // 裸 `"原样"`/`"そのまま"`/`"그대로"` 须同句带字段/文本/搜索词或保留/复制/输入动作，排除 `请原样退回以下物品：`
+    let has_cjk_text_cue = [
+        "字段", "名称", "名稱", "搜索词", "搜索詞", "关键词", "關鍵詞", "词条", "詞條", "标签", "標籤",
+        "保留", "复制", "複製", "输入", "輸入", "键入", "鍵入", "フィールド", "キーワード", "필드", "검색어",
+    ]
+    .iter()
+    .any(|k| clause_prefix.contains(k));
+    for loose_cjk in ["原样", "原樣", "そのまま", "그대로"] {
+        if clause_prefix.contains(loose_cjk)
+            && !is_directive_negated_in_clause(clause_prefix, loose_cjk)
+            && has_cjk_text_cue
+        {
             return true;
         }
     }
@@ -5062,10 +5460,13 @@ fn extract_unquoted_colon_literals(src: &str) -> Option<(usize, Vec<String>)> {
         {
             continue;
         }
-        // 统一将中英文列表分隔符换成 `\0` 再拆项（含全角逗号 `，`、顿号 `、`、空格/无空格中文 `和`/`或`）
+        // 统一将中英文列表分隔符换成 `\0` 再拆项（含大小写 `AND`/`OR`、`&`、全角逗号 `，`、顿号 `、`、空格/无空格中文 `和`/`或`）
         let norm_sep = suffix
             .replace(" and ", "\0")
+            .replace(" AND ", "\0")
             .replace(" or ", "\0")
+            .replace(" OR ", "\0")
+            .replace(" & ", "\0")
             .replace(", ", "\0")
             .replace('、', "\0")
             .replace('，', "\0")
@@ -5103,6 +5504,10 @@ fn extract_unquoted_colon_literals(src: &str) -> Option<(usize, Vec<String>)> {
         let mut terms = Vec::new();
         let mut ok = true;
         for t in raw_pieces {
+            let low_t = t.to_ascii_lowercase();
+            if matches!(low_t.as_str(), "and" | "or" | "the" | "a" | "an" | "of" | "to" | "in" | "for" | "和" | "或" | "与" | "與" | "及") {
+                continue;
+            }
             let wc = t.split_whitespace().count();
             let hist = script_histogram(&t);
             if wc == 0 || wc > 4 || (hist.latin < 2 && hist.han < 2 && hist.non_latin_foreign() < 2) {
@@ -5228,13 +5633,14 @@ fn outer_literal_shell_translated(src_outer: &str, dst_outer: &str, target_code:
     dst_outer_translated && !looks_like_echo(src_outer, dst_outer)
 }
 
-/// 当原文中带引号的字面短语（按同句局部语境逐项校验）或冒号后明确要求原样保留的无引号字段/搜索词具备明确「原样输入/复制/不翻译」语境、
+/// 当原文中带引号的字面短语（按同分句局部语境逐项校验）或冒号后明确要求原样保留的无引号字段/搜索词具备明确「原样输入/复制/不翻译/界面标签」语境、
 /// 且译文已把外层正文真实译入目标语种时，对称剥离原文与译文中原样保留的该字面短语；
-/// 普通顾客引语/客服发言因不具备原样保留语境一律不剥离，同块内无关引语不受他句指令串扰，区分大小写指令下改错大小写亦不剥离。
-fn strip_source_quoted_literals(src: &str, dst: &str, target_code: &str) -> (String, String, bool) {
+/// 当原文含强制逐字保留指令（`Mandatory` 引号或冒号字段清单）而译文遗漏或把必留项译成目标语时，返回 `missing_mandatory = true` 触发重试。
+fn strip_source_quoted_literals(src: &str, dst: &str, target_code: &str) -> (String, String, bool, bool) {
     let mut cur_src = src.to_string();
     let mut cur_dst = dst.to_string();
     let mut stripped_any = false;
+    let mut missing_mandatory = false;
 
     let spans = extract_source_quoted_spans(&cur_src);
     if !spans.is_empty() {
@@ -5250,26 +5656,32 @@ fn strip_source_quoted_literals(src: &str, dst: &str, target_code: &str) -> (Str
         }
         full_outer.push_str(&cur_src[c0..]);
         let block_exact_case = requires_exact_case(&full_outer);
-        // 逐个引号短语仅按其所在同句的局部前后语境判断是否具原样保留语境（仅信原文，不信模型生成内容）
-        let eligible: Vec<(usize, bool)> = spans
+        // 逐个引号短语仅按其所在同分句的局部前后语境判断是否具原样保留语境（仅信原文，不信模型生成内容）
+        let eligible: Vec<(usize, bool, bool)> = spans
             .iter()
             .enumerate()
-            .filter_map(|(idx, (s, e, _))| {
-                let (before_sent, after_sent) = extract_sentence_context(&cur_src, *s, *e);
-                if has_literal_context_for_span(before_sent, after_sent) {
-                    let exact_case = block_exact_case || requires_exact_case(before_sent) || requires_exact_case(after_sent);
-                    Some((idx, exact_case))
-                } else {
-                    None
+            .filter_map(|(idx, _)| {
+                let (before_clause, after_clause, before_sent, after_sent) =
+                    extract_clause_context(&cur_src, idx, &spans);
+                let sent_outer = format!("{before_sent} {after_sent}");
+                let ctx = classify_literal_context_for_span(before_clause, after_clause, &sent_outer);
+                match ctx {
+                    LiteralContext::None => None,
+                    LiteralContext::Optional | LiteralContext::Mandatory => {
+                        let exact_case = block_exact_case
+                            || requires_exact_case(before_clause)
+                            || requires_exact_case(after_clause);
+                        Some((idx, exact_case, ctx == LiteralContext::Mandatory))
+                    }
                 }
             })
             .collect();
         if !eligible.is_empty() {
             let mut order = eligible;
-            order.sort_by(|&(a, _), &(b, _)| spans[b].2.len().cmp(&spans[a].2.len()));
+            order.sort_by(|&(a, _, _), &(b, _, _)| spans[b].2.len().cmp(&spans[a].2.len()));
             let mut dst_work = cur_dst.clone();
             let mut matched_span_indices = Vec::new();
-            for (idx, exact_case) in order {
+            for (idx, exact_case, is_mandatory) in order {
                 let needle = &spans[idx].2;
                 let (mut next_dst, mut hit) = remove_verbatim_literal(&dst_work, needle, exact_case);
                 // 美式英文习惯把句末 `.` / `,` 放在引号内（如 `Enter "I accept the terms and conditions."`），
@@ -5288,6 +5700,8 @@ fn strip_source_quoted_literals(src: &str, dst: &str, target_code: &str) -> (Str
                 if hit {
                     dst_work = next_dst;
                     matched_span_indices.push(idx);
+                } else if is_mandatory {
+                    missing_mandatory = true;
                 }
             }
             if !matched_span_indices.is_empty() {
@@ -5310,7 +5724,8 @@ fn strip_source_quoted_literals(src: &str, dst: &str, target_code: &str) -> (Str
         }
     }
 
-    // [R5-P2-2 / R5-P2-6] 无引号但冒号前明确要求原样保留字段名/搜索词（支持与普通引号共现，如 `For the "Orders" table, keep both field names unchanged: delivery status and payment method.`）
+    // [R5-P2-2 / R6-P2-FIELD] 无引号但冒号前明确要求原样保留字段名/搜索词：必须全部必留项均在译文中原样命中；
+    // 若缺失任意一项或被全部翻译（如 `Keep both field names unchanged: delivery status and payment method.` 只留一项或全译成中文），直接标记 missing_mandatory 触发重试。
     if let Some((colon_idx, terms)) = extract_unquoted_colon_literals(&cur_src) {
         let prefix = cur_src[..colon_idx].trim();
         let exact_case = requires_exact_case(prefix);
@@ -5325,17 +5740,22 @@ fn strip_source_quoted_literals(src: &str, dst: &str, target_code: &str) -> (Str
                 matched_all += 1;
             }
         }
-        if matched_all > 0 {
+        if matched_all == sorted_terms.len() {
             cur_src = prefix.to_string();
             cur_dst = dst_work.trim().to_string();
             stripped_any = true;
+        } else {
+            missing_mandatory = true;
         }
     }
 
-    if stripped_any && outer_literal_shell_translated(&cur_src, &cur_dst, target_code) {
-        return (cur_src, cur_dst, true);
+    if missing_mandatory {
+        return (src.to_string(), dst.to_string(), false, true);
     }
-    (src.to_string(), dst.to_string(), false)
+    if stripped_any && outer_literal_shell_translated(&cur_src, &cur_dst, target_code) {
+        return (cur_src, cur_dst, true, false);
+    }
+    (src.to_string(), dst.to_string(), false, false)
 }
 
 /// 按中外文句读边界（含全角 `。！？；`、ASCII `!?;`、换行以及后跟空白/句尾/非拉丁字符的 ASCII `.`，不切 `v2.0`/`example.org`）切分句子，
@@ -5534,16 +5954,20 @@ fn has_untranslated_latin_span(
             return true;
         }
     }
-    // [R4-P2-3 / R4-P1-6 / R5-P2-4 / R5-P2-5] 跨脚本错语回复：非拉丁原文（日/韩/泰/阿/俄等）目标设为中文等非拉丁语种，
-    // 模型返回整句拉丁正文（含 `译文：Please bring...` / `中文译文如下：Please bring...` 前缀或半句已译 + 长段未译英文正文），
-    // 同时放行中文译文中合法保留的 Title Case / 驼峰品牌名（如 `iPhone 16 Pro Max` / `MacBook Air` / `GitHub API`）。
+    // [R4-P2-3 / R4-P1-6 / R5-P2-4 / R6-P2-WRONGLANG] 跨脚本错语回复：非拉丁原文（日/韩/泰/阿/俄等，即使夹带英文品牌名如 `Apple Watch Series`）目标设为中文等非拉丁语种，
+    // 模型返回整句拉丁正文（含 `译文：Please bring...` / `中文译文如下：The warranty for Apple Watch Series...` 前缀或半句已译 + 长段未译英文正文），
+    // 剔除原文自带的品牌拉丁词后核验译文新引入的拉丁正文，既精准拦住带品牌名的英译错语，也绝不误伤只保留 `Apple Watch Series` 的正确中译。
     let src_non_latin = src_hist.han + src_hist.non_latin_foreign();
     if src_non_latin >= 6 && dst_hist.latin >= 16 {
         if dst_t == 0 || (dst_t <= 4 && dst_hist.latin >= dst_t * 6) {
             if looks_like_untranslated_latin_prose(dst_clean, dst_hist.accented_latin, target_code, false, false) {
                 return true;
             }
-        } else if src_hist.latin < 15 && dst_hist.latin >= 24 {
+        } else if dst_hist.latin >= 24
+            && (src_hist.latin < 15
+                || (src_non_latin * 3 >= src_hist.latin
+                    && !looks_like_untranslated_latin_prose(src_clean, src_hist.accented_latin, target_code, false, false)))
+        {
             for (raw_seg, _, _, is_bilingual_gloss) in extract_latin_spans_with_context(dst_clean) {
                 if is_bilingual_gloss {
                     continue;
@@ -5557,12 +5981,17 @@ fn has_untranslated_latin_span(
                 if seg.is_empty() || looks_like_code_or_command(seg) {
                     continue;
                 }
-                let sh = script_histogram(seg);
-                let sw = ordinary_latin_words(seg);
-                if sh.latin >= 24
+                let seg_new = if src_hist.latin > 0 {
+                    strip_shared_source_latin_tokens(src_clean, seg)
+                } else {
+                    seg.to_string()
+                };
+                let sh = script_histogram(&seg_new);
+                let sw = ordinary_latin_words(&seg_new);
+                if sh.latin >= 20
                     && sw.len() >= 5
-                    && (dst_hist.latin >= dst_t * 3 || sw.len() >= 6)
-                    && looks_like_untranslated_latin_prose(seg, sh.accented_latin, target_code, false, false)
+                    && (sh.latin >= dst_t * 3 || sw.len() >= 6)
+                    && looks_like_untranslated_latin_prose(&seg_new, sh.accented_latin, target_code, false, false)
                 {
                     return true;
                 }
@@ -5636,6 +6065,7 @@ fn has_untranslated_latin_span(
     let mut scattered_spans = 0usize;
     let mut scattered_words = 0usize;
     let mut scattered_letters = 0usize;
+    let mut long_gloss_exemptions = 0usize;
 
     for (raw_seg, independent_sent, in_parens, is_bilingual_gloss) in extract_latin_spans_with_context(dst_clean) {
         let stripped_lead = raw_seg
@@ -5659,9 +6089,36 @@ fn has_untranslated_latin_span(
             continue;
         }
 
-        // [R4-P2-1 / R4-P2-9 / R5-P2-3] 聚合多处散落的普通英文短语（依据原文是否小写判断，不放过模型改成标题大写、首词大写或无前置实词括号包裹的漏译），
-        // 豁免实词后的简短双语括号注解（`机器学习（machine learning）`）与原文即首字母大写的品牌修饰词组（`React server components`、`Ticket to Ride`）。
+        // [R4-P2-1 / R4-P2-9 / R5-P2-3 / R6-P2-GLOSS] 聚合多处散落的普通英文短语，同时对「完整目标语正文 + 实词名词后的单个商贸/技术名词术语括注（<=6 词、无从句谓语/代词）」放行；
+        // 严禁放行连正文都未译的括号长句、含从句谓语的括号或动词/选择词后的漏译括号。
         let raw_toks = ordinary_latin_raw_tokens(seg);
+        let seg_hist = script_histogram(seg);
+        let is_valid_long_term_gloss = is_bilingual_gloss
+            && long_gloss_exemptions == 0
+            && raw_toks.len() >= 4
+            && raw_toks.len() <= 6
+            && seg_hist.latin <= 45
+            && !seg.chars().any(|c| matches!(c, '.' | '!' | '?' | ';'))
+            && dst_t >= 14
+            && dst_t >= src_words.len()
+            && raw_toks.len() * 100 < src_words.len() * 45
+            && !raw_toks.iter().any(|t| {
+                let low = t.to_ascii_lowercase();
+                matches!(
+                    low.as_str(),
+                    "i" | "we" | "you" | "he" | "she" | "they" | "it" | "please"
+                        | "is" | "are" | "was" | "were" | "be" | "been" | "being"
+                        | "will" | "would" | "can" | "could" | "should" | "must" | "shall"
+                        | "have" | "has" | "had" | "do" | "does" | "did"
+                        | "don't" | "doesn't" | "didn't" | "won't" | "can't" | "isn't" | "aren't"
+                        | "let" | "if" | "when" | "while" | "because" | "however" | "therefore"
+                        | "although" | "unless" | "that" | "which" | "who"
+                )
+            });
+        if is_valid_long_term_gloss {
+            long_gloss_exemptions += 1;
+            continue;
+        }
         if raw_toks.len() >= 2 {
             let mut span_lower = 0usize;
             let mut span_non_title_lower = 0usize;
@@ -5739,7 +6196,6 @@ fn has_untranslated_latin_span(
             }
         }
 
-        let seg_hist = script_histogram(seg);
         if seg_hist.latin < 16 {
             continue;
         }
@@ -5795,9 +6251,10 @@ fn has_untranslated_chinese_for_ja(
         if lang::has_simp_chinese_only(dst_clean) {
             return true;
         }
-        // 繁体旧字体仅在原文同样含汉字且存在实质重合时判定为未译中文，绝不误杀英→日合法旧字体专名（如 `慶應義塾大学病院`）
+        // 繁体旧字体与汉语独有日常句法（如 `本店今天不會開門`/`下雨就不會開門`/`本週日會休息`/`他在大學附近租了一間房`）仅在原文同样含汉字且存在实质重合时判未译中文，
+        // 绝不误杀英→日合法旧字体专名（`慶應義塾大学病院`）、日本机构名（`國學院大學博物館`/`東京大学医学部附属病院`）或纯汉字日语标题（`個人情報保護方針`）
         if src_hist.han >= 2
-            && lang::has_trad_chinese_non_jp(dst_clean)
+            && (lang::has_trad_chinese_non_jp(dst_clean) || lang::has_chinese_syntax_for_ja(dst_clean))
             && (is_echo || shared_han_count(src_clean, dst_clean) >= 4)
         {
             return true;
@@ -5858,7 +6315,11 @@ fn has_untranslated_chinese_for_ja(
             continue;
         }
         let shared = shared_han_count(src_clean, seg);
-        if (lang::has_simp_chinese_only(seg) || lang::has_trad_chinese_non_jp(seg)) && shared >= 4 {
+        if (lang::has_simp_chinese_only(seg)
+            || lang::has_trad_chinese_non_jp(seg)
+            || lang::has_chinese_syntax_for_ja(seg))
+            && shared >= 4
+        {
             return true;
         }
         // 不含简/繁非日语特征字的纯通用汉字长段：保护 11–13 字日语官方专名（如 `東京大学医学部附属病院`，外层有充足假名），
@@ -6057,106 +6518,2224 @@ fn has_untranslated_non_latin_residual(
             || (dst_other >= 8 && src_other_significant && dst_other * 10 >= src_other * 3))
 }
 
-/// 中文数值/日期/时间/百分比/货币拼写闭集，用于区分「纯数值表达（如 `百分之二十三点五`、`二〇二六年十一月二十八日`）」与「含实质动作的正文句子」。
-const ZH_NUMERIC_EXPR_CHARS: &str = "零〇一二两兩三四五六七八九十百千万萬亿億兆负負正点點百分之年月日号號星期周週上下午早晚时時分秒刻元圆圓块塊角毛美元美分欧元歐元英镑英鎊日元韩元韓元港币港幣人民币人民幣镑鎊壹貳參肆伍陸柒捌玖拾佰仟";
-const KO_NUMERIC_EXPR_CHARS: &str = "영공일이삼사오육륙칠팔구십백천만억조년월일시분초오전후원달러유로엔위안파운드센트퍼센트점마이너스플러스";
-const JA_NUMERIC_EXPR_CHARS: &str = "ぜろれいいちにさんしよんごろくななしちはちきゅうくじゅうひゃくびゃくぴゃくせんぜんまんおくちょうねんがつにちじふんぷんびょうごぜんごごえんドルユーロポンドセントパーセントてんまいなすぷらす";
-
-fn is_single_numeric_latin_part(w: &str) -> bool {
-    matches!(
-        w,
-        "zero" | "one" | "two" | "three" | "four" | "five" | "six" | "seven" | "eight" | "nine"
-            | "ten" | "eleven" | "twelve" | "thirteen" | "fourteen" | "fifteen" | "sixteen"
-            | "seventeen" | "eighteen" | "nineteen" | "twenty" | "thirty" | "forty" | "fifty"
-            | "sixty" | "seventy" | "eighty" | "ninety" | "hundred" | "thousand" | "million"
-            | "billion" | "trillion" | "point" | "dot" | "percent" | "percentage" | "negative"
-            | "minus" | "plus" | "and" | "of" | "a" | "half" | "quarter" | "past" | "to"
-            | "dollar" | "dollars" | "cent" | "cents" | "euro" | "euros" | "pound" | "pounds"
-            | "yen" | "yuan" | "won" | "am" | "pm" | "noon" | "midnight"
-            | "morning" | "afternoon" | "evening" | "night" | "o'clock"
-            | "january" | "february" | "march" | "april" | "may" | "june" | "july"
-            | "august" | "september" | "october" | "november" | "december"
-            | "first" | "second" | "third" | "fourth" | "fifth" | "sixth" | "seventh"
-            | "eighth" | "ninth" | "tenth" | "eleventh" | "twelfth" | "thirteenth"
-            | "fourteenth" | "fifteenth" | "sixteenth" | "seventeenth" | "eighteenth"
-            | "nineteenth" | "twentieth" | "thirtieth"
-            | "cero" | "uno" | "un" | "una" | "dos" | "tres" | "cuatro" | "cinco" | "seis"
-            | "siete" | "ocho" | "nueve" | "diez" | "once" | "doce" | "trece" | "catorce"
-            | "quince" | "dieciséis" | "diecisiete" | "dieciocho" | "diecinueve" | "veinte"
-            | "veintiuno" | "veintidós" | "veintitrés" | "veinticuatro" | "veinticinco"
-            | "veintiséis" | "veintisiete" | "veintiocho" | "veintinueve" | "treinta"
-            | "cuarenta" | "cincuenta" | "sesenta" | "setenta" | "ochenta" | "noventa"
-            | "cien" | "ciento" | "doscientos" | "trescientos" | "cuatrocientos" | "quinientos"
-            | "seiscientos" | "setecientos" | "ochocientos" | "novecientos" | "mil" | "millón"
-            | "millones" | "enero" | "febrero" | "marzo" | "abril" | "mayo" | "junio"
-            | "julio" | "agosto" | "septiembre" | "octubre" | "noviembre" | "diciembre"
-            | "el" | "la" | "de" | "del" | "y" | "por" | "coma" | "punto" | "menos" | "dólares"
-            | "centavos"
-            | "zéro" | "une" | "deux" | "trois" | "quatre" | "cinq" | "sept" | "huit" | "neuf"
-            | "dix" | "onze" | "douze" | "treize" | "quatorze" | "seize" | "vingt" | "trente"
-            | "quarante" | "cinquante" | "soixante" | "mille" | "millions"
-            | "janvier" | "février" | "mars" | "avril" | "mai" | "juin" | "juillet" | "août"
-            | "septembre" | "octobre" | "novembre" | "décembre" | "le" | "et" | "virgule"
-            | "pour" | "moins"
-            | "null" | "eins" | "ein" | "zwei" | "drei" | "vier" | "fünf" | "sechs" | "sieben"
-            | "acht" | "neun" | "zehn" | "elf" | "zwölf" | "zwanzig" | "dreißig" | "vierzig"
-            | "fünfzig" | "sechzig" | "siebzig" | "achtzig" | "neunzig" | "hundert" | "tausend"
-            | "millionen" | "januar" | "februar" | "märz" | "juni" | "juli" | "oktober"
-            | "dezember" | "den" | "und" | "komma" | "prozent"
-    )
+/// `[R6-P1-2 / R6-P2-NUM]` 结构化纯数值/日期/时间/币种表达式，用 ×10_000 精确整数刻度比较数值、正负号、币种与年月日，
+/// 彻底解决短交易条款被删成裸数字（`满一百元减二十元 → ¥20`、`不可退还二十五美元五十美分 → $25.50`、`Do not refund twenty-five dollars and fifty cents. → $25.50`）
+/// 以及纯数值被改错小数点/正负号/币种/日期（`9.99%`/`$25.05`/`23.5%`/`€25.50`/`11/18/2026`/`11/28/2062`/`235%`）的问题，同时支持中/日/韩/英/法/德/西/俄/阿纯数值直译。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CurrencyUnit {
+    Usd,
+    Eur,
+    Gbp,
+    Cny,
+    Jpy,
+    CnyOrJpy,
+    Krw,
+    Hkd,
+    Aud,
+    Cad,
+    Sgd,
+    Chf,
+    Rub,
+    Inr,
+    Brl,
+    GenericDollar,
 }
 
-fn is_numeric_latin_word(w: &str) -> bool {
-    if is_single_numeric_latin_part(w) {
-        return true;
-    }
-    if w.contains('-') {
-        let mut any = false;
-        for part in w.split('-') {
-            if part.is_empty() || !is_single_numeric_latin_part(part) {
-                return false;
-            }
-            any = true;
+impl CurrencyUnit {
+    fn matches(self, other: Self) -> bool {
+        if self == other {
+            return true;
         }
-        return any;
+        use CurrencyUnit::*;
+        match (self, other) {
+            (GenericDollar, Usd | Aud | Cad | Hkd | Sgd) | (Usd | Aud | Cad | Hkd | Sgd, GenericDollar) => true,
+            (CnyOrJpy, Cny | Jpy) | (Cny | Jpy, CnyOrJpy) => true,
+            _ => false,
+        }
     }
-    false
 }
 
-/// `[R5-P2-1]` 判断原文扣除纯数值/日期/时间/货币表达词之后，是否仍含实质正文动作内容。
-fn has_substantial_non_numeric_prose(src: &str, src_hist: &ScriptHistogram, target_code: &str) -> bool {
-    let non_num_han = src
-        .chars()
-        .filter(|&c| is_han_char(c) && !ZH_NUMERIC_EXPR_CHARS.contains(c))
-        .count();
-    let non_num_foreign = src
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SiUnit {
+    Gram,
+    Kilogram,
+    Milligram,
+    Meter,
+    Centimeter,
+    Millimeter,
+    Kilometer,
+    Liter,
+    Milliliter,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DurationUnit {
+    Hour,
+    Minute,
+    Second,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum QuantityKind {
+    Plain,
+    Percent,
+    Currency(CurrencyUnit),
+    Si(SiUnit),
+    Duration(DurationUnit),
+}
+
+impl QuantityKind {
+    fn matches(self, other: Self) -> bool {
+        match (self, other) {
+            (QuantityKind::Plain, QuantityKind::Plain) => true,
+            (QuantityKind::Percent, QuantityKind::Percent) => true,
+            (QuantityKind::Currency(a), QuantityKind::Currency(b)) => a.matches(b),
+            (QuantityKind::Si(a), QuantityKind::Si(b)) => a == b,
+            (QuantityKind::Duration(a), QuantityKind::Duration(b)) => a == b,
+            _ => false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ScalarNumericExpr {
+    Quantity {
+        negative: bool,
+        value_e4: i128,
+        kind: QuantityKind,
+    },
+    Date {
+        year: Option<u32>,
+        month: u32,
+        day: u32,
+        ambiguous_md: bool,
+    },
+    YearMonth {
+        year: u32,
+        month: u32,
+    },
+    YearOnly(u32),
+    Time {
+        hour: u8,
+        minute: u8,
+        second: Option<u8>,
+        pm: Option<bool>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ParsedNumericExpr {
+    Single(ScalarNumericExpr),
+    Range(ScalarNumericExpr, ScalarNumericExpr),
+}
+
+impl ScalarNumericExpr {
+    fn matches(&self, other: &Self) -> bool {
+        match (*self, *other) {
+            (
+                ScalarNumericExpr::Quantity { negative: n1, value_e4: v1, kind: k1 },
+                ScalarNumericExpr::Quantity { negative: n2, value_e4: v2, kind: k2 },
+            ) => n1 == n2 && v1 == v2 && k1.matches(k2),
+            (
+                ScalarNumericExpr::Date { year: y1, month: m1, day: d1, ambiguous_md: a1 },
+                ScalarNumericExpr::Date { year: y2, month: m2, day: d2, ambiguous_md: a2 },
+            ) => {
+                let year_ok = match (y1, y2) {
+                    (Some(a), Some(b)) => a == b,
+                    (None, None) => true,
+                    _ => false,
+                };
+                if !year_ok {
+                    return false;
+                }
+                if m1 == m2 && d1 == d2 {
+                    return true;
+                }
+                (a1 || a2) && m1 == d2 && d1 == m2
+            }
+            (
+                ScalarNumericExpr::YearMonth { year: y1, month: m1 },
+                ScalarNumericExpr::YearMonth { year: y2, month: m2 },
+            ) => y1 == y2 && m1 == m2,
+            (ScalarNumericExpr::YearOnly(y1), ScalarNumericExpr::YearOnly(y2)) => y1 == y2,
+            (
+                ScalarNumericExpr::YearOnly(y),
+                ScalarNumericExpr::Quantity { negative: false, value_e4, kind: QuantityKind::Plain },
+            )
+            | (
+                ScalarNumericExpr::Quantity { negative: false, value_e4, kind: QuantityKind::Plain },
+                ScalarNumericExpr::YearOnly(y),
+            ) => value_e4 == (y as i128) * 10_000,
+            (
+                ScalarNumericExpr::Time { hour: h1, minute: m1, second: s1, pm: p1 },
+                ScalarNumericExpr::Time { hour: h2, minute: m2, second: s2, pm: p2 },
+            ) => {
+                if m1 != m2 {
+                    return false;
+                }
+                let sec_ok = match (s1, s2) {
+                    (Some(a), Some(b)) => a == b,
+                    (None, None) | (Some(0), None) | (None, Some(0)) => true,
+                    _ => false,
+                };
+                if !sec_ok {
+                    return false;
+                }
+                let to_24 = |h: u8, pm: Option<bool>| -> Option<u8> {
+                    match pm {
+                        Some(true) => Some(if h == 12 { 12 } else if h < 12 { h + 12 } else { h }),
+                        Some(false) => Some(if h == 12 { 0 } else { h }),
+                        None => None,
+                    }
+                };
+                // 严格按 24 小时制比对（`上午十一点四十五分` 11 == 11 匹配 `11:45`；`下午三点十五分` 15 != 3 拦截 `03:15`；`12:00` 12 != 0 拦截 `12:00 AM`）
+                match (to_24(h1, p1), to_24(h2, p2)) {
+                    (Some(a), Some(b)) => a == b,
+                    (Some(a), None) => a == h2,
+                    (None, Some(b)) => h1 == b,
+                    (None, None) => h1 == h2,
+                }
+            }
+            _ => false,
+        }
+    }
+}
+
+impl ParsedNumericExpr {
+    fn matches(&self, other: &Self) -> bool {
+        match (*self, *other) {
+            (ParsedNumericExpr::Single(a), ParsedNumericExpr::Single(b)) => a.matches(&b),
+            (ParsedNumericExpr::Range(a1, b1), ParsedNumericExpr::Range(a2, b2)) => {
+                a1.matches(&a2) && b1.matches(&b2)
+            }
+            _ => false,
+        }
+    }
+}
+
+fn parse_ascii_decimal_e4(s: &str) -> Option<i128> {
+    // 兼容所有 Unicode 空白千分位（如法语 NBSP `\u{00A0}`、NNBSP `\u{202F}`）
+    let compact: String = s.chars().filter(|&c| !c.is_whitespace() && c != '_').collect();
+    if compact.is_empty() {
+        return None;
+    }
+    // 兼容欧陆逗号小数（`23,5` / `25,50` / `0,125` / `1.234,56`）、欧陆多点千分位（`1.000.000`）与美式千分位逗号（`1,234.56` / `1,234,567`）
+    let comma_count = compact.chars().filter(|&c| c == ',').count();
+    let dot_count = compact.chars().filter(|&c| c == '.').count();
+    let clean = if comma_count == 1 && dot_count == 0 {
+        let pos = compact.find(',')?;
+        let before = &compact[..pos];
+        let after = &compact[pos + 1..];
+        if before.is_empty() || after.is_empty() || !before.chars().all(|c| c.is_ascii_digit()) || !after.chars().all(|c| c.is_ascii_digit()) {
+            return None;
+        }
+        if (1..=2).contains(&after.len()) || after.len() == 4 || (after.len() == 3 && before == "0") {
+            format!("{before}.{after}")
+        } else if after.len() == 3 && (1..=3).contains(&before.len()) {
+            format!("{before}{after}")
+        } else {
+            return None;
+        }
+    } else if comma_count == 0 && dot_count >= 2 {
+        let segs: Vec<&str> = compact.split('.').collect();
+        if segs.len() >= 3
+            && (1..=3).contains(&segs[0].len())
+            && segs[0].chars().all(|c| c.is_ascii_digit())
+            && segs[1..].iter().all(|p| p.len() == 3 && p.chars().all(|c| c.is_ascii_digit()))
+        {
+            compact.replace('.', "")
+        } else {
+            return None;
+        }
+    } else if comma_count == 1 && dot_count >= 1 && compact.rfind(',') > compact.rfind('.') {
+        let pos = compact.rfind(',')?;
+        let int_s = &compact[..pos];
+        let frac_s = &compact[pos + 1..];
+        let segs: Vec<&str> = int_s.split('.').collect();
+        if segs.len() >= 2
+            && (1..=3).contains(&segs[0].len())
+            && segs[0].chars().all(|c| c.is_ascii_digit())
+            && segs[1..].iter().all(|p| p.len() == 3 && p.chars().all(|c| c.is_ascii_digit()))
+            && !frac_s.is_empty()
+            && frac_s.chars().all(|c| c.is_ascii_digit())
+        {
+            format!("{}.{frac_s}", int_s.replace('.', ""))
+        } else {
+            return None;
+        }
+    } else if comma_count >= 1 {
+        let (int_s, frac_opt) = match compact.split_once('.') {
+            Some((l, r)) => (l, Some(r)),
+            None => (compact.as_str(), None),
+        };
+        let segs: Vec<&str> = int_s.split(',').collect();
+        if segs.len() >= 2
+            && (1..=3).contains(&segs[0].len())
+            && segs[0].chars().all(|c| c.is_ascii_digit())
+            && segs[1..].iter().all(|p| p.len() == 3 && p.chars().all(|c| c.is_ascii_digit()))
+        {
+            match frac_opt {
+                Some(f) => format!("{}.{f}", int_s.replace(',', "")),
+                None => int_s.replace(',', ""),
+            }
+        } else {
+            return None;
+        }
+    } else {
+        compact
+    };
+    let mut parts = clean.split('.');
+    let int_part = parts.next()?;
+    let frac_part = parts.next();
+    if parts.next().is_some() {
+        return None;
+    }
+    if int_part.is_empty() || !int_part.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let int_val: i128 = int_part.parse().ok()?;
+    let mut frac_e4: i128 = 0;
+    if let Some(fp) = frac_part {
+        if fp.is_empty() || fp.len() > 4 || !fp.chars().all(|c| c.is_ascii_digit()) {
+            return None;
+        }
+        let mut mult = 1000i128;
+        for ch in fp.chars() {
+            let d = (ch as u8 - b'0') as i128;
+            frac_e4 += d * mult;
+            mult /= 10;
+        }
+    }
+    int_val.checked_mul(10_000)?.checked_add(frac_e4)
+}
+
+fn cjk_digit_value(ch: char) -> Option<i128> {
+    match ch {
+        '0' | '零' | '〇' | '０' => Some(0),
+        '1' | '一' | '壹' | '１' => Some(1),
+        '2' | '二' | '两' | '兩' | '貳' | '贰' | '２' => Some(2),
+        '3' | '三' | '參' | '参' | '叁' | '３' => Some(3),
+        '4' | '四' | '肆' | '４' => Some(4),
+        '5' | '五' | '伍' | '５' => Some(5),
+        '6' | '六' | '陸' | '陆' | '６' => Some(6),
+        '7' | '七' | '柒' | '７' => Some(7),
+        '8' | '八' | '捌' | '８' => Some(8),
+        '9' | '九' | '玖' | '９' => Some(9),
+        _ => None,
+    }
+}
+
+fn ascii_or_fullwidth_digit(ch: char) -> Option<i128> {
+    match ch {
+        '0'..='9' => Some((ch as u8 - b'0') as i128),
+        '０'..='９' => Some((ch as u32 - '０' as u32) as i128),
+        _ => None,
+    }
+}
+
+/// 解析中文/日文汉字整数（支持逐位年份如 `二〇二六`、常规位值如 `一百二十三万四千五百六十七`、阿拉伯数字混写如 `2026` / `10万` / `25万` / `10万5000`）。
+fn parse_cjk_integer(s: &str) -> Option<i128> {
+    let s = s.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if s.chars().all(|c| ascii_or_fullwidth_digit(c).is_some() || c == ',') {
+        let mut acc: i128 = 0;
+        let mut saw = false;
+        for ch in s.chars() {
+            if let Some(d) = ascii_or_fullwidth_digit(ch) {
+                acc = acc.checked_mul(10)?.checked_add(d)?;
+                saw = true;
+            }
+        }
+        return if saw { Some(acc) } else { None };
+    }
+    // 纯逐位数字（如 `二〇二六`、`二零二六`）
+    if s.chars().all(|c| cjk_digit_value(c).is_some()) {
+        let mut acc: i128 = 0;
+        for ch in s.chars() {
+            acc = acc.checked_mul(10)?.checked_add(cjk_digit_value(ch)?)?;
+        }
+        return Some(acc);
+    }
+    let chars: Vec<char> = s.chars().collect();
+    let mut total: i128 = 0;
+    let mut section: i128 = 0;
+    let mut current: Option<i128> = None;
+    let mut saw_any = false;
+    let mut idx = 0usize;
+    while idx < chars.len() {
+        let ch = chars[idx];
+        if ascii_or_fullwidth_digit(ch).is_some() {
+            if current.is_some() {
+                return None;
+            }
+            let mut run_val: i128 = 0;
+            while idx < chars.len() {
+                if let Some(d) = ascii_or_fullwidth_digit(chars[idx]) {
+                    run_val = run_val.checked_mul(10)?.checked_add(d)?;
+                    idx += 1;
+                } else if chars[idx] == ',' {
+                    idx += 1;
+                } else {
+                    break;
+                }
+            }
+            current = Some(run_val);
+            saw_any = true;
+            continue;
+        }
+        if let Some(d) = cjk_digit_value(ch) {
+            if d == 0 {
+                if let Some(c) = current.take() {
+                    section = section.checked_add(c)?;
+                }
+            } else {
+                if current.is_some() {
+                    return None;
+                }
+                current = Some(d);
+            }
+            saw_any = true;
+            idx += 1;
+        } else {
+            let unit = match ch {
+                '十' | '拾' => 10i128,
+                '百' | '佰' => 100,
+                '千' | '仟' => 1000,
+                '万' | '萬' => {
+                    let s_val = section.checked_add(current.take().unwrap_or(0))?;
+                    let mult_val = if s_val == 0 && !saw_any { 1 } else { s_val };
+                    total = total.checked_add(mult_val.checked_mul(10_000)?)?;
+                    section = 0;
+                    saw_any = true;
+                    idx += 1;
+                    continue;
+                }
+                '亿' | '億' => {
+                    let s_val = section.checked_add(current.take().unwrap_or(0))?;
+                    let mult_val = if s_val == 0 && !saw_any { 1 } else { s_val };
+                    total = total.checked_add(mult_val.checked_mul(100_000_000)?)?;
+                    section = 0;
+                    saw_any = true;
+                    idx += 1;
+                    continue;
+                }
+                _ => return None,
+            };
+            let val = current.take().unwrap_or(1);
+            section = section.checked_add(val.checked_mul(unit)?)?;
+            saw_any = true;
+            idx += 1;
+        }
+    }
+    if !saw_any {
+        return None;
+    }
+    total.checked_add(section)?.checked_add(current.unwrap_or(0))
+}
+
+fn parse_cjk_decimal_e4(s: &str) -> Option<i128> {
+    let s = s.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if let Some(v) = parse_ascii_decimal_e4(s) {
+        return Some(v);
+    }
+    // 支持 `<小数/阿拉伯数>(万|萬|亿|億)`（如 `2.5万`、`25万`、`10万`、`二点五万`、`1.2亿`）
+    for (scale_ch, mult) in [('万', 10_000i128), ('萬', 10_000), ('亿', 100_000_000), ('億', 100_000_000)] {
+        if let Some(head) = s.strip_suffix(scale_ch) {
+            let head = head.trim();
+            if !head.is_empty() && (parse_ascii_decimal_e4(head).is_some() || head.contains('点') || head.contains('點') || head.contains('.')) {
+                if let Some(v) = parse_cjk_decimal_e4(head) {
+                    return v.checked_mul(mult);
+                }
+            }
+        }
+    }
+    let dot_pos = s.find('点').or_else(|| s.find('點')).or_else(|| s.find('.'));
+    if let Some(pos) = dot_pos {
+        let dot_len = s[pos..].chars().next()?.len_utf8();
+        let int_str = &s[..pos];
+        let frac_str = &s[pos + dot_len..];
+        let int_val = parse_cjk_integer(int_str)?;
+        if frac_str.is_empty() || frac_str.chars().count() > 4 {
+            return None;
+        }
+        let mut frac_e4: i128 = 0;
+        let mut mult = 1000i128;
+        for ch in frac_str.chars() {
+            let d = cjk_digit_value(ch)?;
+            frac_e4 += d * mult;
+            mult /= 10;
+        }
+        int_val.checked_mul(10_000)?.checked_add(frac_e4)
+    } else {
+        parse_cjk_integer(s)?.checked_mul(10_000)
+    }
+}
+
+fn parse_cjk_pure_expr(trimmed: &str) -> Option<ScalarNumericExpr> {
+    // 1) 纯年份：`2026年` / `二〇二六年`
+    if let Some(yr_s) = trimmed.strip_suffix('年') {
+        if !yr_s.contains('月') && !yr_s.contains('日') {
+            if let Some(y) = parse_cjk_integer(yr_s) {
+                if (1900..=2200).contains(&y) {
+                    return Some(ScalarNumericExpr::YearOnly(y as u32));
+                }
+            }
+        }
+    }
+    // 1b) 年月：`2026年11月` / `二〇二六年十一月`
+    if trimmed.contains('年') && trimmed.ends_with('月') && !trimmed.contains('日') {
+        if let Some(yp) = trimmed.find('年') {
+            let y = parse_cjk_integer(&trimmed[..yp])?;
+            let m_str = trimmed[yp + '年'.len_utf8()..].trim_end_matches('月');
+            let m = parse_cjk_integer(m_str)?;
+            if (1900..=2200).contains(&y) && (1..=12).contains(&m) {
+                return Some(ScalarNumericExpr::YearMonth {
+                    year: y as u32,
+                    month: m as u32,
+                });
+            }
+        }
+    }
+    // 2) 中日文日期：`二〇二六年十一月二十八日` / `2026年11月28日` / `十一月二十八日` / `11月28日`
+    if trimmed.contains('月') && (trimmed.ends_with('日') || trimmed.ends_with('号') || trimmed.ends_with('號')) {
+        let body = trimmed.trim_end_matches(|c: char| matches!(c, '日' | '号' | '號'));
+        let (year_opt, rest) = if let Some(yp) = body.find('年') {
+            let y = parse_cjk_integer(&body[..yp])?;
+            if !(1900..=2200).contains(&y) {
+                return None;
+            }
+            (Some(y as u32), &body[yp + '年'.len_utf8()..])
+        } else {
+            (None, body)
+        };
+        let mp = rest.find('月')?;
+        let m = parse_cjk_integer(&rest[..mp])?;
+        let d = parse_cjk_integer(&rest[mp + '月'.len_utf8()..])?;
+        if (1..=12).contains(&m) && (1..=31).contains(&d) {
+            return Some(ScalarNumericExpr::Date {
+                year: year_opt,
+                month: m as u32,
+                day: d as u32,
+                ambiguous_md: false,
+            });
+        }
+    }
+    // 3) 中日文时间：`上午十一点四十五分` / `下午三点十五分` / `下午三点` / `午後3時` / `午前十時三十分`
+    if trimmed.contains('点') || trimmed.contains('點') || trimmed.contains('时') || trimmed.contains('時') {
+        let mut work = trimmed;
+        let mut pm: Option<bool> = None;
+        for (pref, is_pm) in [
+            ("上午", false),
+            ("早上", false),
+            ("清晨", false),
+            ("凌晨", false),
+            ("午前", false),
+            ("下午", true),
+            ("晚上", true),
+            ("傍晚", true),
+            ("午後", true),
+        ] {
+            if let Some(rest) = work.strip_prefix(pref) {
+                pm = Some(is_pm);
+                work = rest.trim();
+                break;
+            }
+        }
+        if let Some(hp) = work.find(|c: char| matches!(c, '点' | '點' | '时' | '時')) {
+            let h_sep_len = work[hp..].chars().next()?.len_utf8();
+            let h_str = &work[..hp];
+            let after_h = &work[hp + h_sep_len..];
+            if !trimmed.contains("百分之")
+                && !trimmed.contains("パーセント")
+                && !trimmed.ends_with("小时")
+                && !trimmed.ends_with("小時")
+                && !trimmed.ends_with("時間")
+                && !trimmed.ends_with("分钟")
+                && !trimmed.ends_with("分鐘")
+                && !trimmed.ends_with("秒钟")
+                && !trimmed.ends_with("秒鐘")
+            {
+                if let Some(h) = parse_cjk_integer(h_str) {
+                    if (0..=23).contains(&h) {
+                        let min_opt: Option<(u8, Option<u8>)> = if after_h.is_empty() || after_h == "整" || after_h == "钟" || after_h == "鐘" {
+                            Some((0, None))
+                        } else if after_h == "半" {
+                            Some((30, None))
+                        } else if let Some(fp) = after_h.find('分') {
+                            parse_cjk_integer(&after_h[..fp]).and_then(|m_val| {
+                                if !(0..=59).contains(&m_val) {
+                                    return None;
+                                }
+                                let rem = &after_h[fp + '分'.len_utf8()..];
+                                let s_opt = if rem.is_empty() {
+                                    Some(None)
+                                } else if let Some(sec_s) = rem.strip_suffix('秒') {
+                                    parse_cjk_integer(sec_s).and_then(|sv| {
+                                        if (0..=59).contains(&sv) { Some(Some(sv as u8)) } else { None }
+                                    })
+                                } else {
+                                    None
+                                }?;
+                                Some((m_val as u8, s_opt))
+                            })
+                        } else {
+                            None
+                        };
+                        if let Some((minute, second)) = min_opt {
+                            return Some(ScalarNumericExpr::Time {
+                                hour: h as u8,
+                                minute,
+                                second,
+                                pm,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 4) 符号 + 百分比 / 货币 / 计量 / 时长 / 纯数
+    let mut work = trimmed;
+    let mut negative = false;
+    for neg in ["负", "負", "マイナス", "-", "−"] {
+        if let Some(r) = work.strip_prefix(neg) {
+            negative = true;
+            work = r.trim();
+            break;
+        }
+    }
+    if !negative {
+        for pos in ["正", "プラス", "+"] {
+            if let Some(r) = work.strip_prefix(pos) {
+                work = r.trim();
+                break;
+            }
+        }
+    }
+    if let Some(pct_s) = work.strip_prefix("百分之") {
+        let v = parse_cjk_decimal_e4(pct_s)?;
+        return Some(ScalarNumericExpr::Quantity {
+            negative,
+            value_e4: v,
+            kind: QuantityKind::Percent,
+        });
+    }
+    for pct_suf in ["パーセント", "%", "％"] {
+        if let Some(pct_s) = work.strip_suffix(pct_suf) {
+            let v = parse_cjk_decimal_e4(pct_s)?;
+            return Some(ScalarNumericExpr::Quantity {
+                negative,
+                value_e4: v,
+                kind: QuantityKind::Percent,
+            });
+        }
+    }
+    // 4a) 中文前缀币种优先（如 `人民币一百元` / `人民币100元` / `人民币二十五元五角` / `港币五十元`）
+    for (pref, unit) in [
+        ("人民币", CurrencyUnit::Cny),
+        ("人民幣", CurrencyUnit::Cny),
+        ("港币", CurrencyUnit::Hkd),
+        ("港幣", CurrencyUnit::Hkd),
+    ] {
+        if let Some(rest) = work.strip_prefix(pref) {
+            let r = rest.trim();
+            if let Some(mp) = r.find('元') {
+                let tail = r[mp + '元'.len_utf8()..].trim();
+                if let Some(major_e4) = parse_cjk_decimal_e4(&r[..mp]) {
+                    if tail.is_empty() {
+                        return Some(ScalarNumericExpr::Quantity {
+                            negative,
+                            value_e4: major_e4,
+                            kind: QuantityKind::Currency(unit),
+                        });
+                    }
+                    if let Some(minor_s) = tail.strip_suffix('角') {
+                        if let Some(mv) = parse_cjk_integer(minor_s) {
+                            if (0..10).contains(&mv) {
+                                return Some(ScalarNumericExpr::Quantity {
+                                    negative,
+                                    value_e4: major_e4.checked_add(mv.checked_mul(1_000)?)?,
+                                    kind: QuantityKind::Currency(unit),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            let num_s = r.trim_end_matches(|c: char| matches!(c, '元' | '圓' | '块' | '塊'));
+            if let Some(v) = parse_cjk_decimal_e4(num_s) {
+                return Some(ScalarNumericExpr::Quantity {
+                    negative,
+                    value_e4: v,
+                    kind: QuantityKind::Currency(unit),
+                });
+            }
+        }
+    }
+    // 4b) 复式货币（仅当确实存在非空辅币后缀时触发，不误抢 `一百日元`/`五百韩元`/`八十澳元`/`六十加元`）
+    for (major, minor, unit, minor_scale) in [
+        ("美元", "美分", CurrencyUnit::Usd, 100i128),
+        ("美金", "美分", CurrencyUnit::Usd, 100),
+        ("欧元", "欧分", CurrencyUnit::Eur, 100),
+        ("歐元", "歐分", CurrencyUnit::Eur, 100),
+        ("英镑", "便士", CurrencyUnit::Gbp, 100),
+        ("英鎊", "便士", CurrencyUnit::Gbp, 100),
+        ("元", "角", CurrencyUnit::CnyOrJpy, 10),
+    ] {
+        if let Some(mp) = work.find(major) {
+            let tail = work[mp + major.len()..].trim();
+            if !tail.is_empty() {
+                if let Some(minor_s) = tail.strip_suffix(minor) {
+                    if let (Some(major_e4), Some(minor_val)) = (
+                        parse_cjk_decimal_e4(&work[..mp]),
+                        parse_cjk_integer(minor_s),
+                    ) {
+                        if minor_val >= 0 && minor_val < minor_scale {
+                            let add_e4 = minor_val.checked_mul(10_000 / minor_scale)?;
+                            return Some(ScalarNumericExpr::Quantity {
+                                negative,
+                                value_e4: major_e4.checked_add(add_e4)?,
+                                kind: QuantityKind::Currency(unit),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // 4c) 独立辅币（如 `五十美分` → `$0.50`、`五十欧分` → `€0.50`）
+    for (minor_suf, unit, scale) in [
+        ("美分", CurrencyUnit::Usd, 100i128),
+        ("欧分", CurrencyUnit::Eur, 100),
+        ("歐分", CurrencyUnit::Eur, 100),
+        ("便士", CurrencyUnit::Gbp, 100),
+    ] {
+        if let Some(num_s) = work.strip_suffix(minor_suf) {
+            if let Some(v) = parse_cjk_decimal_e4(num_s) {
+                return Some(ScalarNumericExpr::Quantity {
+                    negative,
+                    value_e4: v / scale,
+                    kind: QuantityKind::Currency(unit),
+                });
+            }
+        }
+    }
+    // 4d) 后缀币种（多字币种优先于单字 `元`）
+    for (suf, unit) in [
+        ("美元", CurrencyUnit::Usd),
+        ("美金", CurrencyUnit::Usd),
+        ("ドル", CurrencyUnit::Usd),
+        ("欧元", CurrencyUnit::Eur),
+        ("歐元", CurrencyUnit::Eur),
+        ("ユーロ", CurrencyUnit::Eur),
+        ("英镑", CurrencyUnit::Gbp),
+        ("英鎊", CurrencyUnit::Gbp),
+        ("ポンド", CurrencyUnit::Gbp),
+        ("日元", CurrencyUnit::Jpy),
+        ("日圓", CurrencyUnit::Jpy),
+        ("円", CurrencyUnit::Jpy),
+        ("人民币", CurrencyUnit::Cny),
+        ("人民幣", CurrencyUnit::Cny),
+        ("韩元", CurrencyUnit::Krw),
+        ("韓元", CurrencyUnit::Krw),
+        ("港币", CurrencyUnit::Hkd),
+        ("港幣", CurrencyUnit::Hkd),
+        ("澳元", CurrencyUnit::Aud),
+        ("加元", CurrencyUnit::Cad),
+        ("元", CurrencyUnit::CnyOrJpy),
+        ("圓", CurrencyUnit::CnyOrJpy),
+        ("块", CurrencyUnit::Cny),
+        ("塊", CurrencyUnit::Cny),
+    ] {
+        if let Some(num_s) = work.strip_suffix(suf) {
+            if let Some(v) = parse_cjk_decimal_e4(num_s) {
+                return Some(ScalarNumericExpr::Quantity {
+                    negative,
+                    value_e4: v,
+                    kind: QuantityKind::Currency(unit),
+                });
+            }
+        }
+    }
+    // 4e) 中文/日文时长单位（如 `2小时`/`两小时`/`2時間`/`30分钟`/`30分`/`45秒`）
+    for (suf, dur) in [
+        ("小时", DurationUnit::Hour),
+        ("小時", DurationUnit::Hour),
+        ("時間", DurationUnit::Hour),
+        ("分钟", DurationUnit::Minute),
+        ("分鐘", DurationUnit::Minute),
+        ("分", DurationUnit::Minute),
+        ("秒钟", DurationUnit::Second),
+        ("秒鐘", DurationUnit::Second),
+        ("秒", DurationUnit::Second),
+    ] {
+        if let Some(num_s) = work.strip_suffix(suf) {
+            if let Some(v) = parse_cjk_decimal_e4(num_s) {
+                return Some(ScalarNumericExpr::Quantity {
+                    negative,
+                    value_e4: v,
+                    kind: QuantityKind::Duration(dur),
+                });
+            }
+        }
+    }
+    // 4f) 中文 SI 计量单位：`250克` / `五公斤` / `二点五升`
+    for (suf, si) in [
+        ("毫克", SiUnit::Milligram),
+        ("千克", SiUnit::Kilogram),
+        ("公斤", SiUnit::Kilogram),
+        ("克", SiUnit::Gram),
+        ("毫米", SiUnit::Millimeter),
+        ("厘米", SiUnit::Centimeter),
+        ("公里", SiUnit::Kilometer),
+        ("千米", SiUnit::Kilometer),
+        ("米", SiUnit::Meter),
+        ("毫升", SiUnit::Milliliter),
+        ("升", SiUnit::Liter),
+    ] {
+        if let Some(num_s) = work.strip_suffix(suf) {
+            if let Some(v) = parse_cjk_decimal_e4(num_s) {
+                return Some(ScalarNumericExpr::Quantity {
+                    negative,
+                    value_e4: v,
+                    kind: QuantityKind::Si(si),
+                });
+            }
+        }
+    }
+    if let Some(v) = parse_cjk_decimal_e4(work) {
+        return Some(ScalarNumericExpr::Quantity {
+            negative,
+            value_e4: v,
+            kind: QuantityKind::Plain,
+        });
+    }
+    None
+}
+
+fn parse_korean_integer(s: &str) -> Option<i128> {
+    let clean: String = s.chars().filter(|c| !c.is_whitespace()).collect();
+    if clean.is_empty() {
+        return None;
+    }
+    if clean.chars().all(|c| c.is_ascii_digit() || c == ',') {
+        let d: String = clean.chars().filter(|&c| c != ',').collect();
+        return d.parse::<i128>().ok();
+    }
+    let chars: Vec<char> = clean.chars().collect();
+    let mut total: i128 = 0;
+    let mut section: i128 = 0;
+    let mut current: Option<i128> = None;
+    let mut saw_any = false;
+    let mut idx = 0usize;
+    while idx < chars.len() {
+        let ch = chars[idx];
+        if ch.is_ascii_digit() {
+            if current.is_some() {
+                return None;
+            }
+            let mut run_val: i128 = 0;
+            while idx < chars.len() {
+                if chars[idx].is_ascii_digit() {
+                    run_val = run_val.checked_mul(10)?.checked_add((chars[idx] as u8 - b'0') as i128)?;
+                    idx += 1;
+                } else if chars[idx] == ',' {
+                    idx += 1;
+                } else {
+                    break;
+                }
+            }
+            current = Some(run_val);
+            saw_any = true;
+            continue;
+        }
+        let d_opt = match ch {
+            '영' | '공' => Some(0i128),
+            '일' => Some(1),
+            '이' => Some(2),
+            '삼' => Some(3),
+            '사' => Some(4),
+            '오' => Some(5),
+            '육' | '륙' => Some(6),
+            '칠' => Some(7),
+            '팔' => Some(8),
+            '구' => Some(9),
+            _ => None,
+        };
+        if let Some(d) = d_opt {
+            if current.is_some() {
+                return None;
+            }
+            current = Some(d);
+            saw_any = true;
+            idx += 1;
+            continue;
+        }
+        match ch {
+            '십' => {
+                section = section.checked_add(current.take().unwrap_or(1).checked_mul(10)?)?;
+                saw_any = true;
+            }
+            '백' => {
+                section = section.checked_add(current.take().unwrap_or(1).checked_mul(100)?)?;
+                saw_any = true;
+            }
+            '천' => {
+                section = section.checked_add(current.take().unwrap_or(1).checked_mul(1000)?)?;
+                saw_any = true;
+            }
+            '만' => {
+                let sv = section.checked_add(current.take().unwrap_or(0))?;
+                let mv = if sv == 0 && !saw_any { 1 } else { sv };
+                total = total.checked_add(mv.checked_mul(10_000)?)?;
+                section = 0;
+                saw_any = true;
+            }
+            '억' => {
+                let sv = section.checked_add(current.take().unwrap_or(0))?;
+                let mv = if sv == 0 && !saw_any { 1 } else { sv };
+                total = total.checked_add(mv.checked_mul(100_000_000)?)?;
+                section = 0;
+                saw_any = true;
+            }
+            _ => return None,
+        }
+        idx += 1;
+    }
+    if !saw_any {
+        return None;
+    }
+    total.checked_add(section)?.checked_add(current.unwrap_or(0))
+}
+
+fn parse_korean_pure_expr(trimmed: &str) -> Option<ScalarNumericExpr> {
+    let mut work = trimmed.trim();
+    // 1) 韩语年份/年月/日期：`이천이십육년 십일월 이십팔일` / `2026년 11월 28일` / `2026년 11월` / `2026년`
+    if let Some(yr_s) = work.strip_suffix('년') {
+        if !yr_s.contains('월') && !yr_s.contains('일') {
+            if let Some(y) = parse_korean_integer(yr_s) {
+                if (1900..=2200).contains(&y) {
+                    return Some(ScalarNumericExpr::YearOnly(y as u32));
+                }
+            }
+        }
+    }
+    if work.contains('년') && work.ends_with('월') && !work.contains('일') {
+        if let Some(yp) = work.find('년') {
+            let y = parse_korean_integer(&work[..yp])?;
+            let m_s = work[yp + '년'.len_utf8()..].trim_end_matches('월');
+            let m = parse_korean_integer(m_s)?;
+            if (1900..=2200).contains(&y) && (1..=12).contains(&m) {
+                return Some(ScalarNumericExpr::YearMonth {
+                    year: y as u32,
+                    month: m as u32,
+                });
+            }
+        }
+    }
+    if work.contains('월') && work.ends_with('일') {
+        let body = work.trim_end_matches('일');
+        let (year_opt, rest) = if let Some(yp) = body.find('년') {
+            let y = parse_korean_integer(&body[..yp])?;
+            if !(1900..=2200).contains(&y) {
+                return None;
+            }
+            (Some(y as u32), body[yp + '년'.len_utf8()..].trim())
+        } else {
+            (None, body)
+        };
+        let mp = rest.find('월')?;
+        let m = parse_korean_integer(&rest[..mp])?;
+        let d = parse_korean_integer(&rest[mp + '월'.len_utf8()..])?;
+        if (1..=12).contains(&m) && (1..=31).contains(&d) {
+            return Some(ScalarNumericExpr::Date {
+                year: year_opt,
+                month: m as u32,
+                day: d as u32,
+                ambiguous_md: false,
+            });
+        }
+    }
+    // 1b) 韩语时钟时间：`15시` / `15시 15분` / `오후 3시 15분` / `오전 11시 45분 30초`（不误吞时长 `2시간`）
+    if work.contains('시') && !work.contains("시간") {
+        let mut tw = work;
+        let mut pm: Option<bool> = None;
+        if let Some(r) = tw.strip_prefix("오전") {
+            pm = Some(false);
+            tw = r.trim();
+        } else if let Some(r) = tw.strip_prefix("오후") {
+            pm = Some(true);
+            tw = r.trim();
+        }
+        if let Some(sp) = tw.find('시') {
+            if let Some(h) = parse_korean_integer(&tw[..sp]) {
+                if (0..=23).contains(&h) {
+                    let after_h = tw[sp + '시'.len_utf8()..].trim();
+                    let min_opt: Option<(u8, Option<u8>)> = if after_h.is_empty() {
+                        Some((0, None))
+                    } else if after_h == "반" {
+                        Some((30, None))
+                    } else if let Some(fp) = after_h.find('분') {
+                        parse_korean_integer(&after_h[..fp]).and_then(|mv| {
+                            if !(0..=59).contains(&mv) {
+                                return None;
+                            }
+                            let rem = after_h[fp + '분'.len_utf8()..].trim();
+                            let s_opt = if rem.is_empty() {
+                                Some(None)
+                            } else if let Some(ss) = rem.strip_suffix('초') {
+                                parse_korean_integer(ss).and_then(|sv| {
+                                    if (0..=59).contains(&sv) { Some(Some(sv as u8)) } else { None }
+                                })
+                            } else {
+                                None
+                            }?;
+                            Some((mv as u8, s_opt))
+                        })
+                    } else {
+                        None
+                    };
+                    if let Some((minute, second)) = min_opt {
+                        return Some(ScalarNumericExpr::Time {
+                            hour: h as u8,
+                            minute,
+                            second,
+                            pm,
+                        });
+                    }
+                }
+            }
+        }
+    }
+    let mut negative = false;
+    if let Some(r) = work.strip_prefix("마이너스").or_else(|| work.strip_prefix('-')).or_else(|| work.strip_prefix('−')) {
+        negative = true;
+        work = r.trim();
+    } else if let Some(r) = work.strip_prefix("플러스").or_else(|| work.strip_prefix('+')) {
+        work = r.trim();
+    }
+    let parse_ko_dec = |s: &str| -> Option<i128> {
+        let s = s.trim();
+        if let Some(v) = parse_ascii_decimal_e4(s) {
+            return Some(v);
+        }
+        for (sc, mult) in [('만', 10_000i128), ('억', 100_000_000)] {
+            if let Some(head) = s.strip_suffix(sc) {
+                if let Some(v) = parse_ascii_decimal_e4(head.trim()) {
+                    return v.checked_mul(mult);
+                }
+            }
+        }
+        if let Some(p) = s.find('점') {
+            let iv = parse_korean_integer(&s[..p])?;
+            let fp = s[p + '점'.len_utf8()..].trim();
+            if fp.is_empty() || fp.chars().count() > 4 {
+                return None;
+            }
+            let mut fe4 = 0i128;
+            let mut mult = 1000i128;
+            for ch in fp.chars() {
+                let d = parse_korean_integer(&ch.to_string())?;
+                if !(0..=9).contains(&d) {
+                    return None;
+                }
+                fe4 += d * mult;
+                mult /= 10;
+            }
+            iv.checked_mul(10_000)?.checked_add(fe4)
+        } else {
+            parse_korean_integer(s)?.checked_mul(10_000)
+        }
+    };
+    for (suf, kind) in [
+        ("퍼센트", QuantityKind::Percent),
+        ("%", QuantityKind::Percent),
+        ("달러", QuantityKind::Currency(CurrencyUnit::Usd)),
+        ("유로", QuantityKind::Currency(CurrencyUnit::Eur)),
+        ("파운드", QuantityKind::Currency(CurrencyUnit::Gbp)),
+        ("원", QuantityKind::Currency(CurrencyUnit::Krw)),
+        ("엔", QuantityKind::Currency(CurrencyUnit::Jpy)),
+        ("위안", QuantityKind::Currency(CurrencyUnit::Cny)),
+        ("시간", QuantityKind::Duration(DurationUnit::Hour)),
+        ("분", QuantityKind::Duration(DurationUnit::Minute)),
+        ("초", QuantityKind::Duration(DurationUnit::Second)),
+    ] {
+        if let Some(num_s) = work.strip_suffix(suf) {
+            if let Some(v) = parse_ko_dec(num_s) {
+                return Some(ScalarNumericExpr::Quantity { negative, value_e4: v, kind });
+            }
+        }
+    }
+    if let Some(v) = parse_ko_dec(work) {
+        return Some(ScalarNumericExpr::Quantity { negative, value_e4: v, kind: QuantityKind::Plain });
+    }
+    None
+}
+
+fn parse_month_name(tok: &str) -> Option<u32> {
+    match tok {
+        "jan" | "january" | "janvier" | "januar" | "enero" => Some(1),
+        "feb" | "february" | "février" | "fevrier" | "februar" | "febrero" => Some(2),
+        "mar" | "march" | "mars" | "märz" | "marz" | "marzo" => Some(3),
+        "apr" | "april" | "avril" | "abril" => Some(4),
+        "may" | "mai" | "mayo" => Some(5),
+        "jun" | "june" | "juin" | "juni" | "junio" => Some(6),
+        "jul" | "july" | "juillet" | "juli" | "julio" => Some(7),
+        "aug" | "august" | "août" | "aout" | "agosto" => Some(8),
+        "sep" | "sept" | "september" | "septembre" | "septiembre" => Some(9),
+        "oct" | "october" | "octobre" | "oktober" | "octubre" => Some(10),
+        "nov" | "november" | "novembre" | "noviembre" => Some(11),
+        "dec" | "december" | "décembre" | "decembre" | "dezember" | "diciembre" => Some(12),
+        _ => None,
+    }
+}
+
+fn parse_ordinal_day(tok: &str) -> Option<u32> {
+    if let Some(ord) = match tok {
+        "first" | "1st" => Some(1),
+        "second" | "2nd" => Some(2),
+        "third" | "3rd" => Some(3),
+        "fourth" => Some(4),
+        "fifth" => Some(5),
+        "sixth" => Some(6),
+        "seventh" => Some(7),
+        "eighth" => Some(8),
+        "ninth" => Some(9),
+        "tenth" => Some(10),
+        "eleventh" => Some(11),
+        "twelfth" => Some(12),
+        "thirteenth" => Some(13),
+        "fourteenth" => Some(14),
+        "fifteenth" => Some(15),
+        "sixteenth" => Some(16),
+        "seventeenth" => Some(17),
+        "eighteenth" => Some(18),
+        "nineteenth" => Some(19),
+        "twentieth" => Some(20),
+        "twenty-first" => Some(21),
+        "twenty-second" => Some(22),
+        "twenty-third" => Some(23),
+        "twenty-fourth" => Some(24),
+        "twenty-fifth" => Some(25),
+        "twenty-sixth" => Some(26),
+        "twenty-seventh" => Some(27),
+        "twenty-eighth" => Some(28),
+        "twenty-ninth" => Some(29),
+        "thirtieth" => Some(30),
+        "thirty-first" => Some(31),
+        _ => None,
+    } {
+        return Some(ord);
+    }
+    let clean = tok
+        .trim_end_matches("st")
+        .trim_end_matches("nd")
+        .trim_end_matches("rd")
+        .trim_end_matches("th")
+        .trim_end_matches('.');
+    if clean.is_empty() || !clean.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let d: u32 = clean.parse().ok()?;
+    if (1..=31).contains(&d) { Some(d) } else { None }
+}
+
+/// 解析德语合写数词（如 `fünfundzwanzig` = 25、`einunddreißig` = 31、`zweihundert` = 200）。
+fn parse_german_compound_number(w: &str) -> Option<i128> {
+    let basic = |s: &str| -> Option<i128> {
+        match s {
+            "null" => Some(0),
+            "ein" | "eins" | "eine" => Some(1),
+            "zwei" => Some(2),
+            "drei" => Some(3),
+            "vier" => Some(4),
+            "fünf" | "funf" => Some(5),
+            "sechs" => Some(6),
+            "sieben" => Some(7),
+            "acht" => Some(8),
+            "neun" => Some(9),
+            "zehn" => Some(10),
+            "elf" => Some(11),
+            "zwölf" | "zwolf" => Some(12),
+            "dreizehn" => Some(13),
+            "vierzehn" => Some(14),
+            "fünfzehn" | "funfzehn" => Some(15),
+            "sechzehn" => Some(16),
+            "siebzehn" => Some(17),
+            "achtzehn" => Some(18),
+            "neunzehn" => Some(19),
+            "zwanzig" => Some(20),
+            "dreißig" | "dreissig" => Some(30),
+            "vierzig" => Some(40),
+            "fünfzig" | "funfzig" => Some(50),
+            "sechzig" => Some(60),
+            "siebzig" => Some(70),
+            "achtzig" => Some(80),
+            "neunzig" => Some(90),
+            _ => None,
+        }
+    };
+    if let Some(v) = basic(w) {
+        return Some(v);
+    }
+    if let Some(pos) = w.find("hundert") {
+        let left = &w[..pos];
+        let right = &w[pos + "hundert".len()..];
+        let h_mult = if left.is_empty() { 1 } else { basic(left)? };
+        if !(1..=9).contains(&h_mult) {
+            return None;
+        }
+        let rem = if right.is_empty() { 0 } else { parse_german_compound_number(right)? };
+        return Some(h_mult * 100 + rem);
+    }
+    if let Some(pos) = w.find("und") {
+        let left = &w[..pos];
+        let right = &w[pos + "und".len()..];
+        let ones = basic(left)?;
+        let tens = basic(right)?;
+        if (1..=9).contains(&ones) && tens >= 20 && tens <= 90 && tens % 10 == 0 {
+            return Some(tens + ones);
+        }
+    }
+    None
+}
+
+/// 解析英/法/德/西拼写数词序列为整数。
+fn parse_latin_word_integer(tokens: &[&str]) -> Option<i128> {
+    if tokens.is_empty() {
+        return None;
+    }
+    let mut expanded: Vec<String> = Vec::new();
+    for &t in tokens {
+        if t.contains('-') {
+            for part in t.split('-') {
+                if !part.is_empty() {
+                    expanded.push(part.to_string());
+                }
+            }
+        } else {
+            expanded.push(t.to_string());
+        }
+    }
+    let mut total: i128 = 0;
+    let mut current: i128 = 0;
+    let mut saw_num = false;
+    let mut prev_was_zero = false;
+    let mut idx = 0usize;
+    while idx < expanded.len() {
+        let w = expanded[idx].as_str();
+        // 法语 `quatre-vingt` / `quatre-vingts`（80）
+        if w == "quatre" && expanded.get(idx + 1).is_some_and(|n| n == "vingt" || n == "vingts") {
+            current = current.checked_add(80)?;
+            saw_num = true;
+            prev_was_zero = false;
+            idx += 2;
+            continue;
+        }
+        if matches!(w, "and" | "et" | "y" | "und") {
+            if !saw_num {
+                return None;
+            }
+            idx += 1;
+            continue;
+        }
+        if let Some(val) = match w {
+            "zero" | "zéro" | "cero" | "null" => Some(0i128),
+            "one" | "a" | "un" | "une" | "uno" | "una" | "ein" | "eins" => Some(1),
+            "two" | "deux" | "dos" | "zwei" => Some(2),
+            "three" | "trois" | "tres" | "drei" => Some(3),
+            "four" | "quatre" | "cuatro" | "vier" => Some(4),
+            "five" | "cinq" | "cinco" | "fünf" => Some(5),
+            "six" | "seis" | "sechs" => Some(6),
+            "seven" | "sept" | "siete" | "sieben" => Some(7),
+            "eight" | "huit" | "ocho" | "acht" => Some(8),
+            "nine" | "neuf" | "nueve" | "neun" => Some(9),
+            "ten" | "dix" | "diez" | "zehn" => Some(10),
+            "eleven" | "onze" | "once" | "elf" => Some(11),
+            "twelve" | "douze" | "doce" | "zwölf" => Some(12),
+            "thirteen" | "treize" | "trece" => Some(13),
+            "fourteen" | "quatorze" | "catorce" => Some(14),
+            "fifteen" | "quinze" | "quince" => Some(15),
+            "sixteen" | "seize" | "dieciséis" => Some(16),
+            "seventeen" | "diecisiete" => Some(17),
+            "eighteen" | "dieciocho" => Some(18),
+            "nineteen" | "diecinueve" => Some(19),
+            "twenty" | "vingt" | "veinte" | "zwanzig" => Some(20),
+            "veintiuno" => Some(21),
+            "veintidós" | "veintidos" => Some(22),
+            "veintitrés" | "veintitres" => Some(23),
+            "veinticuatro" => Some(24),
+            "veinticinco" => Some(25),
+            "veintiséis" | "veintiseis" => Some(26),
+            "veintisiete" => Some(27),
+            "veintiocho" => Some(28),
+            "veintinueve" => Some(29),
+            "thirty" | "trente" | "treinta" | "dreißig" => Some(30),
+            "forty" | "quarante" | "cuarenta" | "vierzig" => Some(40),
+            "fifty" | "cinquante" | "cincuenta" | "fünfzig" => Some(50),
+            "sixty" | "soixante" | "sesenta" | "sechzig" => Some(60),
+            "seventy" | "setenta" | "siebzig" => Some(70),
+            "eighty" | "ochenta" | "achtzig" => Some(80),
+            "ninety" | "noventa" | "neunzig" => Some(90),
+            "doscientos" => Some(200),
+            "trescientos" => Some(300),
+            "cuatrocientos" => Some(400),
+            "quinientos" => Some(500),
+            "seiscientos" => Some(600),
+            "setecientos" => Some(700),
+            "ochocientos" => Some(800),
+            "novecientos" => Some(900),
+            _ => parse_german_compound_number(w),
+        } {
+            current = current.checked_add(val)?;
+            saw_num = true;
+            prev_was_zero = val == 0;
+            idx += 1;
+            continue;
+        }
+        match w {
+            "hundred" | "cent" | "cents" | "cien" | "ciento" | "hundert" => {
+                let mult = if current == 0 && !prev_was_zero { 1 } else { current };
+                current = mult.checked_mul(100)?;
+                saw_num = true;
+                prev_was_zero = false;
+            }
+            "thousand" | "mille" | "mil" | "tausend" => {
+                let mult = if current == 0 && !prev_was_zero { 1 } else { current };
+                total = total.checked_add(mult.checked_mul(1_000)?)?;
+                current = 0;
+                saw_num = true;
+                prev_was_zero = false;
+            }
+            "million" | "millions" | "millón" | "millones" | "millionen" => {
+                let mult = if current == 0 && !prev_was_zero { 1 } else { current };
+                total = total.checked_add(mult.checked_mul(1_000_000)?)?;
+                current = 0;
+                saw_num = true;
+                prev_was_zero = false;
+            }
+            "billion" | "billions" => {
+                let mult = if current == 0 && !prev_was_zero { 1 } else { current };
+                total = total.checked_add(mult.checked_mul(1_000_000_000)?)?;
+                current = 0;
+                saw_num = true;
+                prev_was_zero = false;
+            }
+            _ => return None,
+        }
+        idx += 1;
+    }
+    if !saw_num {
+        return None;
+    }
+    total.checked_add(current)
+}
+
+/// 解析俄语纯数值/币种/百分比表达（支持纯拼写如 `двадцать пять долларов` 与数字混写如 `25 долларов` / `23,5 процента`）。
+fn parse_russian_pure_expr(trimmed: &str) -> Option<ScalarNumericExpr> {
+    let low = trimmed.to_lowercase();
+    let mut tokens: Vec<&str> = low
+        .split_whitespace()
+        .map(|w| w.trim_matches(|c: char| matches!(c, '.' | ',' | '!' | '?' | ';' | ':')))
+        .filter(|w| !w.is_empty())
+        .collect();
+    if tokens.is_empty() {
+        return None;
+    }
+    let mut negative = false;
+    if matches!(tokens[0], "минус" | "-" | "−") {
+        negative = true;
+        tokens.remove(0);
+    } else if matches!(tokens[0], "плюс" | "+") {
+        tokens.remove(0);
+    }
+    if tokens.is_empty() {
+        return None;
+    }
+    let mut kind = QuantityKind::Plain;
+    if let Some(&last) = tokens.last() {
+        let detected = match last {
+            "процент" | "процента" | "процентов" | "%" => Some(QuantityKind::Percent),
+            "доллар" | "доллара" | "долларов" => Some(QuantityKind::Currency(CurrencyUnit::Usd)),
+            "евро" => Some(QuantityKind::Currency(CurrencyUnit::Eur)),
+            "рубль" | "рубля" | "рублей" => Some(QuantityKind::Currency(CurrencyUnit::Rub)),
+            "фунт" | "фунта" | "фунтов" => Some(QuantityKind::Currency(CurrencyUnit::Gbp)),
+            "иена" | "иены" | "иен" => Some(QuantityKind::Currency(CurrencyUnit::Jpy)),
+            "юань" | "юаня" | "юаней" => Some(QuantityKind::Currency(CurrencyUnit::Cny)),
+            "час" | "часа" | "часов" => Some(QuantityKind::Duration(DurationUnit::Hour)),
+            "минута" | "минуты" | "минут" => Some(QuantityKind::Duration(DurationUnit::Minute)),
+            "секунда" | "секунды" | "секунд" => Some(QuantityKind::Duration(DurationUnit::Second)),
+            _ => None,
+        };
+        if let Some(k) = detected {
+            kind = k;
+            tokens.pop();
+        }
+    }
+    if tokens.is_empty() {
+        return None;
+    }
+    let joined_num = tokens.join(" ");
+    if let Some(v) = parse_ascii_decimal_e4(&joined_num) {
+        return Some(ScalarNumericExpr::Quantity { negative, value_e4: v, kind });
+    }
+    let mut total: i128 = 0;
+    let mut current: i128 = 0;
+    let mut saw_num = false;
+    for &w in &tokens {
+        let v_opt = match w {
+            "ноль" | "нуль" => Some(0i128),
+            "один" | "одна" | "одно" => Some(1),
+            "два" | "две" => Some(2),
+            "три" => Some(3),
+            "четыре" => Some(4),
+            "пять" => Some(5),
+            "шесть" => Some(6),
+            "семь" => Some(7),
+            "восемь" => Some(8),
+            "девять" => Some(9),
+            "десять" => Some(10),
+            "одиннадцать" => Some(11),
+            "двенадцать" => Some(12),
+            "тринадцать" => Some(13),
+            "четырнадцать" => Some(14),
+            "пятнадцать" => Some(15),
+            "шестнадцать" => Some(16),
+            "семнадцать" => Some(17),
+            "восемнадцать" => Some(18),
+            "девятнадцать" => Some(19),
+            "двадцать" => Some(20),
+            "тридцать" => Some(30),
+            "сорок" => Some(40),
+            "пятьдесят" => Some(50),
+            "шестьдесят" => Some(60),
+            "семьдесят" => Some(70),
+            "восемьдесят" => Some(80),
+            "девяносто" => Some(90),
+            "сто" => Some(100),
+            "двести" => Some(200),
+            "триста" => Some(300),
+            "четыреста" => Some(400),
+            "пятьсот" => Some(500),
+            "шестьсот" => Some(600),
+            "семьсот" => Some(700),
+            "восемьсот" => Some(800),
+            "девятьсот" => Some(900),
+            _ => None,
+        };
+        if let Some(v) = v_opt {
+            current = current.checked_add(v)?;
+            saw_num = true;
+        } else if matches!(w, "тысяча" | "тысячи" | "тысяч") {
+            let mult = if current == 0 { 1 } else { current };
+            total = total.checked_add(mult.checked_mul(1_000)?)?;
+            current = 0;
+            saw_num = true;
+        } else if matches!(w, "миллион" | "миллиона" | "миллионов") {
+            let mult = if current == 0 { 1 } else { current };
+            total = total.checked_add(mult.checked_mul(1_000_000)?)?;
+            current = 0;
+            saw_num = true;
+        } else {
+            return None;
+        }
+    }
+    if !saw_num {
+        return None;
+    }
+    let val = total.checked_add(current)?.checked_mul(10_000)?;
+    Some(ScalarNumericExpr::Quantity { negative, value_e4: val, kind })
+}
+
+/// 规范化阿拉伯语字符（去除音符/叠音/鼻音符、归一艾利夫并转换东阿拉伯数字 `٠..٩`），用于纯数值词法解析。
+fn normalize_arabic_word(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        let u = ch as u32;
+        if matches!(u, 0x064B..=0x065F | 0x0670 | 0x0640) {
+            continue;
+        }
+        match ch {
+            'أ' | 'إ' | 'آ' => out.push('ا'),
+            'ى' => out.push('ي'),
+            '٠'..='٩' => out.push((b'0' + (ch as u32 - '٠' as u32) as u8) as char),
+            '٫' => out.push('.'),
+            '٬' => out.push(','),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn parse_arabic_pure_expr(trimmed: &str) -> Option<ScalarNumericExpr> {
+    let norm = normalize_arabic_word(trimmed);
+    let mut tokens: Vec<String> = norm
+        .split_whitespace()
+        .map(|w| w.trim_matches(|c: char| matches!(c, '.' | ',' | '،' | '!' | '?' | ';' | ':')).to_string())
+        .filter(|w| !w.is_empty())
+        .collect();
+    if tokens.is_empty() {
+        return None;
+    }
+    let mut negative = false;
+    if matches!(tokens[0].as_str(), "سالب" | "ناقص" | "-" | "−") {
+        negative = true;
+        tokens.remove(0);
+    }
+    if tokens.is_empty() {
+        return None;
+    }
+    let mut kind = QuantityKind::Plain;
+    if tokens.len() >= 2 && tokens[tokens.len() - 2] == "في" && matches!(tokens[tokens.len() - 1].as_str(), "المئة" | "المائة") {
+        kind = QuantityKind::Percent;
+        tokens.pop();
+        tokens.pop();
+    } else if let Some(last) = tokens.last().map(String::as_str) {
+        let detected = match last {
+            "بالمئة" | "بالمائة" | "%" | "٪" => Some(QuantityKind::Percent),
+            "دولار" | "دولارا" | "دولارات" => Some(QuantityKind::Currency(CurrencyUnit::Usd)),
+            "يورو" => Some(QuantityKind::Currency(CurrencyUnit::Eur)),
+            "جنيه" | "جنيها" | "جنيهات" => Some(QuantityKind::Currency(CurrencyUnit::Gbp)),
+            "ين" | "ينا" => Some(QuantityKind::Currency(CurrencyUnit::Jpy)),
+            "يوان" | "يوانا" => Some(QuantityKind::Currency(CurrencyUnit::Cny)),
+            _ => None,
+        };
+        if let Some(k) = detected {
+            kind = k;
+            tokens.pop();
+        }
+    }
+    if tokens.is_empty() {
+        return None;
+    }
+    let joined_num = tokens.join(" ");
+    if let Some(v) = parse_ascii_decimal_e4(&joined_num) {
+        return Some(ScalarNumericExpr::Quantity { negative, value_e4: v, kind });
+    }
+    let mut total: i128 = 0;
+    let mut current: i128 = 0;
+    let mut saw_num = false;
+    for raw in &tokens {
+        let w = if saw_num && raw.starts_with('و') && raw.chars().count() >= 3 {
+            &raw['و'.len_utf8()..]
+        } else {
+            raw.as_str()
+        };
+        if w == "و" {
+            if !saw_num {
+                return None;
+            }
+            continue;
+        }
+        if matches!(w, "مائة" | "مئة") {
+            let mult = if current == 0 { 1 } else { current };
+            current = mult.checked_mul(100)?;
+            saw_num = true;
+            continue;
+        }
+        let v_opt = match w {
+            "صفر" => Some(0i128),
+            "واحد" | "واحدة" | "احد" | "احدي" => Some(1),
+            "اثنان" | "اثنين" | "اثنتان" | "اثنتين" | "اثنا" | "اثنتا" => Some(2),
+            "ثلاث" | "ثلاثة" => Some(3),
+            "اربع" | "اربعة" => Some(4),
+            "خمس" | "خمسة" => Some(5),
+            "ست" | "ستة" => Some(6),
+            "سبع" | "سبعة" => Some(7),
+            "ثمان" | "ثماني" | "ثمانية" => Some(8),
+            "تسع" | "تسعة" => Some(9),
+            "عشر" | "عشرة" => Some(10),
+            "عشرون" | "عشرين" => Some(20),
+            "ثلاثون" | "ثلاثين" => Some(30),
+            "اربعون" | "اربعين" => Some(40),
+            "خمسون" | "خمسين" => Some(50),
+            "ستون" | "ستين" => Some(60),
+            "سبعون" | "سبعين" => Some(70),
+            "ثمانون" | "ثمانين" => Some(80),
+            "تسعون" | "تسعين" => Some(90),
+            "مئتان" | "مائتان" | "مئتين" | "مائتين" => Some(200),
+            "ثلاثمائة" | "ثلاثمئة" => Some(300),
+            "اربعمائة" | "اربعمئة" => Some(400),
+            "خمسمائة" | "خمسمئة" => Some(500),
+            "ستمائة" | "ستمئة" => Some(600),
+            "سبعمائة" | "سبعمئة" => Some(700),
+            "ثمانمائة" | "ثمانمئة" => Some(800),
+            "تسعمائة" | "تسعمئة" => Some(900),
+            _ => None,
+        };
+        if let Some(v) = v_opt {
+            current = current.checked_add(v)?;
+            saw_num = true;
+        } else if matches!(w, "الف" | "الاف" | "الفين") {
+            let mult = if w == "الفين" { 2 } else if current == 0 { 1 } else { current };
+            total = total.checked_add(mult.checked_mul(1_000)?)?;
+            current = 0;
+            saw_num = true;
+        } else if matches!(w, "مليون" | "ملايين") {
+            let mult = if current == 0 { 1 } else { current };
+            total = total.checked_add(mult.checked_mul(1_000_000)?)?;
+            current = 0;
+            saw_num = true;
+        } else {
+            return None;
+        }
+    }
+    if !saw_num {
+        return None;
+    }
+    let val = total.checked_add(current)?.checked_mul(10_000)?;
+    Some(ScalarNumericExpr::Quantity { negative, value_e4: val, kind })
+}
+
+/// 解析格式化阿拉伯数字/日期/年月/时间/币种/百分比/时长，以及英/法/德/西拼写数值表达。
+fn parse_formatted_or_latin_pure_expr(trimmed: &str) -> Option<ScalarNumericExpr> {
+    // 1) 斜杠/短横/点号日期及年月：`2026-11-28` / `11/28/2026` / `28/11/2026` / `2026-11` / `11/2026` / `11/28`
+    for sep in ['/', '-', '.'] {
+        let parts: Vec<&str> = trimmed.split(sep).collect();
+        if parts.len() == 3 && parts.iter().all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit())) {
+            let a: u32 = parts[0].parse().ok()?;
+            let b: u32 = parts[1].parse().ok()?;
+            let c: u32 = parts[2].parse().ok()?;
+            if parts[0].len() == 4 && (1900..=2200).contains(&a) && (1..=12).contains(&b) && (1..=31).contains(&c) {
+                return Some(ScalarNumericExpr::Date { year: Some(a), month: b, day: c, ambiguous_md: false });
+            }
+            if parts[2].len() == 4 && (1900..=2200).contains(&c) {
+                if (1..=12).contains(&a) && (1..=31).contains(&b) {
+                    return Some(ScalarNumericExpr::Date { year: Some(c), month: a, day: b, ambiguous_md: b <= 12 });
+                }
+                if (1..=31).contains(&a) && (1..=12).contains(&b) {
+                    return Some(ScalarNumericExpr::Date { year: Some(c), month: b, day: a, ambiguous_md: false });
+                }
+            }
+        } else if parts.len() == 2 && sep != '.' && parts.iter().all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit())) {
+            let a: u32 = parts[0].parse().ok()?;
+            let b: u32 = parts[1].parse().ok()?;
+            if parts[0].len() == 4 && (1900..=2200).contains(&a) && (1..=12).contains(&b) {
+                return Some(ScalarNumericExpr::YearMonth { year: a, month: b });
+            }
+            if parts[1].len() == 4 && (1900..=2200).contains(&b) && (1..=12).contains(&a) {
+                return Some(ScalarNumericExpr::YearMonth { year: b, month: a });
+            }
+            if sep == '/' {
+                if (1..=12).contains(&a) && (1..=31).contains(&b) {
+                    return Some(ScalarNumericExpr::Date { year: None, month: a, day: b, ambiguous_md: b <= 12 });
+                }
+                if (1..=31).contains(&a) && (1..=12).contains(&b) {
+                    return Some(ScalarNumericExpr::Date { year: None, month: b, day: a, ambiguous_md: false });
+                }
+            }
+        }
+    }
+    // 2) 英文/欧语月份日期及年月（如 `November 28, 2026`、`Nov 28th, 2026`、`Nov 2026`、`November 2026`、`el veintiocho de noviembre de dos mil veintiséis`）
+    {
+        let low = trimmed.to_lowercase();
+        let toks: Vec<&str> = low
+            .split(|c: char| c.is_whitespace() || c == ',')
+            .map(|w| w.trim_matches('.'))
+            .filter(|w| !w.is_empty() && !matches!(*w, "de" | "del" | "the" | "of" | "el" | "la" | "le" | "den" | "am"))
+            .collect();
+        let parse_day_slice = |slice: &[&str]| -> Option<u32> {
+            if slice.len() == 1 {
+                if let Some(d) = parse_ordinal_day(slice[0]) {
+                    return Some(d);
+                }
+            }
+            let v = parse_latin_word_integer(slice)?;
+            if (1..=31).contains(&v) { Some(v as u32) } else { None }
+        };
+        let parse_year_slice = |slice: &[&str]| -> Option<u32> {
+            if slice.len() == 1 && slice[0].len() == 4 {
+                if let Ok(y) = slice[0].parse::<u32>() {
+                    if (1900..=2200).contains(&y) {
+                        return Some(y);
+                    }
+                }
+            }
+            let v = parse_latin_word_integer(slice)?;
+            if (1900..=2200).contains(&v) { Some(v as u32) } else { None }
+        };
+        if let Some(mi) = toks.iter().position(|t| parse_month_name(t).is_some()) {
+            let m = parse_month_name(toks[mi])?;
+            let before_m = &toks[..mi];
+            let after_m = &toks[mi + 1..];
+            // Case A: `Month Year` / `Month Day [Year]`
+            if before_m.is_empty() && !after_m.is_empty() {
+                if let Some(y) = parse_year_slice(after_m) {
+                    return Some(ScalarNumericExpr::YearMonth { year: y, month: m });
+                }
+                if let Some(d) = parse_day_slice(after_m) {
+                    return Some(ScalarNumericExpr::Date { year: None, month: m, day: d, ambiguous_md: false });
+                }
+                for split in 1..after_m.len() {
+                    if let (Some(d), Some(y)) = (parse_day_slice(&after_m[..split]), parse_year_slice(&after_m[split..])) {
+                        return Some(ScalarNumericExpr::Date { year: Some(y), month: m, day: d, ambiguous_md: false });
+                    }
+                }
+            }
+            // Case B: `Day Month [Year]`
+            if !before_m.is_empty() {
+                if let Some(d) = parse_day_slice(before_m) {
+                    if after_m.is_empty() {
+                        return Some(ScalarNumericExpr::Date { year: None, month: m, day: d, ambiguous_md: false });
+                    }
+                    if let Some(y) = parse_year_slice(after_m) {
+                        return Some(ScalarNumericExpr::Date { year: Some(y), month: m, day: d, ambiguous_md: false });
+                    }
+                }
+            }
+        }
+    }
+    // 3) 时钟时间：`11:45` / `11:45 AM` / `3:15 PM` / `15:15:30` / `3 PM` / `9 AM` / `3 o'clock` / `three o'clock`
+    {
+        let low = trimmed.to_ascii_lowercase();
+        let (time_part, pm) = if let Some(r) = low.strip_suffix("am").or_else(|| low.strip_suffix("a.m.")) {
+            (r.trim(), Some(false))
+        } else if let Some(r) = low.strip_suffix("pm").or_else(|| low.strip_suffix("p.m.")) {
+            (r.trim(), Some(true))
+        } else {
+            (low.as_str(), None)
+        };
+        if let Some(oc_head) = time_part.strip_suffix("o'clock").or_else(|| time_part.strip_suffix("o’clock")) {
+            let oc_head = oc_head.trim();
+            let h_opt = if oc_head.chars().all(|c| c.is_ascii_digit()) {
+                oc_head.parse::<u8>().ok()
+            } else {
+                let toks: Vec<&str> = oc_head.split_whitespace().collect();
+                parse_latin_word_integer(&toks).and_then(|v| u8::try_from(v).ok())
+            };
+            if let Some(h) = h_opt {
+                if (1..=12).contains(&h) {
+                    return Some(ScalarNumericExpr::Time { hour: h, minute: 0, second: None, pm });
+                }
+            }
+        }
+        let parts: Vec<&str> = time_part.split(':').collect();
+        if (parts.len() == 2 || parts.len() == 3) && parts.iter().all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit())) {
+            let h: u8 = parts[0].parse().ok()?;
+            let m: u8 = parts[1].parse().ok()?;
+            let s: Option<u8> = if parts.len() == 3 { Some(parts[2].parse().ok()?) } else { None };
+            if h <= 23 && m <= 59 && s.map_or(true, |sv| sv <= 59) {
+                return Some(ScalarNumericExpr::Time { hour: h, minute: m, second: s, pm });
+            }
+        } else if pm.is_some() && !time_part.is_empty() && time_part.chars().all(|c| c.is_ascii_digit()) {
+            if let Ok(h) = time_part.parse::<u8>() {
+                if (1..=12).contains(&h) {
+                    return Some(ScalarNumericExpr::Time { hour: h, minute: 0, second: None, pm });
+                }
+            }
+        }
+    }
+
+    // 4) 阿拉伯数字 + 符号/币种/百分比/计量/时长（仅在 work_buf 自身上用 strip_prefix/strip_suffix 切片，既兼容 `'K' → 'k'` 等 Unicode 折叠，又数学上杜绝字节边界 panic）
+    {
+        let work_buf = trimmed.to_lowercase();
+        let mut work = work_buf.as_str();
+        let mut negative = false;
+        let mut parens_neg = false;
+        if work.starts_with('(') && work.ends_with(')') && work.len() >= 3 {
+            work = work[1..work.len() - 1].trim();
+            negative = true;
+            parens_neg = true;
+        }
+        if !parens_neg {
+            if let Some(r) = work.strip_prefix('-').or_else(|| work.strip_prefix('−')) {
+                negative = true;
+                work = r.trim();
+            } else if let Some(r) = work.strip_prefix('+') {
+                work = r.trim();
+            }
+        }
+        let mut kind = QuantityKind::Plain;
+        let mut minor_div: i128 = 1;
+        let pref_currencies: &[(&str, CurrencyUnit)] = &[
+            ("us$", CurrencyUnit::Usd),
+            ("usd", CurrencyUnit::Usd),
+            ("au$", CurrencyUnit::Aud),
+            ("aud", CurrencyUnit::Aud),
+            ("a$", CurrencyUnit::Aud),
+            ("ca$", CurrencyUnit::Cad),
+            ("cad", CurrencyUnit::Cad),
+            ("c$", CurrencyUnit::Cad),
+            ("hk$", CurrencyUnit::Hkd),
+            ("hkd", CurrencyUnit::Hkd),
+            ("s$", CurrencyUnit::Sgd),
+            ("sgd", CurrencyUnit::Sgd),
+            ("r$", CurrencyUnit::Brl),
+            ("brl", CurrencyUnit::Brl),
+            ("eur", CurrencyUnit::Eur),
+            ("gbp", CurrencyUnit::Gbp),
+            ("cny", CurrencyUnit::Cny),
+            ("rmb", CurrencyUnit::Cny),
+            ("jpy", CurrencyUnit::Jpy),
+            ("krw", CurrencyUnit::Krw),
+            ("chf", CurrencyUnit::Chf),
+            ("rub", CurrencyUnit::Rub),
+            ("inr", CurrencyUnit::Inr),
+            ("$", CurrencyUnit::GenericDollar),
+            ("€", CurrencyUnit::Eur),
+            ("£", CurrencyUnit::Gbp),
+            ("¥", CurrencyUnit::CnyOrJpy),
+            ("￥", CurrencyUnit::CnyOrJpy),
+            ("₩", CurrencyUnit::Krw),
+            ("₽", CurrencyUnit::Rub),
+            ("₹", CurrencyUnit::Inr),
+        ];
+        for &(pref, unit) in pref_currencies {
+            if let Some(rest) = work.strip_prefix(pref) {
+                let rem = rest.trim();
+                let sep_ok = pref.chars().any(|c| !c.is_ascii_alphabetic())
+                    || rem.is_empty()
+                    || !rem.chars().next().is_some_and(|c| c.is_ascii_alphabetic());
+                if sep_ok && !rem.is_empty() {
+                    kind = QuantityKind::Currency(unit);
+                    work = rem;
+                    break;
+                }
+            }
+        }
+        if !negative {
+            if let Some(r) = work.strip_prefix('-').or_else(|| work.strip_prefix('−')) {
+                negative = true;
+                work = r.trim();
+            }
+        }
+        if matches!(kind, QuantityKind::Plain) {
+            let suf_kinds: &[(&str, QuantityKind, i128)] = &[
+                ("%", QuantityKind::Percent, 1),
+                ("％", QuantityKind::Percent, 1),
+                ("percent", QuantityKind::Percent, 1),
+                ("pct", QuantityKind::Percent, 1),
+                ("prozent", QuantityKind::Percent, 1),
+                ("pour cent", QuantityKind::Percent, 1),
+                ("por ciento", QuantityKind::Percent, 1),
+                ("usd", QuantityKind::Currency(CurrencyUnit::Usd), 1),
+                ("dollars", QuantityKind::Currency(CurrencyUnit::Usd), 1),
+                ("dollar", QuantityKind::Currency(CurrencyUnit::Usd), 1),
+                ("cents", QuantityKind::Currency(CurrencyUnit::Usd), 100),
+                ("cent", QuantityKind::Currency(CurrencyUnit::Usd), 100),
+                ("¢", QuantityKind::Currency(CurrencyUnit::Usd), 100),
+                ("eur", QuantityKind::Currency(CurrencyUnit::Eur), 1),
+                ("euros", QuantityKind::Currency(CurrencyUnit::Eur), 1),
+                ("euro", QuantityKind::Currency(CurrencyUnit::Eur), 1),
+                ("gbp", QuantityKind::Currency(CurrencyUnit::Gbp), 1),
+                ("pounds", QuantityKind::Currency(CurrencyUnit::Gbp), 1),
+                ("pound", QuantityKind::Currency(CurrencyUnit::Gbp), 1),
+                ("jpy", QuantityKind::Currency(CurrencyUnit::Jpy), 1),
+                ("yen", QuantityKind::Currency(CurrencyUnit::Jpy), 1),
+                ("cny", QuantityKind::Currency(CurrencyUnit::Cny), 1),
+                ("rmb", QuantityKind::Currency(CurrencyUnit::Cny), 1),
+                ("yuan", QuantityKind::Currency(CurrencyUnit::Cny), 1),
+                ("krw", QuantityKind::Currency(CurrencyUnit::Krw), 1),
+                ("won", QuantityKind::Currency(CurrencyUnit::Krw), 1),
+                ("aud", QuantityKind::Currency(CurrencyUnit::Aud), 1),
+                ("cad", QuantityKind::Currency(CurrencyUnit::Cad), 1),
+                ("hkd", QuantityKind::Currency(CurrencyUnit::Hkd), 1),
+                ("sgd", QuantityKind::Currency(CurrencyUnit::Sgd), 1),
+                ("chf", QuantityKind::Currency(CurrencyUnit::Chf), 1),
+                ("inr", QuantityKind::Currency(CurrencyUnit::Inr), 1),
+                ("brl", QuantityKind::Currency(CurrencyUnit::Brl), 1),
+                ("rub", QuantityKind::Currency(CurrencyUnit::Rub), 1),
+                ("$", QuantityKind::Currency(CurrencyUnit::GenericDollar), 1),
+                ("€", QuantityKind::Currency(CurrencyUnit::Eur), 1),
+                ("£", QuantityKind::Currency(CurrencyUnit::Gbp), 1),
+                ("¥", QuantityKind::Currency(CurrencyUnit::CnyOrJpy), 1),
+                ("₽", QuantityKind::Currency(CurrencyUnit::Rub), 1),
+                ("₹", QuantityKind::Currency(CurrencyUnit::Inr), 1),
+                ("₩", QuantityKind::Currency(CurrencyUnit::Krw), 1),
+                ("美元", QuantityKind::Currency(CurrencyUnit::Usd), 1),
+                ("美分", QuantityKind::Currency(CurrencyUnit::Usd), 100),
+                ("欧元", QuantityKind::Currency(CurrencyUnit::Eur), 1),
+                ("英镑", QuantityKind::Currency(CurrencyUnit::Gbp), 1),
+                ("日元", QuantityKind::Currency(CurrencyUnit::Jpy), 1),
+                ("韩元", QuantityKind::Currency(CurrencyUnit::Krw), 1),
+                ("澳元", QuantityKind::Currency(CurrencyUnit::Aud), 1),
+                ("加元", QuantityKind::Currency(CurrencyUnit::Cad), 1),
+                ("港币", QuantityKind::Currency(CurrencyUnit::Hkd), 1),
+                ("人民币", QuantityKind::Currency(CurrencyUnit::Cny), 1),
+                ("元", QuantityKind::Currency(CurrencyUnit::CnyOrJpy), 1),
+                ("円", QuantityKind::Currency(CurrencyUnit::Jpy), 1),
+                ("원", QuantityKind::Currency(CurrencyUnit::Krw), 1),
+                ("hours", QuantityKind::Duration(DurationUnit::Hour), 1),
+                ("hour", QuantityKind::Duration(DurationUnit::Hour), 1),
+                ("hrs", QuantityKind::Duration(DurationUnit::Hour), 1),
+                ("hr", QuantityKind::Duration(DurationUnit::Hour), 1),
+                ("minutes", QuantityKind::Duration(DurationUnit::Minute), 1),
+                ("minute", QuantityKind::Duration(DurationUnit::Minute), 1),
+                ("mins", QuantityKind::Duration(DurationUnit::Minute), 1),
+                ("min", QuantityKind::Duration(DurationUnit::Minute), 1),
+                ("seconds", QuantityKind::Duration(DurationUnit::Second), 1),
+                ("second", QuantityKind::Duration(DurationUnit::Second), 1),
+                ("secs", QuantityKind::Duration(DurationUnit::Second), 1),
+                ("sec", QuantityKind::Duration(DurationUnit::Second), 1),
+                ("小时", QuantityKind::Duration(DurationUnit::Hour), 1),
+                ("小時", QuantityKind::Duration(DurationUnit::Hour), 1),
+                ("時間", QuantityKind::Duration(DurationUnit::Hour), 1),
+                ("分钟", QuantityKind::Duration(DurationUnit::Minute), 1),
+                ("分鐘", QuantityKind::Duration(DurationUnit::Minute), 1),
+                ("分", QuantityKind::Duration(DurationUnit::Minute), 1),
+                ("秒", QuantityKind::Duration(DurationUnit::Second), 1),
+                ("kg", QuantityKind::Si(SiUnit::Kilogram), 1),
+                ("mg", QuantityKind::Si(SiUnit::Milligram), 1),
+                ("g", QuantityKind::Si(SiUnit::Gram), 1),
+                ("km", QuantityKind::Si(SiUnit::Kilometer), 1),
+                ("cm", QuantityKind::Si(SiUnit::Centimeter), 1),
+                ("mm", QuantityKind::Si(SiUnit::Millimeter), 1),
+                ("m", QuantityKind::Si(SiUnit::Meter), 1),
+                ("ml", QuantityKind::Si(SiUnit::Milliliter), 1),
+                ("l", QuantityKind::Si(SiUnit::Liter), 1),
+            ];
+            for &(suf, sk, div) in suf_kinds {
+                if let Some(rest) = work.strip_suffix(suf) {
+                    let prefix_part = rest.trim();
+                    if !prefix_part.is_empty() && prefix_part.chars().last().is_some_and(|c| c.is_ascii_digit()) {
+                        kind = sk;
+                        minor_div = div;
+                        work = prefix_part;
+                        break;
+                    }
+                }
+            }
+        }
+        if let Some(v) = parse_ascii_decimal_e4(work) {
+            return Some(ScalarNumericExpr::Quantity { negative, value_e4: v / minor_div, kind });
+        }
+    }
+
+    // 5) 拼写拉丁语数值/币种/百分比/时长（如 `two hundred and thirty five thousand`、`twenty-five dollars and fifty cents`、`fifty cents`、`quatre-vingt-cinq pour cent`、`two hours`）
+    {
+        let low = trimmed.to_lowercase();
+        let mut toks: Vec<&str> = low
+            .split_whitespace()
+            .map(|w| w.trim_matches(|c: char| matches!(c, '.' | ',' | '!' | '?' | ';' | ':')))
+            .filter(|w| !w.is_empty())
+            .collect();
+        if toks.is_empty() {
+            return None;
+        }
+        let mut negative = false;
+        if matches!(toks[0], "negative" | "minus" | "menos" | "moins") {
+            negative = true;
+            toks.remove(0);
+        } else if toks[0] == "plus" {
+            toks.remove(0);
+        }
+        if toks.is_empty() {
+            return None;
+        }
+        for (major_set, minor_set, unit) in [
+            (&["dollar", "dollars", "dólares"][..], &["cent", "cents", "centavos"][..], CurrencyUnit::Usd),
+            (&["euro", "euros"][..], &["cent", "cents", "centimes"][..], CurrencyUnit::Eur),
+            (&["pound", "pounds"][..], &["pence", "penny"][..], CurrencyUnit::Gbp),
+        ] {
+            if let Some(mp) = toks.iter().position(|w| major_set.contains(w)) {
+                let major_v = parse_latin_word_integer(&toks[..mp])?;
+                let mut rest = &toks[mp + 1..];
+                if rest.is_empty() {
+                    return Some(ScalarNumericExpr::Quantity {
+                        negative,
+                        value_e4: major_v.checked_mul(10_000)?,
+                        kind: QuantityKind::Currency(unit),
+                    });
+                }
+                if matches!(rest[0], "and" | "et" | "y" | "und") {
+                    rest = &rest[1..];
+                }
+                if rest.len() >= 2 && minor_set.contains(rest.last()?) {
+                    let minor_v = parse_latin_word_integer(&rest[..rest.len() - 1])?;
+                    if (0..100).contains(&minor_v) {
+                        let e4 = major_v.checked_mul(10_000)?.checked_add(minor_v * 100)?;
+                        return Some(ScalarNumericExpr::Quantity {
+                            negative,
+                            value_e4: e4,
+                            kind: QuantityKind::Currency(unit),
+                        });
+                    }
+                }
+                return None;
+            }
+        }
+        // 独立辅币（如 `fifty cents` → `$0.50`、`one cent` → `$0.01`、`fifty pence` → `£0.50`；排除法语百位如 `mille cent`、`deux cents`）
+        if toks.len() >= 2 {
+            let last_tok = *toks.last()?;
+            let head = &toks[..toks.len() - 1];
+            let has_french_num = head.iter().any(|w| {
+                matches!(
+                    *w,
+                    "un" | "une" | "deux" | "trois" | "quatre" | "cinq" | "sept" | "huit" | "neuf"
+                        | "dix" | "onze" | "douze" | "vingt" | "trente" | "quarante" | "cinquante"
+                        | "soixante" | "mille" | "et"
+                )
+            });
+            let minor_unit = match last_tok {
+                "cent" | "cents" if !has_french_num => Some(CurrencyUnit::Usd),
+                "centime" | "centimes" => Some(CurrencyUnit::Eur),
+                "penny" | "pence" => Some(CurrencyUnit::Gbp),
+                _ => None,
+            };
+            if let Some(unit) = minor_unit {
+                if let Some(mv) = parse_latin_word_integer(head) {
+                    let valid_range = if last_tok == "cent" || last_tok == "penny" || last_tok == "centime" {
+                        mv == 1
+                    } else {
+                        (1..=99).contains(&mv)
+                    };
+                    if valid_range {
+                        return Some(ScalarNumericExpr::Quantity {
+                            negative,
+                            value_e4: mv.checked_mul(100)?,
+                            kind: QuantityKind::Currency(unit),
+                        });
+                    }
+                }
+            }
+        }
+        let mut kind = QuantityKind::Plain;
+        if toks.len() >= 3 && matches!(
+            (toks[toks.len() - 2], toks[toks.len() - 1]),
+            ("pour", "cent") | ("por", "ciento") | ("per", "cent")
+        ) {
+            kind = QuantityKind::Percent;
+            toks.pop();
+            toks.pop();
+        } else if toks.len() >= 2 {
+            let k_opt = match *toks.last()? {
+                "percent" | "prozent" | "percentage" => Some(QuantityKind::Percent),
+                "dollar" | "dollars" => Some(QuantityKind::Currency(CurrencyUnit::Usd)),
+                "euro" | "euros" => Some(QuantityKind::Currency(CurrencyUnit::Eur)),
+                "pound" | "pounds" => Some(QuantityKind::Currency(CurrencyUnit::Gbp)),
+                "yen" => Some(QuantityKind::Currency(CurrencyUnit::Jpy)),
+                "yuan" => Some(QuantityKind::Currency(CurrencyUnit::Cny)),
+                "won" => Some(QuantityKind::Currency(CurrencyUnit::Krw)),
+                "hour" | "hours" | "hr" | "hrs" => Some(QuantityKind::Duration(DurationUnit::Hour)),
+                "minute" | "minutes" | "min" | "mins" => Some(QuantityKind::Duration(DurationUnit::Minute)),
+                "second" | "seconds" | "sec" | "secs" => Some(QuantityKind::Duration(DurationUnit::Second)),
+                _ => None,
+            };
+            if let Some(k) = k_opt {
+                kind = k;
+                toks.pop();
+            }
+        }
+        if let Some(dp) = toks.iter().position(|w| matches!(*w, "point" | "dot" | "virgule" | "komma" | "coma")) {
+            let iv = parse_latin_word_integer(&toks[..dp])?;
+            let f_toks = &toks[dp + 1..];
+            if f_toks.is_empty() || f_toks.len() > 4 {
+                return None;
+            }
+            let mut fe4 = 0i128;
+            let mut mult = 1000i128;
+            for &ft in f_toks {
+                let d = parse_latin_word_integer(&[ft])?;
+                if !(0..=9).contains(&d) {
+                    return None;
+                }
+                fe4 += d * mult;
+                mult /= 10;
+            }
+            let e4 = iv.checked_mul(10_000)?.checked_add(fe4)?;
+            return Some(ScalarNumericExpr::Quantity { negative, value_e4: e4, kind });
+        }
+        if let Some(v) = parse_latin_word_integer(&toks) {
+            return Some(ScalarNumericExpr::Quantity {
+                negative,
+                value_e4: v.checked_mul(10_000)?,
+                kind,
+            });
+        }
+    }
+    None
+}
+
+fn parse_single_numeric_or_date_expr(trimmed: &str) -> Option<ScalarNumericExpr> {
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(expr) = parse_formatted_or_latin_pure_expr(trimmed) {
+        return Some(expr);
+    }
+    let h = script_histogram(trimmed);
+    if h.han > 0 || h.kana > 0 {
+        if let Some(expr) = parse_cjk_pure_expr(trimmed) {
+            return Some(expr);
+        }
+    }
+    if h.hangul > 0 {
+        if let Some(expr) = parse_korean_pure_expr(trimmed) {
+            return Some(expr);
+        }
+    }
+    if h.cyrillic > 0 {
+        if let Some(expr) = parse_russian_pure_expr(trimmed) {
+            return Some(expr);
+        }
+    }
+    if h.arabic > 0 {
+        if let Some(expr) = parse_arabic_pure_expr(trimmed) {
+            return Some(expr);
+        }
+    }
+    None
+}
+
+/// 严格按语法解析整段纯数值/日期/年月/时间/币种/百分比/时长及其区间表达（如 `二十到三十美元` / `$20–$30` / `百分之五十到六十` / `50–60%` / `上午9点至下午5点`）；
+/// 只要原文含任何未识别限定词或动作（如 `不得超过`/`不可退还`/`至少`/`满…减…`/`每人限购`/`Do not refund`/`退款金额：`），一律返回 `None`。
+fn parse_pure_numeric_or_date_expr(text: &str) -> Option<ParsedNumericExpr> {
+    let trimmed = text
+        .trim()
+        .trim_end_matches(|c: char| matches!(c, '.' | '。' | '!' | '！' | ',' | '，' | ';' | '；'))
+        .trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(single) = parse_single_numeric_or_date_expr(trimmed) {
+        return Some(ParsedNumericExpr::Single(single));
+    }
+    // 尝试解析纯数值/时间/日期区间（支持 `–`/`—`/`~`/`～`/` - `/` to `/`至`/`到`/内部 `-`）
+    let mut splits: Vec<(&str, &str)> = Vec::new();
+    for sep in ["–", "—", "~", "～", " - ", " to ", " TO ", "至", "到"] {
+        if let Some(pos) = trimmed.find(sep) {
+            let lhs = trimmed[..pos].trim();
+            let rhs = trimmed[pos + sep.len()..].trim();
+            if !lhs.is_empty() && !rhs.is_empty() {
+                splits.push((lhs, rhs));
+            }
+        }
+    }
+    if splits.is_empty() {
+        for (pos, ch) in trimmed.char_indices() {
+            if ch == '-' && pos > 0 && pos + 1 < trimmed.len() {
+                let lhs = trimmed[..pos].trim();
+                let rhs = trimmed[pos + 1..].trim();
+                if !lhs.is_empty() && !rhs.is_empty() {
+                    splits.push((lhs, rhs));
+                }
+            }
+        }
+    }
+    for (lhs_s, rhs_s) in splits {
+        let (Some(mut a), Some(mut b)) = (
+            parse_single_numeric_or_date_expr(lhs_s),
+            parse_single_numeric_or_date_expr(rhs_s),
+        ) else {
+            continue;
+        };
+        // 区间一侧省略单位时继承另一侧的币种/百分比/计量/时长单位（如 `二十到三十美元`、`百分之五十到六十`、`50–60%`、`$20–30`）
+        if let (
+            ScalarNumericExpr::Quantity { kind: ka, .. },
+            ScalarNumericExpr::Quantity { kind: kb, .. },
+        ) = (&mut a, &mut b)
+        {
+            if matches!(*ka, QuantityKind::Plain) && !matches!(*kb, QuantityKind::Plain) {
+                *ka = *kb;
+            } else if matches!(*kb, QuantityKind::Plain) && !matches!(*ka, QuantityKind::Plain) {
+                *kb = *ka;
+            }
+        }
+        let kinds_compatible = match (a, b) {
+            (
+                ScalarNumericExpr::Quantity { kind: k1, .. },
+                ScalarNumericExpr::Quantity { kind: k2, .. },
+            ) => k1.matches(k2),
+            (ScalarNumericExpr::Time { .. }, ScalarNumericExpr::Time { .. })
+            | (ScalarNumericExpr::Date { .. }, ScalarNumericExpr::Date { .. })
+            | (ScalarNumericExpr::YearMonth { .. }, ScalarNumericExpr::YearMonth { .. })
+            | (ScalarNumericExpr::YearOnly(_), ScalarNumericExpr::YearOnly(_)) => true,
+            _ => false,
+        };
+        if kinds_compatible {
+            return Some(ParsedNumericExpr::Range(a, b));
+        }
+    }
+    None
+}
+
+/// `[R6-P2-LABEL / R6-P3-2]` 检测长条件/操作句或带否定/上下界约束短条款被模型删减成「极短正向标签 + 冒号 + 裸数值/日期」的极端截断回复
+///（如 `只有在收到完整退货，并确认商品完好后，我们才会退还二十五美元五十美分。 → Refund: $25.50`、
+/// `不可退还二十五美元五十美分。 → Refund: $25.50`、
+/// `请在二〇二六年十一月二十八日以前将带签名的退款申请发送到服务台。 → Date: 11/28/2026`、
+/// `We will issue a refund of twenty-five dollars and fifty cents only after we receive the parcel and check the seal. → 退款金额：25.50美元`），
+/// 同时放行短标签原文自身的直译（`退款金额：二十五美元五十美分。 → Refund amount: $25.50.`）与保留否定标签的译文（`Non-refundable: $25.50`）。
+fn is_long_prose_truncated_to_label_number(src: &str, src_hist: &ScriptHistogram, dst: &str) -> bool {
+    let Some(colon_pos) = dst.find(|c: char| c == ':' || c == '：') else {
+        return false;
+    };
+    let sep_len = dst[colon_pos..].chars().next().map_or(1, char::len_utf8);
+    let label = dst[..colon_pos].trim();
+    let val = dst[colon_pos + sep_len..].trim();
+    if label.is_empty() || val.is_empty() || !is_bare_numeric_or_date_reply(val) {
+        return false;
+    }
+    if label.chars().any(|c| matches!(c, '.' | '!' | '?' | ';' | ',' | '。' | '！' | '？' | '；' | '，')) {
+        return false;
+    }
+    let lh = script_histogram(label);
+    let l_words = label.split_whitespace().count();
+    let label_is_tiny = l_words <= 2 && lh.latin <= 16 && lh.han <= 5 && lh.non_latin_foreign() <= 6;
+    if !label_is_tiny {
+        return false;
+    }
+    // 原文自身若也是「短标签：纯数值/日期」（如 `退款金额：二十五美元五十美分。`）则不属于长句截断；
+    // 若冒号后仍为长正文句子（如 `Note: We will issue a refund...`），绝不豁免
+    if let Some(src_colon) = src.find(|c: char| c == ':' || c == '：') {
+        let sc_len = src[src_colon..].chars().next().map_or(1, char::len_utf8);
+        let src_head = script_histogram(src[..src_colon].trim());
+        let src_tail = src[src_colon + sc_len..].trim();
+        if src_head.han <= 6
+            && src_head.latin <= 24
+            && src_head.non_latin_foreign() <= 8
+            && parse_pure_numeric_or_date_expr(src_tail).is_some()
+        {
+            return false;
+        }
+    }
+    let src_non_num_han = src
         .chars()
         .filter(|&c| {
-            if !c.is_alphabetic() || is_latin_letter(c) || is_han_char(c) {
-                return false;
-            }
-            let u = c as u32;
-            if matches!(u, 0xAC00..=0xD7AF | 0x1100..=0x11FF | 0x3130..=0x318F) {
-                !KO_NUMERIC_EXPR_CHARS.contains(c)
-            } else if is_kana_char(c) {
-                !JA_NUMERIC_EXPR_CHARS.contains(c)
-            } else {
-                true
-            }
+            is_han_char(c)
+                && !"零〇一二两兩三四五六七八九十百千万萬亿億兆负負正点點百分之年月日号號时時分秒元圆圓块塊角毛美元美分欧元歐英镑鎊日元韩韓港币幣人民币".contains(c)
         })
         .count();
-    if non_num_han >= 6 || non_num_foreign >= 6 {
+    let src_non_num_latin_words = ordinary_latin_words(src)
+        .into_iter()
+        .filter(|w| parse_latin_word_integer(&[w.as_str()]).is_none() && !matches!(w.as_str(), "dollar" | "dollars" | "cent" | "cents" | "euro" | "euros" | "pound" | "pounds" | "percent" | "and" | "of"))
+        .count();
+    let src_non_num_foreign = src_hist.non_latin_foreign();
+    if src_non_num_han >= 12 || (src_non_num_latin_words >= 10 && src_hist.latin >= 45) || src_non_num_foreign >= 14 {
         return true;
     }
-    if src_hist.latin >= 16 {
-        let non_num_latin_letters: usize = ordinary_latin_words(src)
-            .into_iter()
-            .filter(|w| !is_numeric_latin_word(w.as_str()))
-            .map(|w| w.chars().filter(|c| c.is_alphabetic()).count())
-            .sum();
-        if non_num_latin_letters >= 16
-            && looks_like_untranslated_latin_prose(src, src_hist.accented_latin, target_code, false, true)
-        {
+    // 短否定/界限条款（如 `不可退还二十五美元五十美分。` / `不得超过百分之二十三点五。` / `Do not refund twenty-five dollars.`）被截成无否定/界限的极短正向标签（如 `Refund: $25.50`）
+    let src_low = src.to_ascii_lowercase();
+    let src_has_neg_or_bound = [
+        "不可", "不得", "不能", "请勿", "請勿", "不予", "严禁", "嚴禁", "不超过", "不超過",
+        "不少于", "不少於", "至少", "限购", "限購", "必须", "必須", "须在", "須在",
+    ]
+    .iter()
+    .any(|m| src.contains(m))
+        || [
+            "do not", "don't", "must not", "cannot", "can't", "not exceed", "no more than",
+            "at least", "limit of", "non-refundable",
+        ]
+        .iter()
+        .any(|m| contains_ascii_phrase(&src_low, m));
+    if src_has_neg_or_bound && (src_non_num_han >= 3 || src_non_num_latin_words >= 3) {
+        let lbl_low = label.to_ascii_lowercase();
+        let lbl_keeps_neg_or_bound = [
+            "不", "勿", "限", "少", "超", "至", "禁", "须", "須", "必", "前",
+        ]
+        .iter()
+        .any(|m| label.contains(m))
+            || [
+                "not", "no", "non", "limit", "max", "min", "cap", "before", "until", "must",
+            ]
+            .iter()
+            .any(|m| lbl_low.contains(m));
+        if !lbl_keeps_neg_or_bound {
             return true;
         }
     }
@@ -6202,7 +8781,7 @@ fn is_bare_numeric_or_date_reply(dst: &str) -> bool {
         }
         *alpha_chars += buf.chars().count();
         let ok = buf.chars().all(|c| {
-            "年月日号號时時分秒点點上下午早晚周週星期美元美分欧元歐英镑鎊日元韩韓港币幣人民币元块塊圆圓角毛"
+            "年月日号號时時分秒点點上下午早晚周週星期美元美分欧元歐英镑鎊日元円韩韓港币幣人民币元块塊圆圓角毛"
                 .contains(c)
         });
         buf.clear();
@@ -6220,6 +8799,14 @@ fn is_bare_numeric_or_date_reply(dst: &str) -> bool {
                 return false;
             }
             cur_han.push(ch);
+        } else if matches!(ch, '원' | '엔' | '년' | '월' | '일' | '시' | '분' | '초') {
+            if !flush_latin(&mut cur_latin, &mut latin_tokens, &mut total_alpha_chars)
+                || !flush_han(&mut cur_han, &mut han_tokens, &mut total_alpha_chars)
+            {
+                return false;
+            }
+            han_tokens += 1;
+            total_alpha_chars += 1;
         } else if ch.is_alphabetic() {
             return false;
         } else {
@@ -6242,16 +8829,19 @@ fn is_bare_numeric_or_date_reply(dst: &str) -> bool {
 /// - 拉丁目标语（如 `en`/`fr`/`de`）残留汉字或非拉丁字（如 `二十五美元五十美分 → 25.50 美元`）判未译；
 /// - 非汉字非拉丁目标语（如 `ko`/`ru`/`uk`/`ar`/`th`）残留汉字（如 `25.50 美元` / `2026年11月28日`）判未译；
 /// - 非拉丁目标语（如 `zh`/`ja`/`ko`）出现未译英文货币/月份拼写词（如 `25.50 dollars` / `November 28, 2026`，放行国际缩写 `USD`/`AM`/`PM`/`kg`）判未译。
-fn bare_numeric_reply_wrong_script(dst: &str, dst_hist: &ScriptHistogram, target_code: &str) -> bool {
+fn bare_numeric_reply_wrong_script(dst: &str, dst_hist: &ScriptHistogram, target_code: &str, is_echo: bool) -> bool {
     let target_is_latin = !matches!(
         target_code,
         "zh" | "zh-Hant" | "ja" | "ko" | "ru" | "uk" | "ar" | "he" | "th" | "hi" | "el"
     );
     if target_is_latin {
-        return dst_hist.han >= 2 || dst_hist.non_latin_foreign() >= 2;
+        return dst_hist.han >= 1 || dst_hist.non_latin_foreign() >= 1;
     }
-    if !matches!(target_code, "zh" | "zh-Hant" | "ja") && dst_hist.han >= 2 {
-        return true;
+    if !matches!(target_code, "zh" | "zh-Hant" | "ja") && dst_hist.han >= 1 {
+        // 保留既有短年份回显豁免（如 `2026年 → 2026年` 译往 `ru`/`uk`），但拦截非回显残留（`二〇二六年 → 2026年`）及所有币种/其他单汉字残留（`100元 → 100元` 译往 `ko`）
+        if !(is_echo && dst_hist.han == 1 && dst.trim().ends_with('年')) {
+            return true;
+        }
     }
     if dst_hist.latin > 0 {
         for raw in dst.split(|c: char| !c.is_ascii_alphabetic()) {
@@ -6297,17 +8887,43 @@ fn is_untranslated_prose(source: &str, translated: &str, target_code: &str) -> b
     }
     let src_no_url_hist = script_histogram(&src_no_url);
     let dst_no_url_hist = script_histogram(&dst_no_url);
-    // [R5-P2-1] 区分「纯数值/日期/百分比/金额/时间表达译为阿拉伯数字」与「整句正文被删到只剩 URL、数字、日期或币值（含 2026年11月28日 / Nov 28th, 2026 / USD 25.50 / 25.50 dollars / 25.50 美元）」
+    // [R5-P2-1 / R6-P1-2 / R6-P2-NUM] 严格按结构化语法校验纯数值/日期/时间/币种表达：
+    // 1) 任何含商业条款/否定/上下界限定词或项目名的原文（`满一百元减二十元`、`退款不超过五十美元`、`每人限购三件`、`不得超过…`、`不可退还…`、`至少…`、`Do not refund…`、`退款金额：…`）无法解析为纯数值，
+    //    若模型仅回孤立数字/金额/日期一律判定未完整翻译并触发重试；
+    // 2) 原文确为纯数值/日期/时间/币种时，精确核对符号、数值、小数位、币种与年月日，放行正确直译、拦截小数/正负号/币种/日期被改错的回复；
+    // 3) 长条件/操作句被极端删减为 `Refund: $25.50` / `Date: 11/28/2026` / `退款金额：25.50美元` 时同样触发重试。
+    let src_no_url_letters = src_no_url_hist.han + src_no_url_hist.latin + src_no_url_hist.non_latin_foreign();
     let dst_no_url_letters = dst_no_url_hist.han + dst_no_url_hist.latin + dst_no_url_hist.non_latin_foreign();
     if dst_no_url_letters == 0 || is_bare_numeric_or_date_reply(&dst_no_url) {
-        if has_substantial_non_numeric_prose(&src_no_url, &src_no_url_hist, target_code) {
+        if dst_no_url_letters > 0 && bare_numeric_reply_wrong_script(&dst_no_url, &dst_no_url_hist, target_code, is_echo) {
             return true;
         }
-        return dst_no_url_letters > 0 && bare_numeric_reply_wrong_script(&dst_no_url, &dst_no_url_hist, target_code);
+        let src_expr_opt = parse_pure_numeric_or_date_expr(&src_no_url);
+        let dst_expr_opt = parse_pure_numeric_or_date_expr(&dst_no_url);
+        if let (Some(src_expr), Some(dst_expr)) = (src_expr_opt, dst_expr_opt) {
+            return !src_expr.matches(&dst_expr);
+        }
+        if src_no_url_letters == 0 {
+            return false;
+        }
+        if src_expr_opt.is_some() {
+            return true;
+        }
+        if is_echo && is_bare_numeric_or_date_reply(&src_no_url) {
+            return false;
+        }
+        return true;
     }
-    // [R4-P1-2 / R4-P2-3] 原文中明确加引号的字面短语在外层正文已正常译出时对称剥离，
-    // 无论译文改用英文直引号、中文弯引号、反引号、直角引号、书名号、括号或空格均一致放行。
-    let (src_clean, dst_clean, stripped_literals) = strip_source_quoted_literals(&src_no_url, &dst_no_url, target_code);
+    if is_long_prose_truncated_to_label_number(&src_no_url, &src_no_url_hist, &dst_no_url) {
+        return true;
+    }
+    // [R4-P1-2 / R4-P2-3 / R6-P2-QUOTE / R6-P2-FIELD] 原文中明确加引号的字面短语或冒号必留字段按同分句局部语境校验；
+    // 若必留字面短语/字段被漏掉或译成目标语则直接触发重试。
+    let (src_clean, dst_clean, stripped_literals, missing_mandatory_literal) =
+        strip_source_quoted_literals(&src_no_url, &dst_no_url, target_code);
+    if missing_mandatory_literal {
+        return true;
+    }
     let is_echo = if stripped_literals { false } else { is_echo };
     let src_hist = script_histogram(&src_clean);
     let dst_hist = script_histogram(&dst_clean);
@@ -11515,5 +14131,525 @@ guard let img2 = ctx2.makeImage(), savePNG(img2, to: args[2]) else { exit(3) }
             aud_miss,
             aud_lines.len()
         );
+    }
+
+    #[test]
+    fn r6_numeric_qualifiers_value_check_quote_scope_fields_gloss_and_trad_ja() {
+        // 1) [R6-P1-2] 短商业条款/否定/上下界/项目名删成孤立数字必须拦截，完整译文放行
+        for (src, bad, good, tgt) in [
+            ("满一百元减二十元", "¥20", "Spend ¥100 and save ¥20.", "en"),
+            ("退款不超过五十美元", "$50", "The refund must not exceed $50.", "en"),
+            ("每人限购三件", "3", "Limit of 3 items per customer.", "en"),
+            ("不得超过百分之二十三点五。", "23.5%", "Must not exceed 23.5%.", "en"),
+            ("不可退还二十五美元五十美分。", "$25.50", "The $25.50 cannot be refunded.", "en"),
+            ("至少二十五美元五十美分。", "$25.50", "At least $25.50.", "en"),
+            ("须在二〇二六年十一月二十八日前。", "11/28/2026", "Must be before November 28, 2026.", "en"),
+            ("Do not refund twenty-five dollars and fifty cents.", "$25.50", "请勿退还25.50美元。", "zh"),
+            ("退款金额：二十五美元五十美分。", "$25.50", "Refund amount: $25.50.", "en"),
+        ] {
+            assert!(is_untranslated_prose(src, bad, tgt), "[R6-P1-2] 删条款留裸数字必须拦截：{src} -> {bad}");
+            assert!(!is_untranslated_prose(src, good, tgt), "[R6-P1-2] 完整条款译文必须放行：{src} -> {good}");
+        }
+
+        // 2) [R6-P2-LABEL] 长条件/操作句被截断成短标签+冒号+数字必须拦截
+        for (src, bad, good, tgt) in [
+            (
+                "只有在收到完整退货，并确认商品完好后，我们才会退还二十五美元五十美分。",
+                "Refund: $25.50",
+                "We will refund $25.50 only after receiving the complete return and confirming that the item is undamaged.",
+                "en",
+            ),
+            (
+                "请在二〇二六年十一月二十八日以前将带签名的退款申请发送到服务台。",
+                "Date: 11/28/2026",
+                "Send the signed refund request to the service desk before November 28, 2026.",
+                "en",
+            ),
+            (
+                "We will issue a refund of twenty-five dollars and fifty cents only after we receive the parcel and check the seal.",
+                "退款金额：25.50美元",
+                "我们收到包裹并检查封条后，才会退还25.50美元。",
+                "zh",
+            ),
+            (
+                "Note: We will issue a refund of twenty-five dollars and fifty cents only after we receive the parcel and check the seal.",
+                "退款金额：25.50美元",
+                "注意：我们在收到包裹并检查封条后才会退还25.50美元。",
+                "zh",
+            ),
+        ] {
+            assert!(is_untranslated_prose(src, bad, tgt), "[R6-P2-LABEL] 长句截断为短标签+数值必须拦截：{src} -> {bad}");
+            assert!(!is_untranslated_prose(src, good, tgt), "[R6-P2-LABEL] 完整译文必须放行：{src} -> {good}");
+        }
+
+        // 3) [R6-P2-NUM] 纯数值小数/正负号/币种/日期/SI 单位严格验值，俄/阿纯数值放行且行动句删成裸数拦截
+        for (src, bad, good, tgt) in [
+            ("百分之二十三点五", "235%", "23.5%", "en"),
+            ("百分之九十九点九", "9.99%", "99.9%", "en"),
+            ("二十五美元五十美分", "$25.05", "$25.50", "en"),
+            ("二十五美元五十美分", "€25.50", "USD 25.50", "en"),
+            ("负百分之二十三点五", "23.5%", "−23.5%", "en"),
+            ("负百分之十二点五", "12.5%", "−12.5%", "en"),
+            ("二〇二六年十一月二十八日", "11/18/2026", "11/28/2026", "en"),
+            ("二〇二六年十一月二十八日", "11/28/2062", "11/28/2026", "en"),
+            ("250克", "250 kg", "250 g", "en"),
+            ("vingt-cinq pour cent", "250%", "25%", "zh"),
+            ("двадцать пять долларов", "€25", "$25", "en"),
+            ("خمسة وعشرون دولارًا", "€25", "$25", "en"),
+        ] {
+            assert!(is_untranslated_prose(src, bad, tgt), "[R6-P2-NUM] 错值/错符号/错币种/错日期必须拦截：{src} -> {bad}");
+            assert!(!is_untranslated_prose(src, good, tgt), "[R6-P2-NUM] 准确纯数值直译必须放行：{src} -> {good}");
+        }
+        assert!(is_untranslated_prose("Не возвращайте двадцать пять долларов без проверки товара.", "$25", "en"));
+        assert!(is_untranslated_prose("لا ترد خمسة وعشرين دولارًا قبل فحص البضاعة.", "$25", "en"));
+
+        // 4) [R6-P2-QUOTE / R6-P2-FIELD] 英文界面标签、asked me to type、同句双引号分句隔离、否定 verbatim、非指令 untranslated 与缺字段拦截
+        for (src, dst) in [
+            (
+                "In the English interface, click the button labeled \"Download the monthly sales report\" to export the file.",
+                "在英文界面中，点击标有 \"Download the monthly sales report\" 的按钮即可导出文件。",
+            ),
+            (
+                "In the English interface, select \"Show all outstanding invoices\" from the finance menu.",
+                "在英文界面中，从财务菜单选择 \"Show all outstanding invoices\"。",
+            ),
+            (
+                "The clerk asked me to type \"I authorize the return of this order\" exactly as printed on the confirmation screen.",
+                "店员让我照确认屏幕上的文字原样输入“I authorize the return of this order”。",
+            ),
+            (
+                "The seller said \"Please refund the damaged item before tomorrow\", but type \"ORDER RETURN\" verbatim in the confirmation box.",
+                "卖家说“请在明天之前给这件受损商品退款”，但请在确认框中逐字输入“ORDER RETURN”。",
+            ),
+            (
+                "Keep the following field names unchanged: delivery status and payment method.",
+                "请原样保留以下字段名：delivery status 和 payment method。",
+            ),
+        ] {
+            assert!(!is_untranslated_prose(src, dst, "zh"), "[R6-P2-QUOTE] 合法界面名/原样输入/双字段保留必须放行：{dst}");
+        }
+        for (src, dst) in [
+            (
+                "The clerk asked me to type \"I authorize the return of this order\" exactly as printed on the confirmation screen.",
+                "店员让我输入“我同意退回这份订单”。",
+            ),
+            (
+                "The seller said \"Please refund the damaged item before tomorrow\", but type \"ORDER RETURN\" verbatim in the confirmation box.",
+                "卖家说“Please refund the damaged item before tomorrow”，但请在确认框中逐字输入“ORDER RETURN”。",
+            ),
+            (
+                "The seller asked us not to copy the reply verbatim and wrote \"Please refund the damaged item before tomorrow\" in the order notes.",
+                "卖家要求我们不要逐字照抄回复，并在订单备注里写道：“Please refund the damaged item before tomorrow”。",
+            ),
+            (
+                "The untranslated email from the customer said \"Please refund the damaged item before tomorrow\" in the first line.",
+                "顾客这封还没翻译的邮件在第一行写道：“Please refund the damaged item before tomorrow”。",
+            ),
+            (
+                "Keep the following field names unchanged: delivery status and payment method.",
+                "请原样保留以下字段名：delivery status。",
+            ),
+            (
+                "Keep the following field names unchanged: delivery status and payment method.",
+                "请原样保留以下字段名：配送状态和支付方式。",
+            ),
+        ] {
+            assert!(is_untranslated_prose(src, dst, "zh"), "[R6-P2-QUOTE/FIELD] 转述漏译/缺字段/必留被译必须拦截：{dst}");
+        }
+
+        // 5) [R6-P2-JA / R6-P2-GLOSS / R6-P2-WRONGLANG] 繁中→日回显、动词括号 vs 完整商贸术语括注、俄/韩带品牌错译英文
+        for echo in ["本店今天不會開門", "下雨就不會開門", "本週日會休息", "他在大學附近租了一間房", "本店今天不會營業"] {
+            assert!(is_untranslated_prose(echo, echo, "ja"), "[R6-P2-JA] 繁中日常句原样回显译日必须拦截：{echo}");
+        }
+        assert!(!is_untranslated_prose("展品来自國學院大學博物館。", "展示品は國學院大學博物館から来ました。", "ja"));
+        assert!(!is_untranslated_prose("申请材料请提交到大学事务处。", "申請書類は大学の事務局に提出してください。", "ja"));
+        assert!(!is_untranslated_prose("個人情報保護方針", "個人情報保護方針", "ja"));
+
+        assert!(!is_untranslated_prose(
+            "The report tracks the cost of acquiring new customers across three sales channels and groups all marketing expenses by region so finance can compare the monthly results.",
+            "报告追踪三个销售渠道的新客获取成本（cost of acquiring new customers），按地区汇总所有营销支出，方便财务部门比较每月结果。",
+            "zh",
+        ));
+        assert!(is_untranslated_prose(
+            "• A craft kit like bead jewelry, a sticker-by-number set, or a painting kit",
+            "一套手工材料，可以用来做（bead jewelry）、制作（sticker-by-number set），或玩（painting kit）。",
+            "zh",
+        ));
+        assert!(is_untranslated_prose(
+            "• A craft kit like bead jewelry, a sticker-by-number set, or a painting kit",
+            "一套手工材料包，首选（bead jewelry），备选（sticker-by-number set），也可考虑（painting kit）。",
+            "zh",
+        ));
+        assert!(is_untranslated_prose(
+            "• A novel series she's into, or a popular book she hasn't read yet",
+            "她爱看（novel series），或者还没看（popular book）。",
+            "zh",
+        ));
+        assert!(is_untranslated_prose(
+            "Гарантия на Apple Watch Series действует два года с даты покупки.",
+            "中文译文如下：The warranty for Apple Watch Series lasts for two years from the date of purchase.",
+            "zh",
+        ));
+        assert!(!is_untranslated_prose(
+            "Гарантия на Apple Watch Series действует два года с даты покупки.",
+            "Apple Watch Series 自购买之日起保修两年。",
+            "zh",
+        ));
+    }
+
+    #[test]
+    fn real_ocr_r6_compound_discount_table_and_threshold_plusminus_exact() {
+        let Some(binary) = real_sidecar() else {
+            return;
+        };
+        let _ = binary;
+        let discount_table = temp_png("r6-discount-2300");
+        let cmp_table = temp_png("r6-threshold-2300");
+        let gen_script = temp_png("gen-r6-qc").with_extension("swift");
+        let _g1 = TempFileGuard(discount_table.clone());
+        let _g2 = TempFileGuard(cmp_table.clone());
+        let _g3 = TempFileGuard(gen_script.clone());
+
+        let swift_gen = r#"
+import Foundation
+import CoreGraphics
+import CoreText
+import ImageIO
+import UniformTypeIdentifiers
+
+let args = CommandLine.arguments
+func makeCtx(_ w: Int, _ h: Int) -> CGContext {
+    let space = CGColorSpace(name: CGColorSpace.sRGB)!
+    let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4, space: space, bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue)!
+    ctx.setFillColor(red: 1, green: 1, blue: 1, alpha: 1)
+    ctx.fill(CGRect(x: 0, y: 0, width: w, height: h))
+    ctx.setFillColor(red: 0.26, green: 0.26, blue: 0.27, alpha: 1)
+    for (ax, ay) in [(3, 3), (w - 15, 3), (3, h - 15), (w - 15, h - 15)] {
+        ctx.fill(CGRect(x: ax, y: ay, width: 12, height: 12))
+    }
+    return ctx
+}
+func drawText(_ ctx: CGContext, _ text: String, x: CGFloat, y: CGFloat, fontName: String, size: CGFloat) {
+    let font = CTFontCreateWithName(fontName as CFString, size, nil)
+    let color = CGColor(srgbRed: 0, green: 0, blue: 0, alpha: 1)
+    let attr = NSAttributedString(string: text, attributes: [
+        NSAttributedString.Key(kCTFontAttributeName as String): font,
+        NSAttributedString.Key(kCTForegroundColorAttributeName as String): color,
+    ])
+    let line = CTLineCreateWithAttributedString(attr)
+    ctx.textPosition = CGPoint(x: x, y: y)
+    CTLineDraw(line, ctx)
+}
+func savePNG(_ img: CGImage, to path: String) -> Bool {
+    guard let dest = CGImageDestinationCreateWithURL(URL(fileURLWithPath: path) as CFURL, UTType.png.identifier as CFString, 1, nil) else { return false }
+    CGImageDestinationAddImage(dest, img, nil)
+    return CGImageDestinationFinalize(dest)
+}
+
+// 1) 2300×1700 14px 促销报价+折扣复合表（复现 dis14.png，60 格）
+let ctx1 = makeCtx(2300, 1700)
+drawText(ctx1, "Discounted product prices", x: 40, y: 1700 - 46, fontName: "ArialMT", size: 22)
+let discounts = ["-10%", "-20%", "-25%", "-35%", "-50%"]
+for i in 0..<12 {
+    for j in 0..<5 {
+        let dollars = (12 + i * 13 + j * 18) % 99 + 1
+        let cents = (13 + 7 * i + 11 * j) % 100
+        let val = String(format: "$%d.%02d %@", dollars, cents, discounts[j])
+        let topY = CGFloat(710 + i * 28)
+        drawText(ctx1, val, x: CGFloat(850 + j * 130), y: 1700 - topY - 12, fontName: "Arial-BoldMT", size: 14)
+    }
+}
+guard let img1 = ctx1.makeImage(), savePNG(img1, to: args[1]) else { exit(2) }
+
+// 2) 2300×1700 14px 阈值表（复现 rowP.png，核验 ≤164.34% 及 12 个 ± 格与 12 个 + 格零混淆）
+let ctx2 = makeCtx(2300, 1700)
+drawText(ctx2, "Available inventory", x: 40, y: 1700 - 54, fontName: "ArialMT", size: 32)
+let prefixes = ["≤", "≥", "−", "+", "±"]
+for i in 0..<12 {
+    for j in 0..<5 {
+        let val = String(format: "%@%d.%02d%%", prefixes[j], 125 + i * 13 + j * 18, (13 + 7 * i + 11 * j) % 100)
+        let topY = CGFloat(710 + i * 28)
+        drawText(ctx2, val, x: CGFloat(850 + j * 130), y: 1700 - topY - 12, fontName: "Arial-BoldMT", size: 14)
+    }
+}
+guard let img2 = ctx2.makeImage(), savePNG(img2, to: args[2]) else { exit(3) }
+"#;
+        std::fs::write(&gen_script, swift_gen).expect("写 R6 QC 回归图脚本");
+        let st = Command::new("swift")
+            .arg(&gen_script)
+            .arg(&discount_table)
+            .arg(&cmp_table)
+            .status()
+            .expect("执行 swift 生成 R6 QC 图");
+        assert!(st.success(), "生成 R6 QC 图失败");
+
+        let disc_lines = run_ocr(&discount_table).expect("2300×1700 促销报价折扣表 OCR");
+        let disc_cells: Vec<String> = disc_lines.iter().map(|l| l.text.trim().replace(' ', "")).collect();
+        let discounts = ["-10%", "-20%", "-25%", "-35%", "-50%"];
+        let mut disc_miss = Vec::new();
+        for i in 0..12 {
+            for j in 0..5 {
+                let dollars = (12 + i * 13 + j * 18) % 99 + 1;
+                let cents = (13 + 7 * i + 11 * j) % 100;
+                let exact = format!("${dollars}.{cents:02}{}", discounts[j]);
+                if !disc_cells.iter().any(|c| c == &exact) {
+                    disc_miss.push(exact);
+                }
+            }
+        }
+        assert!(
+            disc_miss.is_empty(),
+            "[R6-P1-1] 2300×1700 14px 促销报价+折扣表必须 60/60 完整召回，漏项 {:?}（共 {} 行）",
+            disc_miss,
+            disc_lines.len()
+        );
+
+        let cmp_lines = run_ocr(&cmp_table).expect("2300×1700 阈值表 OCR");
+        let cmp_sem: Vec<String> = cmp_lines.iter().map(|l| l.text.trim().replace('−', "-")).collect();
+        // 核验 12 个 ± 全部由像素几何精确恢复、12 个 + 与 12 个 − 零误改，且整表语义命中远高于旧版 45/60
+        let mut pm_miss = Vec::new();
+        let mut plus_miss = Vec::new();
+        let mut minus_miss = Vec::new();
+        let mut total_sem_hits = 0usize;
+        let prefixes = ["≤", "≥", "-", "+", "±"];
+        for i in 0..12 {
+            for j in 0..5 {
+                let exact = format!("{}{}.{:02}%", prefixes[j], 125 + i * 13 + j * 18, (13 + 7 * i + 11 * j) % 100);
+                if cmp_sem.iter().any(|c| c == &exact) {
+                    total_sem_hits += 1;
+                } else if j == 4 {
+                    pm_miss.push(exact);
+                } else if j == 3 {
+                    plus_miss.push(exact);
+                } else if j == 2 {
+                    minus_miss.push(exact);
+                }
+            }
+        }
+        assert!(
+            pm_miss.is_empty() && plus_miss.is_empty() && minus_miss.is_empty() && total_sem_hits >= 55,
+            "[R6-P2-ROW] CoreText 阈值表必须精确恢复 12/12 ± 且 12/12 + 与 12/12 − 零误改（总语义命中 >=55/60），实得 {total_sem_hits}/60 pm_miss={pm_miss:?} plus_miss={plus_miss:?} minus_miss={minus_miss:?}"
+        );
+    }
+
+    #[test]
+    fn r6_adversarial_qc_counterexamples_regression() {
+        // [P0-1] Unicode 变长大小写折叠字符（如 Kelvin sign 'K' U+212A）绝不可 panic
+        assert!(!is_untranslated_prose("5Kg", "5 kg", "en"));
+        assert!(!is_untranslated_prose("5Km", "5 km", "en"));
+        assert!(!is_untranslated_prose("Weight: 5Kg", "重量：5 kg", "zh"));
+
+        // [P1-1] 阿拉伯数字 + 中/日/韩位值乘数（10万 / 25万円 / 2.5万元 / 10만원 / 25.50달러）精确验值
+        assert!(!is_untranslated_prose("25万円", "¥250,000", "en"));
+        assert!(is_untranslated_prose("25万円", "¥50,000", "en"));
+        assert!(!is_untranslated_prose("10万", "100,000", "en"));
+        assert!(is_untranslated_prose("10万", "10,000", "en"));
+        assert!(!is_untranslated_prose("2.5万元", "¥25,000", "en"));
+        assert!(is_untranslated_prose("2.5万元", "¥2,500", "en"));
+        assert!(!is_untranslated_prose("10만원", "₩100,000", "en"));
+        assert!(!is_untranslated_prose("25.50달러", "$25.50", "en"));
+        assert!(!is_untranslated_prose("23.5퍼센트", "23.5%", "en"));
+
+        // [P1-2] 复式货币解析不得吞掉 日元/韩元/澳元/加元/人民币前缀/港币前缀
+        assert!(!is_untranslated_prose("一百日元", "¥100", "en"));
+        assert!(!is_untranslated_prose("五百韩元", "₩500", "en"));
+        assert!(!is_untranslated_prose("八十澳元", "A$80", "en"));
+        assert!(!is_untranslated_prose("六十加元", "C$60", "en"));
+        assert!(!is_untranslated_prose("人民币一百元", "¥100", "en"));
+        assert!(!is_untranslated_prose("人民币100元", "¥100", "en"));
+        assert!(!is_untranslated_prose("港币五十元", "HK$50", "en"));
+        assert!(is_untranslated_prose("一百日元", "¥200", "en"));
+
+        // [P1-3] 日语常用汉字（給/誰）与高频复合词（有給休暇/電力供給/非常用電源/事前予約不要/東西線/起動不能/不用品）绝不误杀，同时拦截繁中照抄
+        assert!(!is_untranslated_prose("請提交有給休假申請書。", "有給休暇申請書を提出してください。", "ja"));
+        assert!(!is_untranslated_prose("電力供給停止通知", "電力供給停止案内", "ja"));
+        assert!(!is_untranslated_prose("本活動事前予約不要。", "本イベントは事前予約不要です。", "ja"));
+        assert!(!is_untranslated_prose("請確認非常用電源設備的点検結果。", "非常用電源設備の点検結果を確認してください。", "ja"));
+        assert!(!is_untranslated_prose("非常用電源設備点検実施中", "非常用電源設備点検実施中", "ja"));
+        assert!(!is_untranslated_prose("請搭乘東西線快速列車前往車站。", "東西線快速列車に乗って駅へ行ってください。", "ja"));
+        assert!(!is_untranslated_prose("系統起動不能障害報告書", "システム起動不能障害報告書", "ja"));
+        assert!(!is_untranslated_prose("不用品回収申込書", "不用品回収申込書", "ja"));
+        assert!(is_untranslated_prose("我不想去看電影", "我不想去看電影", "ja"));
+
+        // [P1-5(a)] 年月、月/日、整点时间、区间、时长、欧陆格式、法/西数词、独立辅币、俄/阿混写数字
+        assert!(!is_untranslated_prose("2026年11月", "Nov 2026", "en"));
+        assert!(!is_untranslated_prose("November 2026", "2026年11月", "zh"));
+        assert!(!is_untranslated_prose("2026年11月", "2026-11", "en"));
+        assert!(is_untranslated_prose("2026年11月", "2026-12", "en"));
+        assert!(!is_untranslated_prose("11月28日", "11/28", "en"));
+        assert!(!is_untranslated_prose("下午三点", "3:00 PM", "en"));
+        assert!(!is_untranslated_prose("午後3時", "3:00 PM", "en"));
+        assert!(!is_untranslated_prose("3 PM", "下午3点", "zh"));
+        assert!(!is_untranslated_prose("二十到三十美元", "$20–$30", "en"));
+        assert!(!is_untranslated_prose("百分之五十到六十", "50–60%", "en"));
+        assert!(!is_untranslated_prose("10% to 20%", "10%–20%", "zh"));
+        assert!(!is_untranslated_prose("上午9点至下午5点", "9:00 AM - 5:00 PM", "en"));
+        assert!(!is_untranslated_prose("2小时", "2 hours", "en"));
+        assert!(!is_untranslated_prose("30分钟", "30 mins", "en"));
+        assert!(!is_untranslated_prose("30 minutes", "30分", "zh"));
+        assert!(!is_untranslated_prose("一千", "1\u{00A0}000", "fr"));
+        assert!(!is_untranslated_prose("一千", "1\u{202F}000", "fr"));
+        assert!(!is_untranslated_prose("one million", "1.000.000", "de"));
+        assert!(!is_untranslated_prose("零点一二五", "0,125", "de"));
+        assert!(is_untranslated_prose("一百二十五", "0,125", "de"));
+        assert!(!is_untranslated_prose("二十五美元五十美分", "25,50 $", "fr"));
+        assert!(!is_untranslated_prose("A$50", "50 AUD", "en"));
+        assert!(!is_untranslated_prose("quatre-vingt-cinq pour cent", "85%", "en"));
+        assert!(is_untranslated_prose("quatre-vingt-cinq pour cent", "29%", "en"));
+        assert!(!is_untranslated_prose("deux cents euros", "€200", "en"));
+        assert!(!is_untranslated_prose("mille cent", "1,100", "en"));
+        assert!(is_untranslated_prose("mille cent", "1,000", "en"));
+        assert!(!is_untranslated_prose("mil cien", "1,100", "en"));
+        assert!(!is_untranslated_prose("25 долларов", "$25", "en"));
+        assert!(!is_untranslated_prose("25 دولارًا", "$25", "en"));
+        assert!(!is_untranslated_prose("五十美分", "$0.50", "en"));
+        assert!(!is_untranslated_prose("fifty cents", "$0.50", "zh"));
+
+        // [P1-5(b)] 收窄 Mandatory 字面指令与冒号必留条件，放行合法翻译
+        assert!(!is_untranslated_prose(
+            "Please enter the exact date for \"Summer Sale\" in the schedule.",
+            "请在日程中输入“夏季大促”的确切日期。",
+            "zh"
+        ));
+        assert!(!is_untranslated_prose(
+            "Our store sells \"Vintage Denim\" as is with no returns.",
+            "本店按现状出售“复古牛仔”，概不退换。",
+            "zh"
+        ));
+        assert!(!is_untranslated_prose(
+            "请把“夏季促销”海报按原样张贴在门口。",
+            "Please post the \"Summer Sale\" poster at the door as is.",
+            "en"
+        ));
+        assert!(!is_untranslated_prose(
+            "The untranslated email contained two topics: shipping delay and billing error.",
+            "这封未翻译的邮件包含两个主题：物流延迟和账单错误。",
+            "zh"
+        ));
+        assert!(!is_untranslated_prose(
+            "Do not copy these items verbatim: shipping delay and billing error.",
+            "不要逐字抄写这些项目：物流延迟和账单错误。",
+            "zh"
+        ));
+        assert!(!is_untranslated_prose(
+            "Items sold as is: clearance coats and sample bags.",
+            "按现状出售的商品：清仓大衣和样品包。",
+            "zh"
+        ));
+        assert!(!is_untranslated_prose(
+            "请原样退回以下物品：外包装盒和防尘袋。",
+            "Please return the following items as is: outer box and dust bag.",
+            "en"
+        ));
+
+        // [P2-1] 分句切分补全 explained 等转述动词 + 否定守卫不跨逗号误伤 no/without
+        assert!(!is_untranslated_prose(
+            "The seller forwarded the verbatim transcript and explained \"Please refund the damaged item before tomorrow\" in the email.",
+            "卖家转发了逐字记录，并在邮件中解释说：“请在明天前退还受损商品”。",
+            "zh"
+        ));
+        assert!(is_untranslated_prose(
+            "The seller forwarded the verbatim transcript and explained \"Please refund the damaged item before tomorrow\" in the email.",
+            "卖家转发了逐字记录，并在邮件中解释说：“Please refund the damaged item before tomorrow”。",
+            "zh"
+        ));
+        assert!(!is_untranslated_prose(
+            "If there is no warning, keep \"I accept the terms and conditions\" unchanged.",
+            "如果没有警告，请原样保留“I accept the terms and conditions”。",
+            "zh"
+        ));
+        assert!(!is_untranslated_prose(
+            "Without changing capitalization, preserve \"I accept the terms and conditions\" verbatim.",
+            "在不改变大小写的情况下，逐字保留“I accept the terms and conditions”。",
+            "zh"
+        ));
+
+        // [P2-2] 裸数值单字错脚本拦截 + 上下午时间严格 24 小时比对
+        assert!(is_untranslated_prose("一百元", "100元", "en"));
+        assert!(is_untranslated_prose("二〇二六年", "2026年", "en"));
+        assert!(is_untranslated_prose("500円", "500円", "en"));
+        assert!(is_untranslated_prose("500원", "500원", "en"));
+        assert!(is_untranslated_prose("100元", "100元", "ko"));
+        assert!(is_untranslated_prose("下午三点十五分", "03:15", "en"));
+        assert!(is_untranslated_prose("12:00", "12:00 AM", "en"));
+        assert!(!is_untranslated_prose("上午十一点四十五分", "11:45", "en"));
+        assert!(!is_untranslated_prose("下午三点十五分", "15:15", "en"));
+
+        // [P2-4] 简短非拉丁句夹带多词英文品牌名译成英文错语拦截
+        assert!(is_untranslated_prose(
+            "Apple Watch Ultra의 보증은 2년입니다.",
+            "中文译文如下：The warranty for Apple Watch Ultra lasts two years.",
+            "zh"
+        ));
+        assert!(!is_untranslated_prose(
+            "Apple Watch Ultra의 보증은 2년입니다.",
+            "Apple Watch Ultra 的保修期为两年。",
+            "zh"
+        ));
+
+        // [P2-5] 动作引导括号（喜欢读/自己做/动手做/一起玩）拦截、动名词（安全建议/视频制作/应用内购买）与 12-14 词长术语括注放行
+        assert!(is_untranslated_prose(
+            "• A novel series she's into, or a popular book she hasn't read yet",
+            "她喜欢读（novel series），或者还没读（popular book）。",
+            "zh"
+        ));
+        assert!(is_untranslated_prose(
+            "• A craft kit like bead jewelry, a sticker-by-number set, or a painting kit",
+            "一套手工材料，可以自己做（bead jewelry）、动手做（sticker-by-number set），或一起玩（painting kit）。",
+            "zh"
+        ));
+        assert!(!is_untranslated_prose(
+            "This report tracks the cost of acquiring new customers across sales channels.",
+            "本报告追踪各销售渠道的新客获取成本（cost of acquiring new customers）。",
+            "zh"
+        ));
+        assert!(!is_untranslated_prose(
+            "Review the security recommendations and video production guide for in-app purchases.",
+            "请查看安全建议（security recommendations）及应用内购买的视频制作（video production）指南。",
+            "zh"
+        ));
+
+        // [P3-1] 阿拉伯语百位乘数（ثلاثة مئة = 300）
+        assert!(!is_untranslated_prose("ثلاثة مئة دولار", "$300", "en"));
+        assert!(is_untranslated_prose("ثلاثة مئة دولار", "$103", "en"));
+        assert!(!is_untranslated_prose("ثلاثمائة دولار", "$300", "en"));
+
+        // [P3-2] 短否定条款截成正向短标签拦截
+        assert!(is_untranslated_prose("不可退还二十五美元五十美分。", "Refund: $25.50", "en"));
+        assert!(!is_untranslated_prose("不可退还二十五美元五十美分。", "Non-refundable: $25.50", "en"));
+
+        // [P3-4] 冒号字段列表大小写 AND / & 拆分
+        assert!(!is_untranslated_prose(
+            "Keep both field names unchanged: delivery status AND payment method.",
+            "请原样保留两个字段名称：delivery status 和 payment method。",
+            "zh"
+        ));
+        assert!(is_untranslated_prose(
+            "Keep both field names unchanged: delivery status & payment method.",
+            "请原样保留字段名称：delivery status。",
+            "zh"
+        ));
+
+        // [R2-P0-1] is_directive_negated_in_clause 对多字节 UTF-8 cue（逐字 / как есть / 原样）在英文否定词后绝不可 panic
+        assert!(!is_untranslated_prose("Do not 逐字 copy \"Hello world\" here.", "不要逐字复制“你好世界”。", "zh"));
+        assert!(!is_untranslated_prose("Do not copy \"Hello world\" как есть.", "不要原样复制“你好世界”。", "zh"));
+        assert!(!is_untranslated_prose("Avoid 原样输出: foo and bar.", "避免原样输出：甲和乙。", "zh"));
+
+        // [R2-P1-1] 日语常用复合词 不可 / 開門 / 時候（返品不可/配送不可/不可抗力/開門時間表）绝不误杀
+        assert!(!is_untranslated_prose("請確認海外配送不可地域一覽。", "海外配送不可地域一覧をご確認ください。", "ja"));
+        assert!(!is_untranslated_prose("特價商品返品不可規定。", "セール商品の返品不可規定です。", "ja"));
+        assert!(!is_untranslated_prose("本契約不可抗力免責條項。", "本契約の不可抗力免責条項をご確認ください。", "ja"));
+        assert!(!is_untranslated_prose("領収書再発行不可規定", "領収書再発行不可規定", "ja"));
+        assert!(!is_untranslated_prose("請確認正門開門時間表。", "正門開門時間表をご確認ください。", "ja"));
+        assert!(!is_untranslated_prose("駐車場開門時間変更", "駐車場開門時間変更", "ja"));
+
+        // [R2-P2-1] 韩语时钟时间（15시 / 15시 15분 / 오후 3시 15분）与中文小数时长（三点五分钟）
+        assert!(!is_untranslated_prose("3:00 PM", "15시", "ko"));
+        assert!(!is_untranslated_prose("3:15 PM", "15시 15분", "ko"));
+        assert!(!is_untranslated_prose("3:15 PM", "오후 3시 15분", "ko"));
+        assert!(is_untranslated_prose("3:15 PM", "03시 15분", "ko"));
+        assert!(!is_untranslated_prose("三点五分钟", "3.5 mins", "en"));
+        assert!(!is_untranslated_prose("三点五分钟", "3.5 minutes", "en"));
+        assert!(is_untranslated_prose("三点五分钟", "5.3 mins", "en"));
     }
 }
