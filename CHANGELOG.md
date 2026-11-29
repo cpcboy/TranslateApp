@@ -4,6 +4,32 @@
 
 ## [Unreleased]
 
+### 修复 · 2026-11-29（第三次独立复核全量闭环） — 比较符百分比防退化与小字澳元 2× 复读、引号转述拦截、纯数值/无引号字段/散落变体/跨脚本错语与日语机构旧字体修复
+
+**背景**
+
+- 针对 2026-11-28 第三次独立复核报告（`2026-11-28_SENSE_截屏修复第三次独立复核_7be97c6.html`）检出的 **2 项 P1 + 5 项 P2 + 1 项澳元裁图缺口**（含冻结 88 例 + 新增 83 例 = 171 例协议验证集、`rowP.png` 比较符阈值表、`currency-AUD-crop.png` 与全套原生调试二进制 E2E），逐条在真机复现并全量修复（代码提交 `be4ec0c`；分支合主干、升级版本号、重打通用 `.dmg` 与发布 Release 仍待用户单次授权）。
+
+**改动内容**
+
+1. **比较符/正负号百分比防退化与小字单/双字母美元币号 2× 精准复读（`[R5-P1-1]` `[R5-P2-AUD]`）**（`sense/src-tauri/tools/ocr.swift`）：
+   - **微字替换语义守卫**：新增 `hasCurrencyPercentConflict`、`extractLeadingComparator`（支持单字符 `≤≥±<>+-−≈≠` 与双字符 `<=`/`>=`/`!=`/`~=`）、`isWellFormedComparatorNumeric`、`extractWellFormedCurrencyMarker` / `isWellFormedCurrencyNumeric` 与 `shouldPreserveMicroStage1`，拒绝阶段二 2× 放大结果把阶段一已读对（含 `conf >= 0.5`）的比较符/正负号/完整币值单元格（含零小数 `¥1,234`、后缀 `125.13 ₽` 与括号负数）改成币号+百分号冲突（`$125.13%`/`₺249.85%`）、丢比较符（`2169.38%`）、丢百分号/小数点或丢币种前缀（`A$125.13 → $125.13`），同时保留阶段二对残缺/冲突框（`$164.34% → ≤164.34%`、`$125.13 → A$125.13`、`CS216 6* → C$216.62`、`Green coal → Green coat`）及 2560px QHD/4K 微字框的修复能力；`isStrongNumericRescue` 同步补齐双字符比较符、2 字母美元前缀与 `$−12.50`（U+2212）并硬拦截币号+百分号互斥冲突。实测 `rowP.png`（`2300×1700`）由 `7be97c6` 退化态 `26–27/60` 与旧基线 `29/60` 升至 **`33/60`**（单调零退化，5/5 次保住 `≥169.38%`/`≤125.13%`/`≥247.80%`、`bad = []`），QHD `2560×1440` 12px 混合表 `50/50`。
+   - **小字澳元/多币种 2× 并行复读**：新增 `extractConfirmedDollarPrefix`、`parseAmbiguousDollarCell`（严格只取 `<prefix> + (S|5|[)` 后的尾部数字并保留负号/括号形态）、`matchesRecoveredCurrencyCandidate` 与 `recheckAmbiguousSmallCurrencyCells`（同页存在已确认 `<X>$` 时，对小字号疑似把 `$` 误读为 `S`/`5`/`[` 的格裁剪 `±10px` 放大 `2×` 走 `OperationQueue(4)` + `en-US` 真实 Vision 复读，封顶 64 格 / 2.5s 预算）。`currency-AUD-crop.png`（`650×390`）从 `51/60` 升至 **`60/60` 精确命中 `A$`**，同页真实 `AS`/`CS` 编号 `20/20` 零误改，27 张既有夹具 `diffs = 0`。
+2. **普通顾客引语拦截、纯数值/日期双向边界、无引号冒号字段、散落变体、跨脚本错语与日语旧字体专名修复（`[R5-P1-2]` `[R5-P2-1]` `[R5-P2-2]` `[R5-P2-3]` `[R5-P2-4]` `[R5-P2-5]`）**（`sense/src-tauri/src/lang.rs`、`sense/src-tauri/src/capture.rs`）：
+   - **同句局部原样语境门控与跨语短指令**：新增词边界 `contains_ascii_phrase`、同句上下文 `extract_sentence_context`、不可覆写不翻译指令 `has_unconditional_non_translate_directive`、转述动词否决 `has_reporting_verb_before`（拦截 `wrote`/`said`/`saying`/`described`/`complained`/`replied`/`told` 等顾客评价与客服回复，含 `not an exact match and wrote`、`was issued`、`has issues`、`color type`、`enter the return portal`、`in the box` 与跨句串扰）及一般字面指令 `has_literal_context_for_span`（支持 `«»`、最长 160 字、尾随句点移到引号外匹配、括号内 `(type "...")`、全块 `case-sensitive` 严格校验）；`outer_literal_shell_translated` 放行短拉丁指令（`Enter "..." → Saisissez "..."`）、简短中文指令（`输入"..."`）与外层合法品牌缩写（`GitHub`/`SQL`），同时拦截英文同义改写、无空格标点后残留指令词（`确认框中，enter`）与假 `译文：` 前缀。
+   - **无引号冒号字段列表**：新增反向扫描多冒号的 `extract_unquoted_colon_literals` 与 `has_explicit_colon_verbatim_cue`（要求 `"unchanged"` 同句搭配祈使动作与字段名词，排除 `"The contract terms remain unchanged:"`），支持全角逗号 `，`、无空格中文 `和`/`或`、2 字母短字段名（`id`）及与普通引号共现（`For the "Orders" table, keep both field names unchanged: ...`）。
+   - **纯数值/日期/金额双向边界**：新增 `has_substantial_non_numeric_prose`（覆盖简/繁/大写金融中文、连字符英文复合数词、`o'clock`、韩/日/西/法/德基础数词日期）、`is_bare_numeric_or_date_reply`（覆盖 `2026年11月28日`、`2026年11月28日 11时45分`、`Nov 28th, 2026`、`USD 25.50`、`25.50 dollars`、`25.50 美元`）与 `bare_numeric_reply_wrong_script`（拦截拉丁及非汉字目标残留 `>=2` 汉字或非拉丁目标残留英文拼写币词，保住 `2026年` 单汉字短标签）。
+   - **散落漏译变体与跨脚本错语**：`before_paren_is_content_noun` 放行复合名词（`软件`/`组件`/`脚本`/`品类`/`行为`/`条款`）与闭合引号（`“黑天鹅”`）及 ASCII `(gloss),`/`(gloss).`，拦截数词+量词（`一套`/`一本`）与动词/举例引导括号（`比如`/`喜欢`/`读过`）；`has_untranslated_latin_span` 按行统计原文纯小写与句首大写词抓回首词大写、标题大写、无前置实词括号与句首散落短语（收紧 3 词独立句须以句读或块尾收尾并保护句首 `<Brand> <tech term>` 短语，并将长句连续英文漏译门槛下调至 `5 词且 >=22 字母`），同时扩展跨脚本错语检出 `ko`/`th`/`ar`/`ru`/`ja` → `zh` 含 `译文：` / `中文译文如下：` 前缀或半截英文正文而放行 `iPhone 16 Pro Max` / `MacBook Air`。
+   - **日语机构正式旧字体名与常用汉字 `請`**：`lang.rs` 精调 `TRAD_NON_JP_HAN`（严不含现代日语常用汉字 `請`，保留 `國`/`學`/`會`/`關`/`慶`/`應`/`鐵`/`灣`/`榮`/`樂` 豁免以保护 `國學院大學博物館` 与 `慶應義塾大学病院`，同时保留 `與實數體醫藥圖條區號營廳縣` 拦截无句号繁体照抄），维持 `strip_short_gloss_parens(..., dst_hist.kana >= 6)` 堵住 3 假名包裹简体句绕过。
+
+**对抗 Review 与验证**
+
+- **独立对抗复核（`b024f659`）**：三轮只读深审——首轮检出 `0 P0 / 6 P1 / 7 P2 / 4 P3`（日语常用汉字 `請`、`A5156.31` 尾数含误读 `5`、`as is`/`type`/`copy` 词边界与转述绕过、`before_paren_is_content_noun` 复合名词误杀、数值/日期双向缺口、短拉丁/2 字中文外层拒收、QHD 微字门控与 `shouldPreserveMicroStage1` `0.5` 档/前缀退化、24 格上限与 2 字母前缀、繁体照抄与 3 假名绕过、`>=5` 汉前缀跨脚本错语、多冒号/无空格 `和`/`id`/共存引号、句首散落与 ASCII 括号标点、跨句串扰等）；逐条修复补测后二轮确认 `lang.rs` 清零、检出 `2 P1 + 3 P2 + 3 P3`（外层 `GitHub`/`SQL` 品牌误杀、`(type "...")` 左括号偏移、非汉字目标残留汉字、`$125.13 → A$125.13` 左补全、句首技术品牌短语与 3 词独立句尾界、负号形态对齐、5 单位中文时间戳与 `"exact match ... wrote"` 顺序）；全部修复补测后三轮终审签发 **`APPROVED`（`P0 = 0, P1 = 0, P2 = 0, P3 = 1` 非阻塞备注）**。
+- **验证证据**：
+  - 双架构 `swiftc -O`（`arm64`/`x86_64` `macos13.0`）零警告、`vtool minos 13.0`、`otool -L` 无 `SystemConfiguration`、双架构 `--selftest ok`；`npm run typecheck`、Vitest **32 文件 / 671 用例**、`cargo test --locked` **446 用例**（含新增 `r5_quoted_speech_numeric_unquoted_fields_scattered_variants_and_jp_names` 与真 Vision `real_ocr_r5_comparator_table_and_aud_crop_exact_cells`）零警告全绿。
+  - 第三次独立复核全量证据包通过：冻结 88 例 **`88/88`** + 新增 83 例 **`83/83`** = **`171/171`（`WRONG = 0`）**；`rowP.png` 5/5 次 **`33/60`**（0 退化，4 格净改善，`≥169.38%`/`≤125.13%`/`≥247.80%` 全在、`bad = []`）；严口径 `r4_verify_all.py` 10 组 4K 位移表全 **`50/50`**、7 组币种/量纲表（含 `audit-AUD-crop`）全 **`60/60` 精确命中**；原复核原生 E2E（`review_scenarios.py`、`related_cases.py`、`threshold_app.py`、`replay.py ocr/app/original`）全部通过；QHD `2560×1440` `50/50`、`AS`/`CS` SKU 对照 `20/20` 零误改；R3 对抗、R2 压测（6K RGBA `n=21` RSS/FP 均低于 `08e0135`、5/5 `--capture` `rc=0`）与 17 画布 + 27 夹具（`diffs = 0`）零退化。
+- **回滚方式**：代码回滚执行 `git revert be4ec0c`（及对应文档提交，无数据迁移）；本机已安装应用退出 SENSE 后执行 `rm -rf /Applications/SENSE.app && cp -R ~/cpcsoft/SENSE-app-backups/SENSE-before-r5-audit-fix.app /Applications/SENSE.app && open /Applications/SENSE.app`（或回退至历次既有备份）。
+
 ### 修复 · 2026-11-28（二次独立复核全量闭环） — 4K 位移表格与单字母币种/量纲 OCR、引号字面防误杀、散落漏译/专名/错语修复与文档口径勘误
 
 **背景**
