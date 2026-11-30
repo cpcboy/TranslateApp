@@ -2946,6 +2946,129 @@ func runSelfTest() -> Never {
                   && shouldPreserveMicroStage1(old: compAudOld, over: [compAudTruncDec])
                   && !shouldPreserveMicroStage1(old: compUsdOld, over: [compAudOld]),
                   "[R6-P2-3] 复合币值须防止丢币种前缀或小数位截断，同时允许裸 $ 向左补全为 A$")
+            // 9) [R7-P1-1 / QC] 欧陆/国际千位空格分组金额（含紧连折扣）必须通过强数值救回与阶段一保护，
+            //    同时继续严拦纯整数/零起步图表刻度（`20 40` / `0 50 100` / `0 100%` / `0 500 g` / `0 200 €` / `100 200` / `200 400 600`）、畸形多小数点与破损空格数字
+            for okGrouped in [
+                "1 245,13 €", "1\u{00A0}245,13 €", "1\u{202F}245,13 €", "1 245 678,90 €",
+                "1 245 €", "$1 245.13", "A$1 245.13", "1 245,13", "1 245.13", "1 245 g",
+                "1 245,13 € -10%", "$1 245.13 -10%", "1 245,13€ -15%",
+                "$1 245.13-10%", "1 245,13€-10%", "1 245,13€(-10%)",
+            ] {
+                check(!hasCurrencyPercentConflict(okGrouped),
+                      "[R7-P1-1] 千位空格金额 \(okGrouped) 不应触发币号百分号冲突")
+                check(isStrongNumericRescue(OcrCandidateLine(text: okGrouped, normalizedBox: .zero, x: 0, y: 0, w: 90, h: 14, confidence: 0.9, words: [])),
+                      "[R7-P1-1] 千位空格金额 \(okGrouped) 必须通过阶段二强数值救回")
+            }
+            for badGrouped in [
+                "20 40", "0 50 100", "0 100%", "0 500 g", "0 200 €", "0 500.0",
+                "100 200", "200 400 600", "10 - 20", "12 34 €", "C$268 90", "12.13 30.24 €",
+            ] {
+                check(!isStrongNumericRescue(OcrCandidateLine(text: badGrouped, normalizedBox: .zero, x: 0, y: 0, w: 90, h: 14, confidence: 0.9, words: [])),
+                      "[R7-P1-1] 图表刻度或破损空格数字 \(badGrouped) 必须继续被拒绝")
+            }
+            check(!isWellFormedCurrencyNumeric("$1,234.56.78"),
+                  "[R7-P3-2] 畸形多小数点加逗号串 $1,234.56.78 必须被拒绝")
+            let eurOld = OcrCandidateLine(text: "1 245,13 €", normalizedBox: .zero, x: 20, y: 18, w: 72, h: 16, confidence: 0.9, words: [])
+            let eurDropSym = OcrCandidateLine(text: "1 245,13", normalizedBox: .zero, x: 20, y: 18, w: 62, h: 16, confidence: 1.0, words: [])
+            let eurTrunc = OcrCandidateLine(text: "1 245,1 €", normalizedBox: .zero, x: 20, y: 18, w: 68, h: 16, confidence: 1.0, words: [])
+            let eurDropComma = OcrCandidateLine(text: "124513 €", normalizedBox: .zero, x: 20, y: 18, w: 68, h: 16, confidence: 1.0, words: [])
+            check(shouldPreserveMicroStage1(old: eurOld, over: [eurDropSym])
+                  && shouldPreserveMicroStage1(old: eurOld, over: [eurTrunc])
+                  && shouldPreserveMicroStage1(old: eurOld, over: [eurDropComma]),
+                  "[R7-P1-1 / P3-2] 阶段二不得把阶段一完整千位空格欧元金额 1 245,13 € 退化为丢币号、截断小数或丢欧陆逗号小数")
+        }
+    }
+    // 10) [QC-P1-1] 像素级验证整数百分比 `±5%` 误读 `15%` 须修正为 `±5%`（绝不可误改为 `±15%`）、吞 `±` 的 `50%` 恢复为 `±50%`，且双数字粘连宽块绝不误删首位 `1`
+    if let spacePM = CGColorSpace(name: CGColorSpace.sRGB),
+       let ctxPM = CGContext(
+           data: nil, width: 140, height: 40, bitsPerComponent: 8, bytesPerRow: 0, space: spacePM,
+           bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+       ) {
+        func drawPMCell(_ drawBody: (CGContext) -> Void) -> Raster? {
+            ctxPM.setFillColor(red: 1, green: 1, blue: 1, alpha: 1)
+            ctxPM.fill(CGRect(x: 0, y: 0, width: 140, height: 40))
+            ctxPM.setFillColor(red: 0, green: 0, blue: 0, alpha: 1)
+            // 在 top-down y=10..19（CG y=20..29）绘制标准 7×10 像素 `±`（含 1px 隔离行）
+            // top stem: top-down y=10..11 (CG y=28..29), x=15
+            ctxPM.fill(CGRect(x: 15, y: 28, width: 1, height: 2))
+            // crossbar: top-down y=12..13 (CG y=26..27), x=12..18 (w=7)
+            ctxPM.fill(CGRect(x: 12, y: 26, width: 7, height: 2))
+            // lower stem: top-down y=14..15 (CG y=24..25), x=15
+            ctxPM.fill(CGRect(x: 15, y: 24, width: 1, height: 2))
+            // gap: top-down y=16..17 (CG y=22..23)
+            // bottom bar: top-down y=18..19 (CG y=20..21), x=12..18 (w=7)
+            ctxPM.fill(CGRect(x: 12, y: 20, width: 7, height: 2))
+            drawBody(ctxPM)
+            guard let cg = ctxPM.makeImage() else { return nil }
+            return Raster(cgImage: cg, hasTransparency: false)
+        }
+        // a) 原图 `±5%`（`±` + 1 位数字 `'5'` + `'%'`）：Vision 误读成 `"15%"` -> 必须修成 `"±5%"` 而非 `"±15%"`
+        if let r5 = drawPMCell({ c in
+            c.fill(CGRect(x: 22, y: 20, width: 6, height: 10)) // '5'
+            c.fill(CGRect(x: 31, y: 20, width: 8, height: 10)) // '%'
+        }) {
+            let line = OcrCandidateLine(text: "15%", normalizedBox: .zero, x: 10, y: 8, w: 34, h: 14, confidence: 0.9, words: [])
+            let fixed = fixMisreadPlusMinusLeadingGlyph(chosen: [line], raster: r5)
+            check(fixed.count == 1 && fixed[0].text == "±5%",
+                  "[QC-P1-1] ±5% 误读为 15% 必须修成 ±5% 而非 ±15%，实得 \(fixed.first?.text ?? "nil")")
+        }
+        // b) 原图 `±50%`（`±` + 2 位数字 `'5'` `'0'` + `'%'`）：Vision 吞 `±` 读成 `"50%"` -> 必须恢复 `"±50%"`
+        if let r50 = drawPMCell({ c in
+            c.fill(CGRect(x: 22, y: 20, width: 6, height: 10)) // '5'
+            c.fill(CGRect(x: 30, y: 20, width: 6, height: 10)) // '0'
+            c.fill(CGRect(x: 39, y: 20, width: 8, height: 10)) // '%'
+        }) {
+            let line = OcrCandidateLine(text: "50%", normalizedBox: .zero, x: 10, y: 8, w: 42, h: 14, confidence: 0.9, words: [])
+            let fixed = fixMisreadPlusMinusLeadingGlyph(chosen: [line], raster: r50)
+            check(fixed.count == 1 && fixed[0].text == "±50%",
+                  "[QC-P1-1] ±50% 吞掉 ± 读成 50% 必须恢复为 ±50%，实得 \(fixed.first?.text ?? "nil")")
+        }
+        // c) 原图 `±12.5%` 发生 `'1'` 与 `'2'` 粘连成一个宽 14px 块，Vision 吞 `±` 读成 `"12.5%"` -> 严禁误删 `'1'` 变成 `"±2.5%"`
+        if let rFused = drawPMCell({ c in
+            c.fill(CGRect(x: 22, y: 20, width: 14, height: 10)) // fused "12" (w=14 > 10*1.15)
+            c.fill(CGRect(x: 38, y: 20, width: 2, height: 2))   // '.'
+            c.fill(CGRect(x: 42, y: 20, width: 6, height: 10))  // '5'
+            c.fill(CGRect(x: 50, y: 20, width: 8, height: 10))  // '%'
+        }) {
+            let line = OcrCandidateLine(text: "12.5%", normalizedBox: .zero, x: 10, y: 8, w: 52, h: 14, confidence: 0.9, words: [])
+            let fixed = fixMisreadPlusMinusLeadingGlyph(chosen: [line], raster: rFused)
+            check(fixed.count == 1 && fixed[0].text != "±2.5%",
+                  "[QC-P1-1] 双数字粘连 12.5% 绝不可误删首位 1 变成 ±2.5%，实得 \(fixed.first?.text ?? "nil")")
+        }
+        // d) 原图 `±11%`（两枚窄 `'1'` + 完整连通 `'%'`），Vision 吞 `±` 读成 `"11%"` -> 必须恢复 `"±11%"`，绝不可误吞第二个 `'1'` 改坏成 `"±1%"`
+        if let r11 = drawPMCell({ c in
+            c.fill(CGRect(x: 22, y: 20, width: 2, height: 10)) // first '1'
+            c.fill(CGRect(x: 27, y: 20, width: 2, height: 10)) // second '1'
+            c.fill(CGRect(x: 30, y: 20, width: 8, height: 10)) // complete '%'
+        }) {
+            let line = OcrCandidateLine(text: "11%", normalizedBox: .zero, x: 10, y: 8, w: 32, h: 14, confidence: 0.9, words: [])
+            let fixed = fixMisreadPlusMinusLeadingGlyph(chosen: [line], raster: r11)
+            check(fixed.count == 1 && fixed[0].text == "±11%",
+                  "[R2-P1-1] ±11%（连通 %）吞 ± 读成 11% 必须恢复为 ±11% 而非 ±1%，实得 \(fixed.first?.text ?? "nil")")
+        }
+        // e) 原图 `±11%`（两枚窄 `'1'` + 三片拆开 `'%'`），Vision 吞 `±` 读成 `"11%"` -> 必须恢复 `"±11%"`
+        if let r11Split = drawPMCell({ c in
+            c.fill(CGRect(x: 22, y: 20, width: 2, height: 10)) // first '1'
+            c.fill(CGRect(x: 27, y: 20, width: 2, height: 10)) // second '1'
+            c.fill(CGRect(x: 30, y: 26, width: 2, height: 4))  // '%' top-left ring
+            c.fill(CGRect(x: 33, y: 20, width: 2, height: 10)) // '%' diagonal slash
+            c.fill(CGRect(x: 36, y: 20, width: 2, height: 4))  // '%' bottom-right ring
+        }) {
+            let line = OcrCandidateLine(text: "11%", normalizedBox: .zero, x: 10, y: 8, w: 32, h: 14, confidence: 0.9, words: [])
+            let fixed = fixMisreadPlusMinusLeadingGlyph(chosen: [line], raster: r11Split)
+            check(fixed.count == 1 && fixed[0].text == "±11%",
+                  "[R2-P1-1] ±11%（拆片 %）吞 ± 读成 11% 必须恢复为 ±11% 而非 ±1%，实得 \(fixed.first?.text ?? "nil")")
+        }
+        // f) 原图 `±21%`（`'2'` + 窄 `'1'` + 完整 `'%'`），Vision 吞 `±` 读成 `"21%"` -> 必须恢复 `"±21%"`
+        if let r21 = drawPMCell({ c in
+            c.fill(CGRect(x: 22, y: 20, width: 5, height: 10)) // '2'
+            c.fill(CGRect(x: 28, y: 20, width: 2, height: 10)) // '1'
+            c.fill(CGRect(x: 31, y: 20, width: 8, height: 10)) // '%'
+        }) {
+            let line = OcrCandidateLine(text: "21%", normalizedBox: .zero, x: 10, y: 8, w: 33, h: 14, confidence: 0.9, words: [])
+            let fixed = fixMisreadPlusMinusLeadingGlyph(chosen: [line], raster: r21)
+            check(fixed.count == 1 && fixed[0].text == "±21%",
+                  "[R2-P1-1] ±21% 吞 ± 读成 21% 必须恢复为 ±21%，实得 \(fixed.first?.text ?? "nil")")
         }
     }
     if let spaceLocA = CGColorSpace(name: CGColorSpace.sRGB),
@@ -5002,7 +5125,7 @@ func isSuspiciousTallColumnBox(_ line: OcrCandidateLine) -> Bool {
 /// `[R4-P1-1 / R4-P2-2]` 判断宽幅阶段一裁剪区（`maxRegionCropW >= 2200`）中的短小识别框是否属于
 /// 1× 大图下低于 Vision 清晰分辨率的极小字号单元格（如 2.5K/4K 11–14px 表格里的 `Green coal`、`dres`、`CS216 6*`、`8$203 59`）。
 /// 按框内逐行横向笔画跳变（`>= 2` 次）量出最大连续笔画纵高（桥接 1px 点画间隙），与背景色/表格实线无关；
-/// 仅当实际笔画纵高 `4..13px` 时标记为待阶段二 2× 复核（配合 `shouldPreserveMicroStage1` 语义守卫，未产出更优结果时原框完整保留，单调不降）。
+/// 仅当实际笔画纵高 `4..14px` 时标记为待阶段二 2× 复核（含 macOS CoreText 14px 粗体带欧陆小数逗号下伸的 14px 笔画高度；配合 `shouldPreserveMicroStage1` 语义守卫，未产出更优结果时原框完整保留，单调不降）。
 func isUnderResolvedWideMicroBox(_ line: OcrCandidateLine, in raster: Raster, maxRegionCropW: Int) -> Bool {
     guard maxRegionCropW >= 2200 else { return false }
     guard line.w <= 140.0, line.h <= 40.0, line.w >= line.h * 0.7 else { return false }
@@ -5043,11 +5166,65 @@ func isUnderResolvedWideMicroBox(_ line: OcrCandidateLine, in raster: Raster, ma
             }
         }
     }
-    return maxBandH >= 4 && maxBandH <= 13
+    return maxBandH >= 4 && maxBandH <= 14
 }
 
-/// `[R6-P1-1]` 将单格内的复合多值数值（如促销价+折扣 `$12.13 -10%` / `$12.13-10%` / `$12.13 - 10%` / `$12.13 (-10%)` / `A$84.57 -50%` / `€45.00 +15%`）
-/// 拆分为独立数值片段，同时保持单一数值（含冲突串 `$164.34%` / `$-12.50%` / `$ 164.34 %`、ISO 日期 `2026-11-28`、带空格币种 `R$ 125.13` / `125.13 ₽` / `250 g`）不被错误拆散。
+/// `[R7-P1-1]` 校验含内部空白的纯数值本体是否符合国际/欧陆千位空格分组规范（如 `1 245,13`、`1 245 678,90`、`1 245`、`1 245.13`），
+/// 同时严格拒绝图表纯整数刻度并排（`20 40`、`0 50 100`、`100 200`、`200 400 600`）、游离减号区间（`10 - 20`）与破损空格数字（`C$268 90`、`12 34 €`）。
+private func isValidSpaceGroupedNumericCore(
+    _ core: String,
+    hasTypedContext: Bool,
+    hadLeadingSign: Bool
+) -> Bool {
+    let groups = core.split(whereSeparator: { $0.isWhitespace }).map(String.init)
+    if groups.count <= 1 { return true }
+    guard groups.count <= 4 else { return false }
+
+    var firstGroup = groups[0]
+    if let firstCh = firstGroup.first, "+-−".contains(firstCh) {
+        guard !hadLeadingSign else { return false }
+        firstGroup = String(firstGroup.dropFirst())
+    }
+    guard !firstGroup.isEmpty,
+          firstGroup.count <= 3,
+          firstGroup.first != "0",
+          firstGroup.allSatisfy({ $0.isASCII && $0.isNumber }) else {
+        return false
+    }
+
+    if groups.count >= 3 {
+        for mid in groups[1..<(groups.count - 1)] {
+            guard mid.count == 3, mid.allSatisfy({ $0.isASCII && $0.isNumber }) else {
+                return false
+            }
+        }
+    }
+
+    let lastGroup = groups[groups.count - 1]
+    var hasDecimal = false
+    if let sepIdx = lastGroup.firstIndex(where: { $0 == "." || $0 == "," }) {
+        let intPart = lastGroup[..<sepIdx]
+        let fracPart = lastGroup[lastGroup.index(after: sepIdx)...]
+        guard intPart.count == 3,
+              intPart.allSatisfy({ $0.isASCII && $0.isNumber }),
+              !fracPart.isEmpty,
+              fracPart.count <= 6,
+              fracPart.allSatisfy({ $0.isASCII && $0.isNumber }) else {
+            return false
+        }
+        hasDecimal = true
+    } else {
+        guard lastGroup.count == 3, lastGroup.allSatisfy({ $0.isASCII && $0.isNumber }) else {
+            return false
+        }
+    }
+
+    // 防止 `100 200` / `200 400 600` 类纯整数图表刻度被误当成千位分组：须具备币种、单位、百分号或小数部分
+    return hasTypedContext || hasDecimal
+}
+
+/// `[R6-P1-1 / R7-P1-1]` 将单格内的复合多值数值（如促销价+折扣 `$12.13 -10%` / `$12.13-10%` / `$12.13 - 10%` / `$12.13 (-10%)` / `A$84.57 -50%` / `€45.00 +15%` / `1 245,13 € -10%`）
+/// 拆分为独立数值片段，同时保持单一数值（含冲突串 `$164.34%` / `$-12.50%` / `$ 164.34 %`、ISO 日期 `2026-11-28`、千位空格分组金额 `1 245,13 €`、带空格币种 `R$ 125.13` / `125.13 ₽` / `250 g`）不被错误拆散。
 func splitCompoundNumericParts(_ text: String) -> [String] {
     let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !trimmed.isEmpty else { return [] }
@@ -5066,6 +5243,81 @@ func splitCompoundNumericParts(_ text: String) -> [String] {
         if chars.count == 2, chars[0].isASCII && chars[0].isUppercase, chars[1] == "$" { return true }
         if chars.count == 3, chars[0].isASCII && chars[0].isUppercase, chars[1].isASCII && chars[1].isUppercase, chars[2] == "$" { return true }
         return false
+    }
+    // 判断 `prev` + `tok` 是否为千位空格分组的连续段（如 `1` + `245,13`、`$1` + `245.13`、`1 245` + `678,90€`）
+    func canJoinThousandsGroup(prev: String, next tok: String) -> Bool {
+        var p = prev.trimmingCharacters(in: .whitespaces)
+        guard !p.isEmpty, !p.contains("."), !p.contains(","), !p.contains("%"), !p.contains("("), !p.contains(")") else {
+            return false
+        }
+        // 剥离可选前导符号与币种前缀
+        for two in ["<=", ">=", "!=", "~="] {
+            if p.hasPrefix(two) { p = String(p.dropFirst(2)).trimmingCharacters(in: .whitespaces); break }
+        }
+        if let f = p.first, "≤≥±<>+-−≈≠".contains(f) {
+            p = String(p.dropFirst()).trimmingCharacters(in: .whitespaces)
+        }
+        let pc = Array(p)
+        if pc.count >= 3, pc[0].isASCII && pc[0].isUppercase, pc[1] == "$" {
+            p = String(pc.dropFirst(2)).trimmingCharacters(in: .whitespaces)
+        } else if pc.count >= 4, pc[0].isASCII && pc[0].isUppercase, pc[1].isASCII && pc[1].isUppercase, pc[2] == "$" {
+            p = String(pc.dropFirst(3)).trimmingCharacters(in: .whitespaces)
+        } else if let fs = p.unicodeScalars.first, currencySymbols.contains(fs) {
+            p = String(p.unicodeScalars.dropFirst()).trimmingCharacters(in: .whitespaces)
+        }
+        if let f = p.first, "+-−".contains(f) {
+            p = String(p.dropFirst()).trimmingCharacters(in: .whitespaces)
+        }
+        guard !p.isEmpty else { return false }
+        let pGroups = p.split(whereSeparator: { $0.isWhitespace }).map(String.init)
+        guard pGroups.count >= 1, pGroups.count <= 3 else { return false }
+        guard !pGroups[0].isEmpty, pGroups[0].count <= 3, pGroups[0].first != "0", pGroups[0].allSatisfy({ $0.isASCII && $0.isNumber }) else {
+            return false
+        }
+        if pGroups.count >= 2 {
+            for g in pGroups[1...] {
+                guard g.count == 3, g.allSatisfy({ $0.isASCII && $0.isNumber }) else { return false }
+            }
+        }
+        // 校验右侧千位组：须以精确 3 位 ASCII 数字起始，后接空 / `[.,]\d{1..6}` / 尾随单币种或紧连折扣（如 `245.13-10%`、`245,13€-10%`、`245,13€(-10%)`）
+        var n = tok
+        if n.hasSuffix(")"), let openIdx = n.firstIndex(of: "("), openIdx > n.startIndex {
+            let tail = String(n[openIdx...])
+            if tail.contains("%") || hasCurrency(tail) {
+                n = String(n[..<openIdx])
+            }
+        } else if let slashIdx = n.firstIndex(of: "/"), slashIdx > n.startIndex {
+            let tail = String(n[n.index(after: slashIdx)...])
+            if tail.hasSuffix("%") || hasCurrency(tail) {
+                n = String(n[..<slashIdx])
+            }
+        } else {
+            let nc = Array(n)
+            if nc.count >= 5 {
+                for idx in 3..<(nc.count - 1) {
+                    if "+-−±".contains(nc[idx]) {
+                        let tail = String(nc[idx...])
+                        if tail.hasSuffix("%") || hasCurrency(tail) {
+                            n = String(nc[..<idx])
+                            break
+                        }
+                    }
+                }
+            }
+        }
+        // 剥离可选尾随单币号（如 `245,13€`）
+        if let lastSc = n.unicodeScalars.last, currencySymbols.contains(lastSc), n.unicodeScalars.count >= 4 {
+            n = String(n.unicodeScalars.dropLast())
+        }
+        if let sepIdx = n.firstIndex(where: { $0 == "." || $0 == "," }) {
+            let intPart = n[..<sepIdx]
+            let fracPart = n[n.index(after: sepIdx)...]
+            return intPart.count == 3
+                && intPart.allSatisfy({ $0.isASCII && $0.isNumber })
+                && !fracPart.isEmpty && fracPart.count <= 6
+                && fracPart.allSatisfy({ $0.isASCII && $0.isNumber })
+        }
+        return n.count == 3 && n.allSatisfy({ $0.isASCII && $0.isNumber })
     }
 
     // 1) 按空白与显式竖线分隔（保留单值内的空格币种与 ` - 10%` 游离符号，下一步归并）
@@ -5086,13 +5338,18 @@ func splitCompoundNumericParts(_ text: String) -> [String] {
     rawTokens = rawTokens.filter { $0 != "/" }
     guard !rawTokens.isEmpty else { return [] }
 
-    // 2) 合并前导游离符号/币种前缀与后导游离单位/币号/百分号：
-    //    - 先判后置币号（如 `12.13 € -10%`、`125.13 ₽ -20%`、`12.13 € (-10%)`），防止把前值尾随币号误并到后面的 `-10%` 造出假冲突；
+    // 2) 合并千位空格分组、前导游离符号/币种前缀与后导游离单位/币号/百分号：
+    //    - 先判千位空格分组（如 `1` + `245,13` -> `1 245,13`），再判后置币号（`1 245,13 € -10%`、`12.13 € -10%`、`125.13 ₽ -20%`）；
     //    - 连续前导符号/币号（如 `$ - 12.50%`、`- $ 12.50%`、`$12.13 - $ 2.00`）连并到紧邻数值本体，避免拆散空格冲突串。
     var merged: [String] = []
     var i = 0
     while i < rawTokens.count {
         let tok = rawTokens[i]
+        if let last = merged.last, canJoinThousandsGroup(prev: last, next: tok) {
+            merged[merged.count - 1] = last + " " + tok
+            i += 1
+            continue
+        }
         let isSingleCurrencySym = tok.unicodeScalars.count == 1 && currencySymbols.contains(tok.unicodeScalars.first!)
         let shouldAttachTrailingCurrency: Bool = {
             guard isSingleCurrencySym,
@@ -5301,11 +5558,17 @@ private func extractWellFormedCurrencyMarker(_ text: String) -> String? {
     if let first = numPart.first, "+-−".contains(first) {
         numPart = String(numPart.dropFirst()).trimmingCharacters(in: .whitespaces)
     }
-    // 校验数值本体：无内部空白、仅含数字与位置合法的 `.`/`,`；若含小数点则须有 2 位小数（防 `A$125.1` 截断），无小数点则至少 2 位数字（`¥1,234`/`₩50,000`/`1980円`）
-    let numScalars = Array(numPart.unicodeScalars)
+    // 校验数值本体：支持欧陆千位空格分组（`1 245,13 €` / `1 245 €`）与常规 `.`/`,` 小数/千分位；
+    // 拒绝残缺小数（`A$125.1`）、破损空格断裂数字（`C$268 90`）；无小数部分则至少 2 位数字（`¥1,234`/`₩50,000`/`1980円`）
+    guard isValidSpaceGroupedNumericCore(numPart, hasTypedContext: true, hadLeadingSign: false) else {
+        return nil
+    }
+    let compactNum = String(numPart.unicodeScalars.filter { !CharacterSet.whitespacesAndNewlines.contains($0) })
+    let numScalars = Array(compactNum.unicodeScalars)
     guard !numScalars.isEmpty, CharacterSet.decimalDigits.contains(numScalars[0]) else { return nil }
     var digits = 0
     var dotCount = 0
+    var commaCount = 0
     for (idx, scalar) in numScalars.enumerated() {
         if CharacterSet.decimalDigits.contains(scalar) {
             digits += 1
@@ -5314,18 +5577,53 @@ private func extractWellFormedCurrencyMarker(_ text: String) -> String? {
             let nextOk = idx + 1 < numScalars.count && CharacterSet.decimalDigits.contains(numScalars[idx + 1])
             guard prevOk && nextOk else { return nil }
             if scalar == "." { dotCount += 1 }
+            if scalar == "," { commaCount += 1 }
         } else {
             return nil
         }
     }
-    if dotCount > 1 { return nil }
-    if dotCount == 1 {
-        let parts = numPart.split(separator: ".")
-        guard parts.count == 2, parts[1].count == 2, parts[1].allSatisfy(\.isNumber) else { return nil }
+    if dotCount > 1 && commaCount == 0 {
+        // 欧陆多点千分位（如 `1.000.000 €`）
+        let segs = compactNum.split(separator: ".")
+        guard segs.count >= 3, (1...3).contains(segs[0].count), segs[1...].allSatisfy({ $0.count == 3 }) else {
+            return nil
+        }
+    } else if dotCount == 1 && commaCount == 0 {
+        let parts = compactNum.split(separator: ".")
+        guard parts.count == 2, parts[1].count == 2 || (parts[0].count <= 3 && parts[1].count == 3), parts[1].allSatisfy(\.isNumber) else {
+            return nil
+        }
+    } else if commaCount == 1 && dotCount == 0 {
+        // 兼容美式千分位（`1,234`）与欧陆逗号两位小数（`12,13` / `1 245,13`）
+        let parts = compactNum.split(separator: ",")
+        let isEuDec = parts.count == 2 && parts[1].count == 2
+        let isUsThou = parts.count == 2 && (1...3).contains(parts[0].count) && parts[1].count == 3 && !numPart.contains(where: \.isWhitespace)
+        guard isEuDec || isUsThou else { return nil }
+    } else if dotCount >= 1 && commaCount >= 1 {
+        guard let lastDot = compactNum.lastIndex(of: "."), let lastComma = compactNum.lastIndex(of: ",") else { return nil }
+        if lastDot > lastComma {
+            guard dotCount == 1 else { return nil }
+            let afterDot = compactNum[compactNum.index(after: lastDot)...]
+            guard afterDot.count == 2 else { return nil }
+        } else {
+            guard commaCount == 1 else { return nil }
+            let afterComma = compactNum[compactNum.index(after: lastComma)...]
+            guard afterComma.count == 2 else { return nil }
+        }
     } else {
         guard digits >= 2 else { return nil }
     }
     return foundMarker
+}
+
+/// 判断币值/数值是否携带欧陆两位逗号小数（如 `12,13 €`、`1 245,13 €`）或常规小数点小数。
+private func hasDecimalFractionMarker(_ text: String) -> Bool {
+    if text.contains(".") { return true }
+    if let idx = text.lastIndex(of: ",") {
+        let after = text[text.index(after: idx)...].prefix(while: { $0.isASCII && $0.isNumber })
+        return after.count == 2
+    }
+    return false
 }
 
 /// 判断文本是否为结构完整的纯货币数值单元格（如 `A$125.13`、`HK$45.00`、`¥1,234`、`125.13 ₽`、`($125.13)`）。
@@ -5357,16 +5655,19 @@ func shouldPreserveMicroStage1(old: OcrCandidateLine, over cleanLines: [OcrCandi
         if oldTrim.hasSuffix("%") && !newJoined.hasSuffix("%") {
             return true
         }
-        if oldTrim.contains(".") && !newJoined.contains(".") {
+        if hasDecimalFractionMarker(oldTrim) && !hasDecimalFractionMarker(newJoined) {
             return true
         }
     }
-    // 3) 旧框已是结构完整的币值（如 `A$125.13`/`HK$45.00`/`¥1,234`/`125.13 ₽`），新候选丢掉币种前缀/币号或结构破损（如 `A$125.13 → $125.13`/`A$125.1`/`AS125.13`）-> 拒绝替换；
+    // 3) 旧框已是结构完整的币值（如 `A$125.13`/`HK$45.00`/`¥1,234`/`125.13 ₽`/`1 245,13 €`），新候选丢掉币种前缀/币号、丢小数分隔符或结构破损 -> 拒绝替换；
     //    但允许阶段二从裸 `$` 向左补回缺失的 1..=2 字母币种前缀（如 `$125.13 → A$125.13`、`$45.00 → HK$45.00`）
     if old.confidence >= 0.5, let oldMarker = extractWellFormedCurrencyMarker(oldTrim) {
         guard let newMarker = extractWellFormedCurrencyMarker(newJoined),
               newMarker == oldMarker
                 || (oldMarker == "$" && newMarker.hasSuffix("$") && newMarker.count > oldMarker.count) else {
+            return true
+        }
+        if hasDecimalFractionMarker(oldTrim) && !hasDecimalFractionMarker(newJoined) {
             return true
         }
     }
@@ -5388,7 +5689,7 @@ func shouldPreserveMicroStage1(old: OcrCandidateLine, over cleanLines: [OcrCandi
             if oldParts[idx].hasSuffix("%") && !newParts[idx].hasSuffix("%") {
                 return true
             }
-            if oldParts[idx].contains(".") && !newParts[idx].contains(".") {
+            if hasDecimalFractionMarker(oldParts[idx]) && !hasDecimalFractionMarker(newParts[idx]) {
                 return true
             }
         }
@@ -5458,17 +5759,28 @@ private func isSingleStrongNumeric(_ trimmed: String) -> Bool {
 
     guard letterCounts(work).all == 0 else { return false }
 
-    // 拒绝含内部空白隔开的两组纯数字或游离减号（如图表刻度 `20 40`、`0 50 100`、`10 - 20`），同时保留币号/单位与数字间的单空格（`R$ 125.13`、`125.13 ₽`、`250 g`）
-    let rawWorkScalars = Array(work.unicodeScalars)
-    var seenDigitBeforeSpace = false
-    var seenSpaceAfterDigit = false
-    for sc in rawWorkScalars {
-        if CharacterSet.decimalDigits.contains(sc) {
-            if seenSpaceAfterDigit { return false }
-            seenDigitBeforeSpace = true
-        } else if CharacterSet.whitespacesAndNewlines.contains(sc) {
-            if seenDigitBeforeSpace { seenSpaceAfterDigit = true }
-        } else if seenSpaceAfterDigit && "+-−".unicodeScalars.contains(sc) {
+    // `[R7-P1-1]` 区分「合法千位空格分组数值」（`1 245,13 €` / `$1 245.13` / `1 245 678,90 €` / `1 245 g`）与「图表纯整数刻度/游离减号」（`20 40` / `0 50 100` / `100 200` / `10 - 20`），
+    // 同时保留币号/单位与数字间的单空格（`R$ 125.13`、`125.13 ₽`、`250 g`）并拒绝空格分隔冲突串（`$ - 12.50%`）。
+    let trimmedWork = work.trimmingCharacters(in: .whitespacesAndNewlines)
+    var coreForSpaceCheck = trimmedWork
+    var coreHasCurrencyOrPct = hasCurrencyPrefixLetter || hasUnitSuffix
+    if let firstSc = coreForSpaceCheck.unicodeScalars.first, currencySymbols.contains(firstSc) {
+        coreHasCurrencyOrPct = true
+        coreForSpaceCheck = String(coreForSpaceCheck.unicodeScalars.dropFirst()).trimmingCharacters(in: .whitespacesAndNewlines)
+    } else if let lastSc = coreForSpaceCheck.unicodeScalars.last, currencySymbols.contains(lastSc) {
+        coreHasCurrencyOrPct = true
+        coreForSpaceCheck = String(coreForSpaceCheck.unicodeScalars.dropLast()).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+    if coreForSpaceCheck.hasSuffix("%") {
+        coreHasCurrencyOrPct = true
+        coreForSpaceCheck = String(coreForSpaceCheck.dropLast()).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+    if coreForSpaceCheck.contains(where: \.isWhitespace) {
+        guard isValidSpaceGroupedNumericCore(
+            coreForSpaceCheck,
+            hasTypedContext: coreHasCurrencyOrPct,
+            hadLeadingSign: hadLeadingSign
+        ) else {
             return false
         }
     }
@@ -5519,20 +5831,21 @@ private func isSingleStrongNumeric(_ trimmed: String) -> Bool {
     return digits >= 4
 }
 
-/// 判断文本是否为由 2..=3 个独立强数值组成的复合单元格（如 `$12.13 -10%`、`$12.13-10%`、`A$84.57 -50%`、`€45.00 +15%`），
-/// 要求每段各自满足 `isSingleStrongNumeric`（屏蔽 `10 20`/`0 50 100` 图表刻度并排）且至少含一个币种/百分比/量纲标记。
+/// 判断文本是否为由 2..=3 个独立强数值组成的复合单元格（如 `$12.13 -10%`、`$12.13-10%`、`A$84.57 -50%`、`€45.00 +15%`、`$12.13 / $1.00`、`1 245,13 € -10%`），
+/// 要求每段各自满足 `isSingleStrongNumeric` 且每段都自带币种/百分号标记（防止 `12.13 30.24 €` 或 `20 40` 等漏币号/并排刻度被误放行）。
 func isWellFormedCompoundNumeric(_ text: String) -> Bool {
     let parts = splitCompoundNumericParts(text)
     guard parts.count >= 2 && parts.count <= 3 else { return false }
     let currencySymbols: Set<UnicodeScalar> = Set("$€£¥₹₩₽฿₫₴₺₪₱₦¢".unicodeScalars)
-    var hasTypedMarker = false
+    let cjkCurrencies: Set<Character> = Set(["元", "块", "円", "원"])
     for part in parts {
         guard isSingleStrongNumeric(part) else { return false }
-        if part.contains("%") || part.unicodeScalars.contains(where: { currencySymbols.contains($0) }) {
-            hasTypedMarker = true
-        }
+        let partHasMarker = part.contains("%")
+            || part.unicodeScalars.contains(where: { currencySymbols.contains($0) })
+            || part.contains(where: { cjkCurrencies.contains($0) })
+        guard partHasMarker else { return false }
     }
-    return hasTypedMarker
+    return true
 }
 
 /// 阶段二高置信数值/金额/规格救回判据：
@@ -6051,14 +6364,19 @@ private func recheckCurrencyPercentConflictCells(
     return updated
 }
 
-/// `[R6-P2-PM]` 像素级几何判定数值框首字形是否为无衬线 `±`（对称 `+` 十字 + 独立空白隔离行 + 底部齐宽独立横杠且下方无竖笔穿出），
-/// 严格排斥 `+`（无底部独立横杠）、`‡`（竖笔穿出下横杠且无空白隔离行）、`t`（非对称钩尾）、`₺`/`#`/`士`（无独立空白隔离行或横杠不对称）。
-func leadingGlyphIsPlusMinus(_ line: OcrCandidateLine, in raster: Raster) -> Bool {
+/// `[R6-P2-PM / R7-P2-PM]` 像素级几何判定数值框首字形是否为无衬线 `±`，返回 `(isPM, glyphRightX, inkThresh, bg, gy0, gy1)`：
+/// 1) 支持常规有空白隔离行的 `±`（如 14px/13px Bold `7×11`/`7×7`）以及小字号 Regular 零间隙紧密 `±`（如 14px/13px Regular `6×8`，严格要求顶/底竖笔对称且十字横杠与底横杠左右边缘齐宽，杜绝 `士`/`土`/`‡`/`†`/`+`/`t`/`₺`/`=` 误判）；
+/// 2) 当紧随数字（如 `2`）在最底基线行与 `±` 粘连时，改按上部行寻找首个列空隙精确剥离前导字形。
+private func inspectLeadingPlusMinusGlyph(
+    _ line: OcrCandidateLine,
+    in raster: Raster
+) -> (isPM: Bool, gx0: Int, gx1: Int, gy0: Int, gy1: Int, inkThresh: Int, bg: (Int, Int, Int)) {
+    let fail = (false, 0, 0, 0, 0, 0, (0, 0, 0))
     let x0 = max(0, clampPixel(line.x.rounded(.down)))
     let y0 = max(0, clampPixel(line.y.rounded(.down)))
     let x1 = min(raster.width, clampPixel((line.x + line.w).rounded(.up)))
     let y1 = min(raster.height, clampPixel((line.y + line.h).rounded(.up)))
-    guard x1 - x0 >= 14, y1 - y0 >= 8 else { return false }
+    guard x1 - x0 >= 14, y1 - y0 >= 7 else { return fail }
 
     // 从框四周边线取中位背景色（同时适配浅底黑字与深底白字）
     var rs: [Int] = []
@@ -6090,45 +6408,68 @@ func leadingGlyphIsPlusMinus(_ line: OcrCandidateLine, in raster: Raster) -> Boo
             if d > maxDist { maxDist = d }
         }
     }
-    guard maxDist >= 120 else { return false }
-    // 采用 55% 实笔阈值剥离 CoreText/FreeType 浅灰抗锯齿光晕，既清出 `±` 与后续数字的列间隙及 `+`/`-` 间的实笔隔离行，
-    // 又不削弱 `士`/`‡` 内部的实黑竖笔（luminance < 30）
+    guard maxDist >= 120 else { return fail }
     let inkThresh = max(90, maxDist * 55 / 100)
 
-    // 扫描最左独立字形列区间（遇首个空列即停，精确切出前导符号与后续数字）
-    let scanRight = min(x1, x0 + max(18, (y1 - y0) * 2))
-    var gx0 = -1
-    var gx1 = -1
-    for x in x0..<scanRight {
-        var colInk = false
-        for y in y0..<y1 {
-            if colorDistance(raster.rgb(x, y), bg) >= inkThresh {
-                colInk = true
+    func scanLeadingSpan(yLo: Int, yHi: Int, maxX: Int) -> (Int, Int) {
+        var gx0 = -1
+        var gx1 = -1
+        for x in x0..<maxX {
+            var colInk = false
+            for y in yLo..<yHi {
+                if colorDistance(raster.rgb(x, y), bg) >= inkThresh {
+                    colInk = true
+                    break
+                }
+            }
+            if colInk {
+                if gx0 < 0 { gx0 = x }
+                gx1 = x + 1
+            } else if gx0 >= 0 {
                 break
             }
         }
-        if colInk {
-            if gx0 < 0 { gx0 = x }
-            gx1 = x + 1
-        } else if gx0 >= 0 {
-            break
-        }
+        return (gx0, gx1)
     }
-    guard gx0 >= 0, gx1 - gx0 >= 5 else { return false }
-    let gw = gx1 - gx0
 
-    var gy0 = y1
-    var gy1 = y0
-    for y in y0..<y1 {
-        for x in gx0..<gx1 {
-            if colorDistance(raster.rgb(x, y), bg) >= inkThresh {
-                if y < gy0 { gy0 = y }
-                if y + 1 > gy1 { gy1 = y + 1 }
+    func verticalBounds(gx0: Int, gx1: Int) -> (Int, Int) {
+        var gy0 = y1
+        var gy1 = y0
+        for y in y0..<y1 {
+            for x in gx0..<gx1 {
+                if colorDistance(raster.rgb(x, y), bg) >= inkThresh {
+                    if y < gy0 { gy0 = y }
+                    if y + 1 > gy1 { gy1 = y + 1 }
+                }
+            }
+        }
+        return (gy0, gy1)
+    }
+
+    let scanRight = min(x1, x0 + max(18, (y1 - y0) * 2))
+    var (gx0, gx1) = scanLeadingSpan(yLo: y0, yHi: y1, maxX: scanRight)
+    guard gx0 >= 0, gx1 - gx0 >= 5 else { return fail }
+    var (gy0, gy1) = verticalBounds(gx0: gx0, gx1: gx1)
+    var gw = gx1 - gx0
+    var gh = gy1 - gy0
+
+    // 若首字形在基线或中下部与后续数字（如 `2` 基线或 `4` 中下横杠）粘连导致过宽，逐级改按上部行切分首个独立字形列再回算全高
+    if gh >= 7 && Double(gw) > Double(gh) * 1.15 {
+        for upperHi in [max(gy0 + 5, gy1 - 2), gy0 + max(4, (gh * 60) / 100)] {
+            if Double(gw) <= Double(gh) * 1.15 { break }
+            if upperHi > gy0 && upperHi < gy1 {
+                let (ugx0, ugx1) = scanLeadingSpan(yLo: gy0, yHi: upperHi, maxX: min(x1, gx0 + max(14, gh * 2)))
+                if ugx0 >= 0 && ugx1 - ugx0 >= 5 && ugx1 < gx1 {
+                    gx0 = ugx0
+                    gx1 = ugx1
+                    (gy0, gy1) = verticalBounds(gx0: gx0, gx1: gx1)
+                    gw = gx1 - gx0
+                    gh = gy1 - gy0
+                }
             }
         }
     }
-    let gh = gy1 - gy0
-    guard gh >= 8, Double(gw) <= Double(gh) * 1.35, Double(gw) >= Double(gh) * 0.40 else { return false }
+    guard gh >= 7, Double(gw) <= Double(gh) * 1.35, Double(gw) >= Double(gh) * 0.40 else { return fail }
 
     struct RowInfo {
         let count: Int
@@ -6171,9 +6512,10 @@ func leadingGlyphIsPlusMinus(_ line: OcrCandidateLine, in raster: Raster) -> Boo
     }
     botBarStart += 1
     let botBarH = botBarEnd - botBarStart + 1
-    guard botBarH >= 1, botBarH <= max(4, gh * 35 / 100), botBarStart >= gh / 2 else { return false }
+    guard botBarH >= 1, botBarH <= max(4, gh * 35 / 100), botBarStart >= gh / 2 else { return fail }
 
-    // 2) 底横杠上方须存在完全无墨的水平空白隔离行（彻底排除 `士`/`‡`/`#`/`₺`）
+    // 2) 底横杠上方优先查找完全无墨的水平空白隔离行；
+    //    若在小字号常规体/CoreText 13px 粗体（`gh <= 10 && botBarH <= 2`）中 `+` 竖笔直抵底横杠（无空行），则启用更严格的对称齐边零间隙分支。
     var gapRow = -1
     let gapSearchLo = max(2, botBarStart - max(3, gh / 4))
     if botBarStart - 1 >= gapSearchLo {
@@ -6184,23 +6526,31 @@ func leadingGlyphIsPlusMinus(_ line: OcrCandidateLine, in raster: Raster) -> Boo
             }
         }
     }
-    guard gapRow >= 3 else { return false }
-    // 确保隔离行与底横杠之间没有残留宽横笔或墨点
-    if gapRow + 1 < botBarStart {
-        for y in (gapRow + 1)..<botBarStart {
-            if rows[y].count > 0 { return false }
+    let zeroGapTight: Bool
+    var upEnd: Int
+    if gapRow >= 3 {
+        if gapRow + 1 < botBarStart {
+            for y in (gapRow + 1)..<botBarStart {
+                if rows[y].count > 0 { return fail }
+            }
         }
+        zeroGapTight = false
+        upEnd = gapRow - 1
+        while upEnd >= 0 && rows[upEnd].count == 0 { upEnd -= 1 }
+    } else if gh <= 10 && botBarH <= 2 && botBarStart >= 5 {
+        zeroGapTight = true
+        upEnd = botBarStart - 1
+    } else {
+        return fail
     }
 
-    var upEnd = gapRow - 1
-    while upEnd >= 0 && rows[upEnd].count == 0 { upEnd -= 1 }
     let upH = upEnd + 1
-    guard upH >= 5 else { return false }
+    guard upH >= 5 else { return fail }
 
     // 3) 上半部须为对称 `+` 十字：中部宽横杠 + 上下两端均为居中窄竖笔
     let upMidLo = max(1, upH / 5)
     let upMidHi = min(upH - 2, upH - 1 - max(1, upH / 5))
-    guard upMidLo <= upMidHi else { return false }
+    guard upMidLo <= upMidHi else { return fail }
 
     var crossStart = -1
     var crossEnd = -1
@@ -6210,63 +6560,245 @@ func leadingGlyphIsPlusMinus(_ line: OcrCandidateLine, in raster: Raster) -> Boo
             crossEnd = y
         }
     }
-    guard crossStart >= 1, crossEnd <= upEnd - 1 else { return false }
+    guard crossStart >= 1, crossEnd <= upEnd - 1 else { return fail }
     let crossH = crossEnd - crossStart + 1
-    guard crossH <= max(4, upH * 45 / 100) else { return false }
-    // 确保十字横杠内部所有行均为连续满宽横笔（排除两道细横杠夹空行伪装成单道横杠）
+    guard crossH <= max(4, upH * 45 / 100) else { return fail }
     for y in crossStart...crossEnd {
         guard rows[y].span >= minBarSpan && rows[y].runs == 1 && rows[y].count * 100 >= rows[y].span * 72 else {
-            return false
+            return fail
         }
     }
 
     let glyphCenterX = Double(gx0 + gx1 - 1) * 0.5
-    let maxStemSpan = max(2, Int((Double(gw) * 0.48).rounded(.up)))
-    let maxCenterDrift = max(1.5, Double(gw) * 0.22)
+    let maxStemSpan = zeroGapTight ? max(2, (gw * 45) / 100) : max(2, Int((Double(gw) * 0.48).rounded(.up)))
+    let maxCenterDrift = zeroGapTight ? max(1.0, Double(gw) * 0.20) : max(1.5, Double(gw) * 0.22)
 
-    func checkStem(_ range: ClosedRange<Int>) -> Bool {
+    func checkStem(_ range: ClosedRange<Int>) -> Int {
         var stemRows = 0
         for y in range {
             let ri = rows[y]
-            guard ri.count > 0, ri.runs == 1, ri.span <= maxStemSpan else { return false }
+            guard ri.count > 0, ri.runs == 1, ri.span <= maxStemSpan else { return -1 }
             let cx = Double(ri.left + ri.right) * 0.5
-            guard abs(cx - glyphCenterX) <= maxCenterDrift else { return false }
+            guard abs(cx - glyphCenterX) <= maxCenterDrift else { return -1 }
             stemRows += 1
         }
-        return stemRows >= 1
+        return stemRows
     }
-    guard checkStem(0...(crossStart - 1)), checkStem((crossEnd + 1)...upEnd) else { return false }
+    let topStemRows = checkStem(0...(crossStart - 1))
+    let botStemRows = checkStem((crossEnd + 1)...upEnd)
+    guard topStemRows >= 1, botStemRows >= 1 else { return fail }
+
+    if zeroGapTight {
+        // 零间隙紧贴分支严格校验：上下竖笔均 >=2 行且对称，十字横杠与底横杠宽度 >=85% 且严格齐边等宽（彻底排除 `士`/`土`/`t`/`₺`/`#`）
+        guard crossH <= 2,
+              topStemRows >= 2,
+              botStemRows >= 2,
+              abs(topStemRows - botStemRows) <= 1 else {
+            return fail
+        }
+        let cr = rows[crossStart]
+        let br = rows[botBarStart]
+        guard cr.span * 100 >= gw * 85,
+              br.span * 100 >= gw * 85,
+              cr.left == br.left,
+              cr.right == br.right,
+              cr.span == br.span else {
+            return fail
+        }
+    }
 
     let crossCenterX = Double(rows[crossStart].left + rows[crossStart].right) * 0.5
     let botCenterX = Double(rows[botBarStart].left + rows[botBarStart].right) * 0.5
-    return abs(crossCenterX - botCenterX) <= maxCenterDrift
+    guard abs(crossCenterX - botCenterX) <= maxCenterDrift else { return fail }
+    return (true, gx0, gx1, gy0, gy1, inkThresh, bg)
 }
 
-/// 修正 Apple Vision 将无衬线 `±` 误读为 `‡`/`†`/`₺`/`士`/`#`/`+`/`t`/`1`/`I`/`l`/`$` 的数值单元格（仅当像素几何确认首字形确为 `±` 时替换首字符）。
+func leadingGlyphIsPlusMinus(_ line: OcrCandidateLine, in raster: Raster) -> Bool {
+    inspectLeadingPlusMinusGlyph(line, in: raster).isPM
+}
+
+/// `[R7-P1-1 / QC-P1-1]` 统计首字形 `±` 右侧到小数点/逗号（或末尾 `%`）之前的整数位高字形数量及最宽单字形宽，
+/// 用于无歧义区分 Vision「吞掉 `±`」与「把 `±` 误读为 `1`」：
+/// - 兼容小数点 `.` 与欧陆小数逗号 `,`；
+/// - 整数百分比（如 `±5%` / `±50%`）正确剔除末尾 `%`（含 `%` 拆成多水平片的情形），严防 `15% → ±15%` 静默篡改；
+/// - 返回 `maxRunWidth`，在两数字水平粘连时拒绝误删首位 `'1'`。
+private func countTallGlyphsAfterLeadingBeforeDecimal(
+    line: OcrCandidateLine,
+    afterX: Int,
+    gy0: Int,
+    gy1: Int,
+    inkThresh: Int,
+    bg: (Int, Int, Int),
+    hasDecimal: Bool,
+    hasTrailingPercent: Bool,
+    in raster: Raster
+) -> (count: Int, maxRunWidth: Int) {
+    let x1 = min(raster.width, clampPixel((line.x + line.w).rounded(.up)))
+    let y0 = max(0, clampPixel(line.y.rounded(.down)))
+    let y1 = min(raster.height, clampPixel((line.y + line.h).rounded(.up)))
+    let gh = max(1, gy1 - gy0)
+    guard afterX < x1 else { return (0, 0) }
+
+    var runs: [(x0: Int, x1: Int, top: Int, bot: Int)] = []
+    var inRun = false
+    var rx0 = 0
+    var rTop = y1
+    var rBot = y0
+    for x in afterX..<x1 {
+        var cTop = y1
+        var cBot = y0
+        for y in y0..<y1 {
+            if colorDistance(raster.rgb(x, y), bg) >= inkThresh {
+                if y < cTop { cTop = y }
+                if y + 1 > cBot { cBot = y + 1 }
+            }
+        }
+        if cBot > cTop {
+            if !inRun {
+                inRun = true
+                rx0 = x
+                rTop = cTop
+                rBot = cBot
+            } else {
+                if cTop < rTop { rTop = cTop }
+                if cBot > rBot { rBot = cBot }
+            }
+        } else if inRun {
+            runs.append((rx0, x, rTop, rBot))
+            inRun = false
+        }
+    }
+    if inRun { runs.append((rx0, x1, rTop, rBot)) }
+
+    // 整数百分比（无小数分隔符且以 `%` 结尾）时，从右端剥离末尾 `%` 字形（含可能拆开的左上圈/斜线/右下圈）。
+    // 若最右 run 本身已是完整连通 `%` 字形，严禁继续向左剥离，避免把 `±11%`/`±21%` 紧邻 `%` 的窄数字 `'1'` 误删！
+    var effectiveRuns = runs
+    if !hasDecimal && hasTrailingPercent && !effectiveRuns.isEmpty {
+        let lastRun = effectiveRuns.removeLast()
+        let pctRight = lastRun.x1
+        let lastH = lastRun.bot - lastRun.top
+        let lastW = lastRun.x1 - lastRun.x0
+        let lastIsCompletePercent = lastH >= max(5, gh * 60 / 100) && lastW >= max(5, gh * 55 / 100)
+        if !lastIsCompletePercent {
+            var curLeft = lastRun.x0
+            var strippedTall = lastH >= max(5, gh * 60 / 100)
+            let maxPctWidth = max(6, Int((Double(gh) * 1.05).rounded(.up)))
+            while let prev = effectiveRuns.last,
+                  curLeft - prev.x1 <= 2,
+                  pctRight - prev.x0 <= maxPctWidth {
+                let prevH = prev.bot - prev.top
+                let isSmallRing = prevH < max(5, gh * 60 / 100)
+                if isSmallRing {
+                    curLeft = prev.x0
+                    effectiveRuns.removeLast()
+                    // 若已剥离斜线后再剥离左上小圈，说明整枚 `%` 已剥离完毕，立即中止
+                    if strippedTall { break }
+                } else if !strippedTall && effectiveRuns.count >= 2 {
+                    // 仅允许剥离至多 1 片全高斜线体，绝不可再吃掉其左侧的数字字形
+                    strippedTall = true
+                    curLeft = prev.x0
+                    effectiveRuns.removeLast()
+                } else {
+                    break
+                }
+            }
+        }
+    }
+
+    var tallCount = 0
+    var maxRunW = 0
+    for r in effectiveRuns {
+        let rh = r.bot - r.top
+        let rw = r.x1 - r.x0
+        // 遇到底部小圆点（`.`）或窄下伸小数逗号（`,`）即止，仅计小数点/逗号前的整数位数字字形
+        let isLowDotOrComma = rh <= max(4, gh * 52 / 100) && rw <= max(3, gh * 45 / 100) && r.top >= gy0 + gh * 48 / 100
+        if hasDecimal && isLowDotOrComma { break }
+        if rh >= max(5, gh * 60 / 100) {
+            tallCount += 1
+            if rw > maxRunW { maxRunW = rw }
+        }
+    }
+    return (tallCount, maxRunW)
+}
+
+/// 修正 Apple Vision 将无衬线 `±` 误读为 `‡`/`†`/`₺`/`士`/`#`/`+`/`t`/`=`/`*`/`1`/`I`/`l`/`$` 或直接吞掉 `±` 的数值单元格（仅当像素几何确认首字形确为 `±` 时修正）。
 private func fixMisreadPlusMinusLeadingGlyph(chosen: [OcrCandidateLine], raster: Raster) -> [OcrCandidateLine] {
-    let confusables: Set<Character> = Set(["‡", "†", "₺", "士", "#", "+", "t", "1", "I", "l", "$"])
+    let nonDigitConfusables: Set<Character> = Set(["‡", "†", "₺", "士", "#", "+", "t", "=", "*", "I", "l", "$"])
     var updated = chosen
     var changed = false
     for i in updated.indices {
         let line = updated[i]
         guard line.h <= 44.0 else { continue }
         let trimmed = line.text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard trimmed.count >= 3, let first = trimmed.first, confusables.contains(first) else { continue }
-        let rest = String(trimmed.dropFirst()).trimmingCharacters(in: .whitespaces)
-        guard rest.filter(\.isNumber).count >= 1,
-              rest.contains(".") || rest.contains("%"),
-              isWellFormedComparatorNumeric("+" + rest) else {
-            continue
-        }
-        guard leadingGlyphIsPlusMinus(line, in: raster) else { continue }
-        let fixedText = "±" + String(trimmed.dropFirst())
-        var fixedWords = line.words
-        if !fixedWords.isEmpty, fixedWords[0].text.first == first {
-            fixedWords[0] = OcrWordBox(
-                text: "±" + String(fixedWords[0].text.dropFirst()),
-                x: fixedWords[0].x,
-                w: fixedWords[0].w
+        guard trimmed.count >= 3, let first = trimmed.first else { continue }
+        let isNonDigitConfusable = nonDigitConfusables.contains(first)
+        let isLeadingDigit = first.isASCII && first.isNumber
+        guard isNonDigitConfusable || isLeadingDigit else { continue }
+
+        let fixedText: String
+        let replaceFirst: Bool
+        if isNonDigitConfusable {
+            let rest = String(trimmed.dropFirst()).trimmingCharacters(in: .whitespaces)
+            guard rest.filter(\.isNumber).count >= 1,
+                  rest.contains(".") || rest.contains(",") || rest.contains("%"),
+                  isWellFormedComparatorNumeric("+" + rest) else {
+                continue
+            }
+            guard leadingGlyphIsPlusMinus(line, in: raster) else { continue }
+            fixedText = "±" + String(trimmed.dropFirst())
+            replaceFirst = true
+        } else {
+            let hasDecimal = trimmed.contains(".") || trimmed.contains(",")
+            let hasPct = trimmed.hasSuffix("%")
+            guard hasDecimal || hasPct,
+                  isWellFormedComparatorNumeric("+" + trimmed) else {
+                continue
+            }
+            let info = inspectLeadingPlusMinusGlyph(line, in: raster)
+            guard info.isPM else { continue }
+            let intPrefix = String(trimmed.prefix(while: { $0.isASCII && $0.isNumber }))
+            guard !intPrefix.isEmpty else { continue }
+            let gh = max(1, info.gy1 - info.gy0)
+            let stats = countTallGlyphsAfterLeadingBeforeDecimal(
+                line: line,
+                afterX: info.gx1,
+                gy0: info.gy0,
+                gy1: info.gy1,
+                inkThresh: info.inkThresh,
+                bg: info.bg,
+                hasDecimal: hasDecimal,
+                hasTrailingPercent: hasPct,
+                in: raster
             )
+            let singleDigitWidthCap = Int((Double(gh) * 1.15).rounded(.up))
+            if stats.count == intPrefix.count {
+                // Vision 完整吞掉了前导 `±`（如 `±197.57% -> 197.57%`、`±77.48% -> 77.48%`、`±50% -> 50%`）：前置补回 `±`
+                fixedText = "±" + trimmed
+                replaceFirst = false
+            } else if first == "1" && intPrefix.count >= 2 && stats.count == intPrefix.count - 1 && stats.maxRunWidth <= singleDigitWidthCap {
+                // Vision 将前导 `±` 误读成 `1`（如 `±45.83% -> 145.83%`、`±5% -> 15%`），且后续无双数字粘连宽块：替换首字符为 `±`
+                fixedText = "±" + String(trimmed.dropFirst())
+                replaceFirst = true
+            } else {
+                continue
+            }
+        }
+
+        var fixedWords = line.words
+        if !fixedWords.isEmpty {
+            if replaceFirst, fixedWords[0].text.first == first {
+                fixedWords[0] = OcrWordBox(
+                    text: "±" + String(fixedWords[0].text.dropFirst()),
+                    x: fixedWords[0].x,
+                    w: fixedWords[0].w
+                )
+            } else if !replaceFirst {
+                fixedWords[0] = OcrWordBox(
+                    text: "±" + fixedWords[0].text,
+                    x: fixedWords[0].x,
+                    w: fixedWords[0].w
+                )
+            }
         }
         updated[i] = OcrCandidateLine(
             text: fixedText,
