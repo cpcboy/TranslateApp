@@ -4,6 +4,29 @@
 
 ## [Unreleased]
 
+### 修复 · 2026-11-30（第五次独立复核全量闭环） — 欧元空格千位/邻近字体 `±` OCR 与比较符/复合报价/交易语义/单位换算/大写收据/高精度校验修复
+
+**背景**
+
+- 针对 2026-11-29 第五次独立复核报告（`2026-11-29_SENSE_截屏修复第五次独立复核_84746e8.html`）检出的 **3 项 P1 + 1 项 P2 好译文退化（13 例误杀）+ 邻近字体/字号 `±` 阈值表失守（`rowBold13`/`rowRegular14`/`rowRegular13`/`tol13` 均为 `0/12`、`tol15` 为 `10/12`）**（含冻结 297 例 + 新增 99 例 = 396 例协议矩阵、4 组多块表格、32 张 OCR 表格与 26 项原生调试二进制 E2E），逐条在真机复现并全量闭合（代码提交 `e01a76a`；分支合主干、升级版本号、重打通用 `.dmg` 与发布 Release 仍待用户单次授权）。
+
+**改动内容**
+
+1. **空格千位分组欧元表完整召回与邻近字体/字号 `±` 精准还原（`[R7-P1-1]` `[R7-P2-PM]`）**（`sense/src-tauri/tools/ocr.swift`）：
+   - **空格千位分组数值结构化解析与 14px 逗号下伸微字救回**：`splitCompoundNumericParts` 与 `isSingleStrongNumeric` 原生识别标准 3 位空格千位分组（如 `1 245,13 €`、`1 245,13 € -10%`、`1 245.13 USD`，含 NBSP/NNBSP 兼容），同时继续拦截非 3 位并排图表刻度（`0 50 100`/`20 40`/`0 100%`）；将 `isUnderResolvedWideMicroBox` 实际笔画纵高上限由 `13px` 放宽至 `14px`，修复 2300×1700 14px 法语欧元表因小数逗号 `,` 下伸 1px 绕过阶段二 2× 救回的盲区。装机版实测 `frB.png` 由 `31/60` 升至 **`60/60`**（`lit=59`，原生 E2E 实发 **`60/60`**）、`frNbsp` 由 `31/60` 升至 **`60/60`**、`fr15` 由 `24/60` 升至 **`58/60`**（x86_64 `60/60`）、`fr13` 达 **`60/60`**。
+   - **邻近字体/字号 `±` 像素几何还原与整数百分比剥离守卫**：扩展 `leadingGlyphIsPlusMinus` 与 `fixMisreadPlusMinusLeadingGlyph`，支持 13–15px Bold/Regular 无衬线体、CoreText Bold13 零间隙 `±`（严格齐宽双横杠且 `botBarH <= 2` / `maxStemSpan <= 45%` 防误判真 `+`/`‡`/`士`/`土`/`*`/`#`/`₺`）及 `±45.83%` `'4'` 下横杠二次上分（`gy0 + gh * 60 / 100`）；`countTallGlyphsAfterLeadingBeforeDecimal` 保存末端 `%` 连通判据与 `strippedTall` 状态，绝不把紧邻 `%` 的窄数字 `'1'` 误删（`±11%` 连通/拆片与 `±21%` 像素自检 100% 精确恢复）。6 张 `±` 阈值表（`rowP`/`rowBold13`/`rowRegular14`/`rowRegular13`/`tol13`/`tol15`）在 arm64 与 x86_64 Rosetta 上均达 **`72/72`（全 `12/12 ±`）**（修前 `22/72`），负例画布 `0` 误插、27 张既有夹具 `diffs = 0`。
+2. **比较符/复合报价精确验值、交易条款语义完整核对与 13 例好译文零误杀（`[R7-P1-2]` `[R7-P1-3]` `[R7-P2-1]`）**（`sense/src-tauri/src/capture.rs`）：
+   - **比较符、复合报价折扣与纯数值小数截断校验**：`ScalarNumericExpr` 引入 `Comparator`（`None/Lt/Le/Gt/Ge/SoftLe/SoftGe/Plus/Minus/PlusMinus`）、有向币种兼容与 `NUM_SCALE = 10^9`（支持 5+ 位小数精确比对，全路径 `checked_mul`/`checked_add` 零溢出 panic）；`ParsedNumericExpr` 新增 `Compound` 分支校验同一单元格内 2–3 段价格+折扣（拦截 `$12.13 -10% → $12.13` / `$12.13 -1%` / `$21.13 -10%` / `A$12.50 → A$12.5` / `A$12.13 -10% → $12.13 -10%`），`looks_like_code_or_command` 豁免纯结构化比较表达（如 `<30 days`）防止绕过校验，并支持单位换算等价（`kg↔g`、`h↔min`、`L↔ml`、`day↔week`、`km↔m`）与中文财务大写收据（`人民币壹佰贰拾叁元肆角伍分 → CNY 123.45`）及紧凑符号界限（`不得超过百分之二十三点五 → ≤23.5%`、`至少五十美元 → ≥ $50`）与如实简短费率标签（`Return postage: $12.`、`Baggage fee: $30.`）。
+   - **交易条款双语语义完整性核对**：新增 `has_transactional_semantic_mismatch`、`extract_sentence_quantities`（覆盖中/英数字、数量级 `万`/`亿`/`million`、连字符与英文区间 `10-20%`/`10 to 20 dollars`/`$10–20`/`USD 10-20`、折数含非折扣折叠词 `三折页`/`三折手机`/`三折伞` 排除、负百分比动词等价）、`detect_semantic_topics`、`detect_bound_directions`（含 `及以上`/`或以下`、`over A$50`、`never exceeds`/`no greater than`/`不大于`/`no less than`、后置 `$50 max` 及双边上下限非重叠 `local_bounds` 局部窗口隔离）、`has_per_customer_scope`、`has_benefit_or_action_prohibition` 与 `extract_party_obligations`（补齐 `don't pay`/`pay no`/`does not cover`/`不负责`/`不负担` 否定免责与动词 `store` 排除）。拦截金额/百分比/计件丢失篡改、上下限反转/丢弃/自相矛盾、主题错配（`退款↔运费`、`行李费↔餐费`）与双金额角色对调、禁令极性反转及买卖双方付款责任互换或单方丢失，同时保护日常高频句（`30 min`、`under the new policy`、`below`/`above`/`floor`/`Max paid $50`、`两块蛋糕`、`一元二次方程`、`请在 10 天内付款`）零误杀与零 UTF-8 越界。
+
+**对抗 Review 与验证**
+
+- **独立对抗复核（`a395b819`）**：四轮只读深审，累计检出并闭合 **30 项缺陷**——首轮 `1 P0 / 8 P1 / 8 P2 / 3 P3`（20 项，含超长数词 `i128` 溢出、`ocr.swift` 整数百分比 `±5%`/`±50%`/`±12.5%`、`$12.50 -10.5%` 误杀与 `A$12.50 → A$12.5`、日常高频词 `min`/`under`/`below`/`above`/`floor`/`Max`、数量级/后置 ISO/非货币元块/对称计数/区间/负百分比、双边上下限反转、无逗号责任互换、`A$` 裸回复等）；二轮 `0 P0 / 5 P1 / 2 P2 / 1 P3`（8 项，含 `±11%` 窄 `'1'` 误吞、`don't pay`/`pay no`/`不负责` 极性翻转、`及以上`/`over A$50`/`never exceeds`/`不大于`、`" to "` 死代码与 `10-20%` 区间、双边 `local_bounds` 跨金额串扰、`三折页`/`三折手机`/`三折伞`、负百分比动词等价与 `two hundred`/`we store`/`$50 max`）；三轮 `1 P0 / 0 P1 / 1 P2 / 0 P3`（2 项，抓出 `"请在 10 天内付款"` `tail_trim[..2]` UTF-8 字节边界 panic 及前置币号简写区间 `$10-20`/`$10 to 20`）；四轮终审签发 **`APPROVED`（`P0 = 0, P1 = 0, P2 = 0, P3 = 0`）**。
+- **验证证据**：
+  - 双架构 `swiftc -O`（`arm64`/`x86_64` `macos13.0`）零警告、`vtool minos 13.0`、`otool -L` 无 `SystemConfiguration`、双架构 `--selftest ok`（含 `±5%`/`±50%`/`±12.5%`/`±11%` 连通与拆片/`±21%`）；`npm run typecheck`、Vitest **32 文件 / 671 用例**、默认全并行 `cargo test --locked` 连续 **3/3 次 452 用例全绿**（`27.74s` / `24.80s` / `23.84s`，零警告，含新增 `r7_comparators_units_receipts_precision_compound_and_transactional_semantics`、`real_ocr_r7_euro_space_grouped_and_neighbor_font_plusminus`、`r7_adversarial_qc_counterexamples_regression`）。
+  - 第五次独立复核全量证据包在已安装 `/Applications/SENSE.app`（`12.58 MiB`，`Authority=SENSE Dev`，`codesign --verify --deep --strict` OK，PID 39222 存活，0 崩溃）与配对调试二进制上全绿：**`396/396`（`WRONG = 0`）** 协议矩阵（冻结 297 + 交易语义 99，修前交易组 `50/99` 含 36 漏拦 + 13 误杀）+ **4/4 多块表格全过**（修前 `2/4`）；32 张审计 OCR 夹具全绿（`frB 60/60 (lit=59)`、`frNbsp 60/60`、`fr15 58/60`、`fr13 60/60`、`dis14 60/60`、`rowP/rowBold13 60/60`、`rowRegular14/rowRegular13 59/60`、`tol13 52/60`、`tol15 54/60`，6 张 `±` 表 arm64 & x86_64 均 **`72/72 ±`**）、5 组关键表 5× 确定性 25/25 `unique=1`、负例画布 `4/4` 真 `±` 且 `0` 误插、27 张既有夹具 `diffs = 0`；**26 项原生 E2E 全绿**（`live.py` 16 项含 `price-euro 60/60`、`price-standard-broken` / `price-labels-broken` / `rule-omitted` / `rule-reversed` / `reverse-broken` 全部精准拦截重试、`extra.py` 7 项含 `bounds-symbol-new` 0 误杀与 `bounds-reverse`/`number`/`amounts-wrong`/`coin` 全拦、`signs.py` 3 项含 `signs-reverse` / `signs-wrong-cash` 全拦）。
+- **回滚方式**：代码回滚执行 `git revert e01a76a`（及对应文档提交，无数据迁移）；本机已安装应用退出 SENSE 后执行 `rm -rf /Applications/SENSE.app && cp -R ~/cpcsoft/SENSE-app-backups/SENSE-before-r7-audit-fix.app /Applications/SENSE.app && open /Applications/SENSE.app`（历次既有备份均完整保留）。
+
 ### 修复 · 2026-11-29（第四次独立复核全量闭环） — 复合报价折扣/`±`/`≤`/并发澳元 OCR 与短条款/精确验值/分句引号/全量字段/术语括注/繁中译日修复
 
 **背景**
