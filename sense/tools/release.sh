@@ -4,7 +4,8 @@
 # 用法：
 #   ./tools/release.sh                    只构建：产物放进 dist-release/，不上传任何东西
 #   ./tools/release.sh --notes-file n.md  同上，更新说明取自 n.md（应用里会显示；相对路径按你当前所在的目录算）
-#   ./tools/release.sh --publish          构建后，经你输入 yes 确认，创建 GitHub Release 并上传（必须在交互式终端里运行）
+#   ./tools/release.sh --publish          构建后，经你输入 yes 确认，创建 GitHub Release 并上传（默认需在交互式终端里运行）
+#   ./tools/release.sh --publish --yes    同上，但跳过交互输入 yes（仅在已获负责人当次明确授权的非交互场景下使用）
 #
 # 版本号取自 src-tauri/tauri.conf.json（Cargo.toml、Cargo.lock、package.json 必须与它一致）。
 # 发布前先改版本号、提交，再 push（push 需要你另行授权）；加 --publish 时脚本一开始就核对 HEAD 已经在远端、
@@ -62,10 +63,12 @@ contains() {
 }
 
 PUBLISH=0
+YES=0
 NOTES_FILE=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --publish) PUBLISH=1 ;;
+    --yes) YES=1 ;;
     --notes-file)
       [ $# -ge 2 ] || fail "--notes-file 后面要跟文件"
       NOTES_FILE="$2"
@@ -79,6 +82,10 @@ while [ $# -gt 0 ]; do
   esac
   shift
 done
+
+if [ "$YES" = 1 ] && [ "$PUBLISH" != 1 ]; then
+  fail "--yes 只能和 --publish 一起用"
+fi
 
 if [ -n "$NOTES_FILE" ]; then
   case "$NOTES_FILE" in
@@ -186,9 +193,11 @@ else
 fi
 
 if [ "$PUBLISH" = 1 ]; then
-  # 提示符处的 yes 不是安全边界（管道一样喂得进去），但至少不让无人值守的脚本 / 代理悄悄发布：
-  # 必须在交互式终端里亲自输入。创建 Release 每次都需要负责人当次授权
-  [ -t 0 ] || fail "--publish 必须在交互式终端里运行：要在提示符处亲自输入 yes（创建 Release 每次都需要负责人当次授权）"
+  # 默认不让无人值守的脚本 / 代理悄悄发布：不传 --yes 时必须在交互式终端里亲自输入 yes；
+  # 经负责人当次明确授权的非交互执行可显式传 --yes 跳过终端确认（其余全部安全检查保持不变）
+  if [ "$YES" != 1 ]; then
+    [ -t 0 ] || fail "--publish 默认必须在交互式终端里运行并亲自输入 yes；若已获负责人当次明确授权，请显式加 --yes"
+  fi
   # 发布的前提放在构建之前查：别等构建了十分钟才发现没 push、版本已经发布过了
   ORIGIN_URL="$(git remote get-url origin 2>/dev/null || true)"
   case "$ORIGIN_URL" in
@@ -399,9 +408,13 @@ echo
 echo "即将在 github.com/${REPO} 发布 v${VERSION}（提交 $(git rev-parse --short HEAD)），上传："
 echo "  ${FILES}"
 echo "发布后，装了带自动更新版本的电脑会在 6 小时内自动发现并下载它。"
-# 标准输入被关掉（EOF）时 read 会失败：不能让 set -e 悄悄把脚本带走，要说清楚是「没有确认」
-read -r -p "输入 yes 确认发布：" ANSWER || ANSWER=""
-[ "$ANSWER" = "yes" ] || fail "没有确认，已取消（构建产物还在 ${OUT}/）"
+if [ "$YES" = 1 ]; then
+  echo "已指定 --yes（负责人当次明确授权），跳过交互输入 yes，继续发布。"
+else
+  # 标准输入被关掉（EOF）时 read 会失败：不能让 set -e 悄悄把脚本带走，要说清楚是「没有确认」
+  read -r -p "输入 yes 确认发布：" ANSWER || ANSWER=""
+  [ "$ANSWER" = "yes" ] || fail "没有确认，已取消（构建产物还在 ${OUT}/）"
+fi
 # 提示符前停了多久不知道：这期间提交了新东西、改了文件的话，现在的 HEAD 就不是刚才构建、验签的那一个了
 assert_clean_tree
 
