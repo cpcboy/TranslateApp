@@ -6,6 +6,11 @@
 
 ## [0.1.4] - 2026-11-30
 
+### 发布准备 · 2026-11-30 — 快进合入 `main`、推送 `origin/main` 与双架构更新包构建验签
+
+- 鉴于 GitHub Releases 已发布 `v0.1.3`（Latest）且应用内自动更新器要求版本号严格递增，已在 `dab41f0` 统一将 `sense/src-tauri/tauri.conf.json`、`sense/package.json`、`sense/package-lock.json`、`sense/src-tauri/Cargo.toml`、`sense/src-tauri/Cargo.lock` 五处版本号由 `0.1.3` 升级至 `0.1.4`，并基于 `dab41f0` 重装本机 `/Applications/SENSE.app`（`0.1.4`，`SENSE Dev` 签名，装前备份于 `~/cpcsoft/SENSE-app-backups/SENSE-before-v0.1.4-r8-fix.app`）及生成双架构通用安装包 `SENSE_0.1.4_universal.dmg`（`14,610,782` 字节，SHA-256 `4fe2dda66c06f1fc22fd97fc9b1fb7443240b1feb7a406481a3d152302007aad`，保留 `SENSE_0.1.3_universal.dmg` 不动）。
+- 经负责人单次授权（「复核通过，可以推github、部署生产」），将 `create_macos_installer`（覆盖 `08e0135..HEAD` 全部截屏漏行/回显修复、多轮独立复核闭环、`capture` 子模块拆分、`0.1.4` 版本升级及本次发布文档）无 `--force` 快进合入本地 `main` 并快进推送至 GitHub `origin/main`；随后在已推送的干净工作区清空 `sense/src-tauri/binaries/` 并运行 `./tools/release.sh --notes-file dist-release/notes-v0.1.4.md` 完成 Apple 芯片（`aarch64`）与 Intel（`x86_64`）双架构打包、`SENSE Dev` 代码签名、更新私钥绑定版本签名以及内嵌公钥 `latest.json` 验签（严格遵守 `release.sh --publish` 交互终端 `[ -t 0 ]` 人工确认防呆，留待负责人在干净 worktree 交互终端运行 `./tools/release.sh --notes-file dist-release/notes-v0.1.4.md --publish` 并输入 `yes` 发布 GitHub Release `v0.1.4`）。
+
 ### 修复与架构重构（深度复核全量闭环 · 方案 A1） — 收缩自然句过拟合语义硬拦、拆分 `capture` 子模块、修复下划线误改 `±` 与日语同形词误杀并产出 `0.1.4` 通用安装包
 
 **背景**
