@@ -3070,6 +3070,78 @@ func runSelfTest() -> Never {
             check(fixed.count == 1 && fixed[0].text == "±21%",
                   "[R2-P1-1] ±21% 吞 ± 读成 21% 必须恢复为 ±21%，实得 \(fixed.first?.text ?? "nil")")
         }
+        // g) `[R8-P1-2]` 带下划线/超链接的正百分比 `+12.5%`（gap=0px 与 gap=2px）绝不可误改写成 `±12.5%`
+        for ulGap in [0, 2] {
+            if let sp = CGColorSpace(name: CGColorSpace.sRGB),
+               let ctx = CGContext(data: nil, width: 80, height: 40, bitsPerComponent: 8, bytesPerRow: 0, space: sp,
+                                   bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue) {
+                ctx.setFillColor(red: 1, green: 1, blue: 1, alpha: 1)
+                ctx.fill(CGRect(x: 0, y: 0, width: 80, height: 40))
+                ctx.setFillColor(red: 0.10, green: 0.34, blue: 0.86, alpha: 1)
+                // '+' (x=12..19, y_top=10..17 -> CoreGraphics y=22..30)
+                ctx.fill(CGRect(x: 15, y: 22, width: 2, height: 8))
+                ctx.fill(CGRect(x: 12, y: 25, width: 8, height: 2))
+                // '12.5%' digits (x=22..56, CoreGraphics y=21..31)
+                ctx.fill(CGRect(x: 22, y: 21, width: 3, height: 10))
+                ctx.fill(CGRect(x: 27, y: 21, width: 6, height: 10))
+                ctx.fill(CGRect(x: 35, y: 21, width: 2, height: 2))
+                ctx.fill(CGRect(x: 39, y: 21, width: 6, height: 10))
+                ctx.fill(CGRect(x: 47, y: 21, width: 8, height: 10))
+                // 整行超链接下划线（位于数字底部下方 ulGap px）
+                ctx.fill(CGRect(x: 12, y: CGFloat(20 - ulGap), width: 43, height: 1))
+                if let cg = ctx.makeImage(), let rUl = Raster(cgImage: cg, hasTransparency: false) {
+                    let line = OcrCandidateLine(text: "+12.5%", normalizedBox: .zero, x: 10, y: 8, w: 48, h: Double(15 + ulGap), confidence: 0.95, words: [])
+                    let fixed = fixMisreadPlusMinusLeadingGlyph(chosen: [line], raster: rUl)
+                    check(fixed.count == 1 && fixed[0].text == "+12.5%",
+                          "[R8-P1-2] 带下划线 +12.5% (gap=\(ulGap)px) 绝不可篡改为 ±12.5%，实得 \(fixed.first?.text ?? "nil")")
+                }
+            }
+        }
+        // h) `[R8-QC-P1-1]` 无下划线短小数公差 `±2.5` / `±2.2`（小数点 `.` 仅在底行带）绝不可被下划线守卫误拒，同时虚线下划线 `+12.5%` 必须保持 `+12.5%`
+        if let r25 = drawPMCell({ c in
+            c.fill(CGRect(x: 20, y: 20, width: 7, height: 10)) // '2'
+            c.fill(CGRect(x: 28, y: 20, width: 2, height: 2))  // '.' (bottom baseline only)
+            c.fill(CGRect(x: 31, y: 20, width: 6, height: 10)) // '5'
+        }) {
+            let line = OcrCandidateLine(text: "+2.5", normalizedBox: .zero, x: 10, y: 8, w: 30, h: 14, confidence: 0.9, words: [])
+            let fixed = fixMisreadPlusMinusLeadingGlyph(chosen: [line], raster: r25)
+            check(fixed.count == 1 && fixed[0].text == "±2.5",
+                  "[R8-QC-P1-1] 短小数公差 ±2.5 必须恢复为 ±2.5（小数点不可误判为下划线），实得 \(fixed.first?.text ?? "nil")")
+        }
+        if let r22 = drawPMCell({ c in
+            c.fill(CGRect(x: 20, y: 20, width: 7, height: 10)) // '2'
+            c.fill(CGRect(x: 27, y: 20, width: 2, height: 2))  // '.' touching '2' on left, 1px blank before second '2'
+            c.fill(CGRect(x: 30, y: 20, width: 7, height: 10)) // '2'
+        }) {
+            let line = OcrCandidateLine(text: "+2.2", normalizedBox: .zero, x: 10, y: 8, w: 30, h: 14, confidence: 0.9, words: [])
+            let fixed = fixMisreadPlusMinusLeadingGlyph(chosen: [line], raster: r22)
+            check(fixed.count == 1 && fixed[0].text == "±2.2",
+                  "[R8-QC-P1-1] 小数点贴左短公差 ±2.2 必须恢复为 ±2.2，实得 \(fixed.first?.text ?? "nil")")
+        }
+        if let sp = CGColorSpace(name: CGColorSpace.sRGB),
+           let ctx = CGContext(data: nil, width: 80, height: 40, bitsPerComponent: 8, bytesPerRow: 0, space: sp,
+                               bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue) {
+            ctx.setFillColor(red: 1, green: 1, blue: 1, alpha: 1)
+            ctx.fill(CGRect(x: 0, y: 0, width: 80, height: 40))
+            ctx.setFillColor(red: 0.10, green: 0.34, blue: 0.86, alpha: 1)
+            ctx.fill(CGRect(x: 15, y: 22, width: 2, height: 8))
+            ctx.fill(CGRect(x: 12, y: 25, width: 8, height: 2))
+            ctx.fill(CGRect(x: 22, y: 21, width: 3, height: 10))
+            ctx.fill(CGRect(x: 27, y: 21, width: 6, height: 10))
+            ctx.fill(CGRect(x: 35, y: 21, width: 2, height: 2))
+            ctx.fill(CGRect(x: 39, y: 21, width: 6, height: 10))
+            ctx.fill(CGRect(x: 47, y: 21, width: 8, height: 10))
+            // 虚线下划线（8px 实段 + 2px 空隙，跨越所有字符间空隙）
+            for dx in stride(from: 12, through: 50, by: 10) {
+                ctx.fill(CGRect(x: dx, y: 18, width: min(8, 55 - dx), height: 1))
+            }
+            if let cg = ctx.makeImage(), let rDash = Raster(cgImage: cg, hasTransparency: false) {
+                let line = OcrCandidateLine(text: "+12.5%", normalizedBox: .zero, x: 10, y: 8, w: 48, h: 17, confidence: 0.95, words: [])
+                let fixed = fixMisreadPlusMinusLeadingGlyph(chosen: [line], raster: rDash)
+                check(fixed.count == 1 && fixed[0].text == "+12.5%",
+                      "[R8-QC-P1-1] 虚线下划线 +12.5% 绝不可篡改为 ±12.5%，实得 \(fixed.first?.text ?? "nil")")
+            }
+        }
     }
     if let spaceLocA = CGColorSpace(name: CGColorSpace.sRGB),
        let ctxLocA = CGContext(
@@ -6513,6 +6585,107 @@ private func inspectLeadingPlusMinusGlyph(
     botBarStart += 1
     let botBarH = botBarEnd - botBarStart + 1
     guard botBarH >= 1, botBarH <= max(4, gh * 35 / 100), botBarStart >= gh / 2 else { return fail }
+
+    // 1b) `[R8-P1-2]` 严禁将带下划线/超链接或表格底边线的正号 `+`（如蓝色带下划线 `+12.5%`、`+5%`，gap=0/1/2px）误判为 `±`：
+    //     真 `±` 底横杠在紧排粗体下至多在 `gx1` 处与紧邻数字 `'2'` 基线局部粘连（仅占整行后段 13%–27%），绝不会向左伸出 `gx0`、
+    //     绝不会连续贯通整行后段 `>= 75%`、也绝不会在远离 `gx1` 的多个字符间空白列上出现连续填墨（覆盖实线、skip-ink 与虚线下划线）。
+    let botAbsStart = gy0 + botBarStart
+    let botAbsEnd = gy0 + botBarEnd
+    for y in botAbsStart...botAbsEnd {
+        var leftExt = 0
+        while gx0 - 1 - leftExt >= x0 && colorDistance(raster.rgb(gx0 - 1 - leftExt, y), bg) >= inkThresh {
+            leftExt += 1
+        }
+        if leftExt >= max(4, gw / 2) {
+            return fail
+        }
+    }
+    if x1 - gx1 >= max(6, gw) {
+        var lastLineInkX = gx1
+        for x in stride(from: x1 - 1, through: gx1, by: -1) {
+            var colHasInk = false
+            for y in y0..<y1 {
+                if colorDistance(raster.rgb(x, y), bg) >= inkThresh {
+                    colHasInk = true
+                    break
+                }
+            }
+            if colHasInk {
+                lastLineInkX = x + 1
+                break
+            }
+        }
+        let spanAfter = lastLineInkX - gx1
+        if spanAfter >= max(6, gw) {
+            // 找出后续区域 `[gx1..<lastLineInkX]` 中远离 `gx1`（`idx >= 2`，排除 `±` 与首数字 `2` 紧排 1-2px 粘连）且上方字形主干无墨的字间空隙列
+            var isFarInterCharGap = [Bool](repeating: false, count: spanAfter)
+            var farGapCols = 0
+            var gapRegions = 0
+            if spanAfter > 2 {
+                for idx in 2..<spanAfter {
+                    let x = gx1 + idx
+                    var upperInk = false
+                    for y in gy0..<botAbsStart {
+                        if colorDistance(raster.rgb(x, y), bg) >= inkThresh {
+                            upperInk = true
+                            break
+                        }
+                    }
+                    if !upperInk {
+                        isFarInterCharGap[idx] = true
+                        farGapCols += 1
+                        if idx == 2 || !isFarInterCharGap[idx - 1] {
+                            gapRegions += 1
+                        }
+                    }
+                }
+            }
+            let minDashRun = max(4, gw / 2)
+            for y in botAbsStart...botAbsEnd {
+                var rightExt = 0
+                while gx1 + rightExt < lastLineInkX && colorDistance(raster.rgb(gx1 + rightExt, y), bg) >= inkThresh {
+                    rightExt += 1
+                }
+                // a) 底横杠沿该行连续贯通整行剩余字符 `>= 75%`（实线下划线/超链接/表格边线）
+                if rightExt * 100 >= spanAfter * 75 {
+                    return fail
+                }
+                // 按水平连通墨段统计，排除孤立小数点 `.`/`,`（宽度 1-3px < minDashRun）冒充下划线横段
+                var covered = 0
+                var farGapCovered = 0
+                var idx = 0
+                while idx < spanAfter {
+                    if colorDistance(raster.rgb(gx1 + idx, y), bg) >= inkThresh {
+                        let runStart = idx
+                        while idx < spanAfter && colorDistance(raster.rgb(gx1 + idx, y), bg) >= inkThresh {
+                            idx += 1
+                        }
+                        let runLen = idx - runStart
+                        covered += runLen
+                        if runLen >= minDashRun {
+                            for k in runStart..<idx {
+                                if isFarInterCharGap[k] {
+                                    farGapCovered += 1
+                                }
+                            }
+                        }
+                    } else {
+                        idx += 1
+                    }
+                }
+                // b) 虚线/skip-ink 下划线：远离 `gx1` 的多处字间空隙列被 `>= minDashRun` 的水平墨段贯穿填墨且整行覆盖率 >= 50%；
+                //    若仅有单处远端空隙区（如短小数 `±2.5`），须该空隙区每一列都被完整贯通，防小数点粘连前数字误拒合法 `±2.5`。
+                let gapCoveredOk = gapRegions >= 2
+                    ? (farGapCovered * 100 >= farGapCols * 50)
+                    : (farGapCovered == farGapCols)
+                if farGapCols >= 2 && farGapCovered >= 2
+                    && gapCoveredOk
+                    && covered * 100 >= spanAfter * 50 {
+                    return fail
+                }
+            }
+        }
+    }
 
     // 2) 底横杠上方优先查找完全无墨的水平空白隔离行；
     //    若在小字号常规体/CoreText 13px 粗体（`gh <= 10 && botBarH <= 2`）中 `+` 竖笔直抵底横杠（无空行），则启用更严格的对称齐边零间隙分支。
