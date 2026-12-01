@@ -6,6 +6,11 @@
 
 ## [0.1.4] - 2026-11-30
 
+### 正式发布 · 2026-11-30 — `release.sh --publish --yes` 授权落地与 GitHub Release `v0.1.4` 正式上线
+
+- 经负责人明确授权（「授权你修改“release.sh 强制要求交互终端人工输入 yes”这个规定，并授权你去执行这个bash命令」），为 `sense/tools/release.sh` 新增显式 `--yes` 参数（提交 `de19219`，文档 `f94fcca`，经独立对抗复核 `APPROVED`）：默认 `--publish` 不传 `--yes` 时仍强制交互终端 `[ -t 0 ]` 与手动输入 `yes`，单独传 `--yes` 立即报错；仅在获负责人当次明确授权并同时传 `--publish --yes` 时跳过交互输入，其余安全门禁（干净工作区、`HEAD` 已推 `origin/main`、防重发、三套全量测试、`SENSE Dev` 指纹签名、双架构验签与发布后线上回读验签）100% 保持不变。
+- 已执行 `TAURI_SIGNING_PRIVATE_KEY_PASSWORD="" ./tools/release.sh --notes-file dist-release/notes-v0.1.4.md --publish --yes` 正式发布 GitHub Release **`v0.1.4`（Latest）**：`https://github.com/cpcboy/TranslateApp/releases/tag/v0.1.4`（标签指向 `f94fcca`，发布时间 `2026-12-01T05:50:36Z`），上传 5 份资产（`SENSE_0.1.4_aarch64.app.tar.gz` `6,910,896` 字节 / SHA-256 `450640ea...`、`SENSE_0.1.4_x64.app.tar.gz` `7,581,461` 字节 / SHA-256 `455a1742...`、两份 `.sig` 及 `latest.json` `1,808` 字节）并完成线上 CDN `latest.json`（HTTP `200`）与两个下载包的嵌入公钥回读验签。
+
 ### 发布准备 · 2026-11-30 — 快进合入 `main`、推送 `origin/main` 与双架构更新包构建验签
 
 - 鉴于 GitHub Releases 已发布 `v0.1.3`（Latest）且应用内自动更新器要求版本号严格递增，已在 `dab41f0` 统一将 `sense/src-tauri/tauri.conf.json`、`sense/package.json`、`sense/package-lock.json`、`sense/src-tauri/Cargo.toml`、`sense/src-tauri/Cargo.lock` 五处版本号由 `0.1.3` 升级至 `0.1.4`，并基于 `dab41f0` 重装本机 `/Applications/SENSE.app`（`0.1.4`，`SENSE Dev` 签名，装前备份于 `~/cpcsoft/SENSE-app-backups/SENSE-before-v0.1.4-r8-fix.app`）及生成双架构通用安装包 `SENSE_0.1.4_universal.dmg`（`14,610,782` 字节，SHA-256 `4fe2dda66c06f1fc22fd97fc9b1fb7443240b1feb7a406481a3d152302007aad`，保留 `SENSE_0.1.3_universal.dmg` 不动）。
