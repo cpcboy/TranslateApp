@@ -187,11 +187,12 @@ macOS 上的 AI 翻译器。查一个词，给一张完整的义项卡——音�
 # 1. 改版本号，五处必须一致：src-tauri/tauri.conf.json、src-tauri/Cargo.toml、src-tauri/Cargo.lock（在 src-tauri 里跑一次 cargo check，它会自己更新）、package.json、package-lock.json。提交，再 push（push 要单独授权）
 # 2. 只构建，不上传任何东西：产物在 dist-release/
 ./tools/release.sh --notes-file notes.md      # notes.md 是更新说明，应用里会显示；不写就是「SENSE vX.Y.Z」
-# 3. 确认没问题再发布（必须在交互式终端里运行，会让你亲自输入 yes；发布前核对 HEAD 已在 origin/main、这个版本没发过）
+# 3. 确认没问题再发布（默认需在交互式终端里亲自输入 yes；经负责人当次明确授权的非交互执行可加 --yes；发布前核对 HEAD 已在 origin/main、这个版本没发过）
 ./tools/release.sh --publish --notes-file notes.md
+./tools/release.sh --publish --yes --notes-file notes.md  # 仅在已获负责人当次明确授权时用于非交互发布
 ```
 
-这个 `yes` 不是安全边界：脚本只是不让管道 / 无人值守的进程喂进去（`--publish` 不在交互式终端里直接拒绝，在构建之前）。真正的控制是：创建 Release 每次都需要负责人当次授权。
+默认不传 `--yes` 时，脚本仍拒绝在非交互终端里执行 `--publish`，防止无人值守的进程误发；经负责人当次明确授权后，可通过显式传 `--yes` 跳过交互输入 `yes`（版本核对、干净工作区、`HEAD` 已推 `origin/main`、防重复发布、测试全绿、双架构签验及发布后线上回读验签等所有检查全部保持不变）。真正的控制始终是：创建 Release 每次都需要负责人当次明确授权。
 
 脚本做的事：**开头**就核对版本号一致（五处版本声明须同步，脚本直接比对 `tauri.conf.json`、`package.json`、`Cargo.toml`、`Cargo.lock` 四处）、`tauri.conf.json` 里的更新安全开关没被关（`requireSignedVersion`、不开明文 http）、私钥权限是 600 且和配置里的公钥一致、`SENSE Dev` 证书的 SHA-1 指纹对得上；`--publish` 的前提（`origin` 就是本仓库、`gh` 已登录、HEAD 已在 `origin/main`、这个版本没发过）也在构建之前查，不等构建完才发现。然后跑 `npm run typecheck`、`npm test`、`cargo test --locked`，不绿就停；两种芯片各构建一次（`--locked`），核对芯片、OCR 辅助程序的最低系统版本、主程序里带着配置里的更新公钥；用 `SENSE Dev` 签名（与 `install-app.sh` 同一种签法）；打成 `.app.tar.gz`，审一遍里面的成员（没有 `._` 附属文件、没有路径穿越）并解包回来再验一次签名；用更新私钥签名并绑定版本号；生成 `latest.json` 并核对；**用应用里写死的公钥给两个包真的验一次签**（`node tools/update-manifest.mjs verify …`，也可以单独拿来验任何一个 Release）。发布后把线上的 `latest.json` 和它指向的两个安装包下载回来，再用同一把公钥验一遍。
 
