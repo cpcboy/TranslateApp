@@ -4,6 +4,47 @@
 
 ## [Unreleased]
 
+## [0.1.4] - 2026-11-30
+
+### 修复与架构重构（深度复核全量闭环 · 方案 A1） — 收缩自然句过拟合语义硬拦、拆分 `capture` 子模块、修复下划线误改 `±` 与日语同形词误杀并产出 `0.1.4` 通用安装包
+
+**背景**
+
+- 针对 2026-12-01 会话深度复核底稿（`2026-12-01_SENSE_会话5bf44456交付深度复核_底稿.md`）检出的 3 项 P1 与 3 项 P2 问题，在真机复现确认后按负责人确认的 **方案 A1** 一次性闭环（代码提交 `550de56`，升版提交 `dab41f0`；本机已备份并重装 `/Applications/SENSE.app` `0.1.4`，同时产出全新双架构通用安装包 `SENSE_0.1.4_universal.dmg` 并保留 `SENSE_0.1.3_universal.dmg` 不动；分支合主干、`git push` 与 GitHub Release 仍待单次授权）：
+  - `[P1-1]` R7 在自然语言完整译文上叠加的 ~2,300 行交易语义硬拦（`has_transactional_semantic_mismatch`）严重过拟合，在 30 条真实电商/独立站/UI/多币种好译文样本外测试中误杀 **26/30（86.7%）**（含中文折数 `低至五折`/`五折起`、`满99元免运费`、`within 30 days → 30天内`、`半价`、`Settings > Billing`、`S$`/`₽`/`₹`/`R$`/`NT$`/`CHF` 缺失中文币名等），且遗漏 `NT$1,000 → 1,000 美元`；
+  - `[P1-2]` 带下划线/超链接正百分比（`+12.5%`/`+5%`，`gap = 0/1/2px`）被 `±` 像素还原误篡改为 `±12.5%`（`gap=2px` 11/12 篡改、`gap=0/1px` 各 9/12 篡改）；
+  - `[P1-3]` 交付安装包 `SENSE_0.1.3_universal.dmg`（`2026-11-27 00:42`，`08e0135`）滞后于 8 轮修复后的装机版且未升版；
+  - `[P2-1]` `capture.rs` 膨胀至 18,222 行；
+  - `[P2-3]` `lang.rs` `ZH_SYNTAX_MARKERS` 含中日同形词与纯汉字子串碰撞（如 `一套` 误杀 `伝統工芸茶器一套展示発表`）；
+  - `[P2-2]` 记入已知边界：13–15px 极小字号下 macOS Vision 对 `≥`/`≤`（`tol13 52/60`、`tol15 54/60`）、`dis13`（`58–59/60`）与 `discountOff`（`44/60`）的固有识别上限不再叠加脆弱补丁。
+
+**改动内容**
+
+1. **方案 A1 架构瘦身与 `capture` 子模块拆分（`[P1-1]` `[P2-1]`）**（`sense/src-tauri/src/capture.rs`、`sense/src-tauri/src/capture/numeric.rs`、`sense/src-tauri/src/capture/screen.rs`）：
+   - **删除过拟合自然句 NLI 硬拦**：彻底移除 `has_transactional_semantic_mismatch` 及 14 个自然语言交易语义辅助函数（净删 ~2,300 行），保留全部确定性/低歧义质检能力（原样照抄、半截/散落漏译、错语、引号与冒号必留字面、纯结构化数值/比较符/单位换算/财务大写/复合报价折扣/2→1 两位小数精度校验，以及短条款删成裸数字与长条件句/否定句截成极短泛化标签校验）。
+   - **拆分独立子模块**：`capture.rs` 由 `18,222` 行瘦身至 `7,164` 行（核心流程代码仅 `3,222` 行），抽离 `capture/numeric.rs`（`3,064` 行，不透明 `ParsedNumericExpr` 零告警封装）与 `capture/screen.rs`（`5,947` 行，含精简后的 `is_long_prose_truncated_to_label_number` 与 `find_label_colon` 跳过 `15:00`/`16:9` 数字冒号）。
+   - **单一权威币种表与短标签核验**：`capture/numeric.rs` 新增 `CurrencyUnit::Twd`（`NT$`/`TWD`/`新台币`/`台币`）与 `CurrencyUnit::Nzd`（`NZ$`/`NZD`/`新西兰元`/`纽币`），用单一 `CJK_CURRENCY_SUFFIXES` 统一覆盖全部 16 种币种的中文译名（补齐 `新加坡元`/`新币`/`新台币`/`新西兰元`/`纽币`/`瑞士法郎`/`瑞郎`/`卢布`/`卢比`/`雷亚尔`/`美金`）及多词英文币种名（`New Taiwan dollars`/`New Zealand dollars`/`Swiss francs`/`US dollars`/`reais`/`real`），禁止显式非美元币种退化为 `$`/`美元`；`is_long_prose_truncated_to_label_number` 在双方均为「短标签：纯数值」时精确核对数值、币种与两位小数精度（拦 `Order total: NT$1,000. → 订单总额：1,000 美元。`、`订单总额：100 新台币 → Order total: 500 New Taiwan dollars`），同步 `detect_short_label_bounds` 放行 `退款封顶：50美元。` / `Up to: $50.`。
+2. **下划线/表格边线正号 `+` 零误改 `±`（`[P1-2]`）**（`sense/src-tauri/tools/ocr.swift`）：
+   - 在 `inspectLeadingPlusMinusGlyph` 新增守卫 `1b`：拒绝底横杠向左伸出 `gx0`（`leftExt >= max(4, gw / 2)`）、向右连续贯通整行后段 `>= 75%`（实线下划线/超链接/表格边线），或按水平连通墨段（`minDashRun = max(4, gw / 2)`）检测远离 `gx1` 的多处字符间空白列被虚线/skip-ink 下划线贯穿（单空隙区须满覆盖，彻底排除短小数 `±2.5`/`±2.2` 的 `.`/`,` 孤立点误拒及 `rowBold13` 紧排 `±223.71%`/`±262.92%` 误拒）。
+   - 新增 `--selftest` 用例 `10g`（带下划线 `+12.5%` `gap=0/2px`）与 `10h`（无下划线 `±2.5`/`±2.2` 与虚线下划线 `+12.5%`），并在 `real_ocr_r7_euro_space_grouped_and_neighbor_font_plusminus` 增补蓝字带下划线 `+12.5%`..`+33.3%`（`gap=0/1/2px`）真 Vision 回归。
+3. **日语纯汉字同形词与子串碰撞清理（`[P2-3]`）**（`sense/src-tauri/src/lang.rs`）：
+   - 从 `ZH_SYNTAX_MARKERS` 移除中日同形与日语纯汉字子串碰撞项（`一套`/`一份`/`一張`/`一條`/`一點`/`一下`/`一樣`/`一起`/`正在`/`可以`/`所以`/`知道`/`開了`/`好了`/`週日`/`週一`..`週六`/`都不`），放行 `伝統工芸茶器一套展示発表`、`適正在庫管理表`、`本社事務所移転案内`、`許可以外項目一覧`、`高知道路整備計画`、`毎週日曜定休日`、`週一回定期配送案内`、`東京都不動産協会`，同时保持 5 组繁中整句照抄译日 100% 拦截。
+4. **版本号升级至 `0.1.4` 与双架构通用 `.dmg` 安装包（`[P1-3]`）**（`sense/package.json`、`sense/package-lock.json`、`sense/src-tauri/tauri.conf.json`、`sense/src-tauri/Cargo.toml`、`sense/src-tauri/Cargo.lock`）：
+   - 同步 5 处版本声明 `0.1.3 → 0.1.4`；构建 `aarch64-apple-darwin` + `x86_64-apple-darwin` 双架构 release 包经 `lipo` 合并、`SENSE Dev` 签名，打包生成 `SENSE_0.1.4_universal.dmg`（`14,610,782` 字节 / `13.93 MiB`，SHA-256 `4fe2dda66c06f1fc22fd97fc9b1fb7443240b1feb7a406481a3d152302007aad`，含 `v0.1.4` Retina 背景图、卷标图标、`Applications` 软链与 `首次打开说明.txt`，`SENSE_0.1.3_universal.dmg` 原样保留）。
+
+**已知限制（`[P2-2]`）**
+
+- 13–15px 极小字号下 macOS Vision 对 `≥`/`≤`（`tol13 52/60`、`tol15 54/60`）、13px 复合折扣 `dis13`（`58–59/60`）与极窄紧排 `discountOff`（`44/60`）仍受限于原生小字识别上限，按架构收敛原则不叠加脆弱修补。
+
+**对抗 Review 与验证**
+
+- **独立对抗复核（`e9f69d07`）**：两轮只读深审，首轮检出 `0 P0 / 3 P1 / 3 P2`（`ocr.swift` 小数点 `.` 触发分支 `b` 误拒 `±2.5`、`screen.rs` 时钟/比例冒号 `15:00`/`16:9` 误杀、`numeric.rs` `is_bare_numeric_or_date_reply` 漏多词英文币名与 `美金`、`lang.rs` 残余 `週日`/`週一`..`週六`/`都不`、`bare_numeric_reply_wrong_script` 漏 `real`/`reais`、`lbl_keeps_neg_or_bound` 漏同步 `封顶`/`up to`）→ 全部修复补测后二轮终审签发 **`APPROVED`（`P0 = 0, P1 = 0, P2 = 0`）**。
+- **验证证据**：
+  - 双架构 `swiftc -O`（`arm64`/`x86_64` `macos13.0`）零警告、`vtool minos 13.0`、`otool -L` 无 `SystemConfiguration`、双架构 `--selftest ok`；`npm run typecheck`、Vitest **32 文件 / 671 用例**、默认全并行 `cargo test --locked` 连续 **3/3 次 453 用例全绿**（零警告，含新增 `r8_scheme_a1_oos_zero_fp_and_currency_ja_regression`）。
+  - 协议全量验证：4 组冻结矩阵 **`297/297`（`WRONG=0`）** + **4/4 多块表格** + **30 条真实电商/UI/多币种样本外好译文 `30/30`（误杀率由 `86.7%` 降至 `0%`）**。
+  - 装机与通用 DMG 实测：`/Applications/SENSE.app`（`0.1.4`，`12.50 MiB`，`SENSE Dev` 签名、`codesign --verify --deep --strict` OK、PID `43007` 存活、0 崩溃）与挂载 `SENSE_0.1.4_universal.dmg`（`hdiutil verify` VALID、0 `._*`、0 `quarantine`、`lipo` `x86_64 arm64`、双架构孤立 `HOME` 真进程启动存活）实跑：`ul_gap{0,1,2}` **`0/12 ±` 篡改**（`gap=2px` `12/12` 精确 `+`）、6 张 `±` 表双架构 **`72/72 ±`**、深色模式 `rowP` **`24/24 ±`**、`frB` `60/60`（arm64）/ `59/60`（x86_64 Rosetta）、27 张仓库夹具 A/B `diffs = 0`；**9 项原生二进制 E2E 全绿**（中→英 4 句电商 `4/4`、英→中 4 句结账 UI `4/4`、下划线 `+pct gap=2px` `0/12 ±` & `12/12 +`、`NT$`/`R$` 正反短标签、日语纯汉字标题、`frB` `60/60` 欧元格、结构化比较符/复合报价与裸数截断均精准拦截）。
+- **回滚方式**：代码回滚执行 `git revert dab41f0 550de56`（及对应文档提交，无数据迁移）；本机应用退出 SENSE 后执行 `rm -rf /Applications/SENSE.app && cp -R ~/cpcsoft/SENSE-app-backups/SENSE-before-v0.1.4-r8-fix.app /Applications/SENSE.app && open /Applications/SENSE.app`（`SENSE_0.1.3_universal.dmg` 及历次既有备份均完整保留）。
+
 ### 修复 · 2026-11-30（第五次独立复核全量闭环） — 欧元空格千位/邻近字体 `±` OCR 与比较符/复合报价/交易语义/单位换算/大写收据/高精度校验修复
 
 **背景**
