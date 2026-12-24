@@ -5,6 +5,9 @@ import { useSpeech } from "../../lib/speech";
 /**
  * 朗读按钮：点一下读，正在读时再点一下停。
  * `label` 说清楚读的是什么（给读屏和悬停提示）；`caption` 是写在图标后面的字，不给就只有图标。
+ *
+ * 没读成的说明默认写在按钮后面。旁边挤不下的地方（工具栏、设置里的一行）给一个 `speakId`，
+ * 自己用 [`SpeakProblem`] 摆到别处：说明是读着的时候冒出来的，不能把正文往下推、把「停止」从鼠标底下挪走。
  */
 export function SpeakButton({
   text,
@@ -13,6 +16,8 @@ export function SpeakButton({
   caption,
   disabled = false,
   className,
+  speakId,
+  explain = false,
 }: {
   text: string;
   /** 语言代码，与 Rust 语言表一致（en / zh / ja……） */
@@ -21,11 +26,14 @@ export function SpeakButton({
   caption?: string;
   disabled?: boolean;
   className?: string;
+  speakId?: string;
+  /** 用不了选中的声音时说明原因 */
+  explain?: boolean;
 }) {
-  const id = useId();
+  const ownId = useId();
+  const id = speakId ?? ownId;
   const active = useSpeech((state) => state.speaking === id);
   const loading = useSpeech((state) => state.speaking === id && state.loading);
-  const problem = useSpeech((state) => (state.problem?.id === id ? state.problem.message : null));
   const toggle = useSpeech((state) => state.toggle);
   const stop = useSpeech((state) => state.stop);
 
@@ -44,7 +52,7 @@ export function SpeakButton({
         disabled={disabled}
         onClick={(event) => {
           event.stopPropagation(); // 例句整块点一下是展开义项，点喇叭只朗读
-          toggle(id, text, lang);
+          toggle(id, text, lang, explain);
         }}
         className={cn(
           "inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md border px-1.5 py-1 text-[12.5px] disabled:opacity-50",
@@ -58,13 +66,25 @@ export function SpeakButton({
         <SpeakerIcon active={active} />
         {caption && <span>{active ? "停止" : caption}</span>}
       </button>
-      {problem && (
-        <span role="alert" className="text-[13px] leading-relaxed text-[#f0b45e]">
-          {problem}
-        </span>
-      )}
+      {!speakId && <SpeakProblem id={id} />}
     </>
   );
+}
+
+/** 这颗按钮上一次没读成、或换成了系统语音的原因；没有就什么都不画 */
+export function SpeakProblem({ id }: { id: string }) {
+  const problem = useSpeakProblem(id);
+  return (
+    problem && (
+      <span role="alert" className="text-[13px] leading-relaxed text-[#f0b45e]">
+        {problem}
+      </span>
+    )
+  );
+}
+
+export function useSpeakProblem(id: string): string | null {
+  return useSpeech((state) => (state.problem?.id === id ? state.problem.message : null));
 }
 
 function SpeakerIcon({ active }: { active: boolean }) {

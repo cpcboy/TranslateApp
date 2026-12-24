@@ -215,11 +215,15 @@ fn should_bypass_pool(base_url: &str) -> bool {
 
 /// 按目标地址挑客户端；连接池可疑（刚休眠唤醒、上次探活失败）时给一个会新建连接的，免得排在死连接后面。
 /// 给不走 `stream_chat` 的请求用（朗读）。
-pub fn client_after_sleep_check(base_url: &str) -> &'static reqwest::Client {
-    if !crate::is_loopback(base_url) && should_bypass_pool(base_url) {
-        crate::fresh_client_for(base_url)
+///
+/// 第二个返回值：用的是不是云端的共用连接池。是的话，调用方要把结果记回来（[`mark_pool_healthy`] /
+/// [`mark_pool_suspect`]）：它也在续着池里的连接，不记，休眠唤醒后的检查就看不见那条连接，下一次查词会撞上去干等。
+pub fn client_after_sleep_check(base_url: &str) -> (&'static reqwest::Client, bool) {
+    let is_cloud = !crate::is_loopback(base_url);
+    if is_cloud && should_bypass_pool(base_url) {
+        (crate::fresh_client_for(base_url), false)
     } else {
-        crate::client_for(base_url)
+        (crate::client_for(base_url), is_cloud)
     }
 }
 
@@ -256,11 +260,11 @@ fn record_pool_probe(base_url: &str, ok: bool, now_mono: Instant, now_wall: Syst
     }
 }
 
-fn mark_pool_healthy(base_url: &str) {
+pub fn mark_pool_healthy(base_url: &str) {
     record_pool_probe(base_url, true, Instant::now(), SystemTime::now());
 }
 
-fn mark_pool_suspect(base_url: &str) {
+pub fn mark_pool_suspect(base_url: &str) {
     record_pool_probe(base_url, false, Instant::now(), SystemTime::now());
 }
 

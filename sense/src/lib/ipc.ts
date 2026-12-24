@@ -139,7 +139,10 @@ export type CaptureView = {
 /** 朗读用的声音：前两个是 DeepSeek 的（女声、男声），`system` 是 macOS 自带的 */
 export type SpeechVoice = "stella" | "tide" | "system";
 
-type SpeakResult = { engine: "lifelike" | "system"; bytes: number };
+/** `reason`：选的是 DeepSeek 的声音、却只能用系统语音的原因；本来就该用系统语音时没有 */
+export type SpokenBy = { engine: "lifelike" | "system"; reason: string | null };
+
+type SpeakResult = SpokenBy & { bytes: number };
 
 /** 返回值已经到了，最后几片声音还没到时最多等多久 */
 const LAST_AUDIO_MS = 5_000;
@@ -231,13 +234,13 @@ export const api = {
   setSpeechVoice: (voice: SpeechVoice) => invoke<SpeechVoice>("set_speech_voice", { voice }),
   /**
    * 读一段：声音一片片交给 `onAudio`，全部到齐才返回。
-   * 返回 `system` 表示 DeepSeek 读不了这段（没选它、没填 Key、它不会这种语言），请用系统语音。
+   * `engine` 是 `system` 表示 DeepSeek 读不了这段（没选它、没填 Key、它不会这种语言），请用系统语音。
    * `id` 只增不减，`stopSpeech(id)` 停掉这一条以及更早的。
    */
   speakText: async (
     args: { id: number; text: string; lang: string },
     onAudio: (pcm: ArrayBuffer) => void,
-  ): Promise<SpeakResult["engine"]> => {
+  ): Promise<SpokenBy> => {
     let received = 0;
     let arrived = () => {};
     const channel = new Channel<ArrayBuffer>((pcm) => {
@@ -245,7 +248,7 @@ export const api = {
       onAudio(pcm);
       arrived();
     });
-    const { engine, bytes } = await invoke<SpeakResult>("speak_text", { ...args, onAudio: channel });
+    const { engine, reason, bytes } = await invoke<SpeakResult>("speak_text", { ...args, onAudio: channel });
     // 声音和返回值走的不是一条路，返回值可能先到：等最后几片到齐
     if (received < bytes) {
       await new Promise<void>((resolve, reject) => {
@@ -257,7 +260,7 @@ export const api = {
         };
       });
     }
-    return engine;
+    return { engine, reason };
   },
   stopSpeech: (id: number) => invoke<void>("stop_speech", { id }),
   invalidateLookup: (word: string, lang: string, context?: string) =>

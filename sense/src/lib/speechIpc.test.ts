@@ -18,12 +18,12 @@ beforeEach(() => vi.useFakeTimers());
 
 describe("朗读的声音收齐了才算完", () => {
   it("返回值先到：等最后几片", async () => {
-    core.invoke.mockResolvedValue({ engine: "lifelike", bytes: 6 });
+    core.invoke.mockResolvedValue({ engine: "lifelike", bytes: 6, reason: null });
     let finished = false;
     const heard: number[] = [];
-    const speaking = api.speakText(args, (pcm) => heard.push(pcm.byteLength)).then((engine) => {
+    const speaking = api.speakText(args, (pcm) => heard.push(pcm.byteLength)).then((spoken) => {
       finished = true;
-      return engine;
+      return spoken;
     });
     expect(core.invoke).toHaveBeenCalledWith("speak_text", expect.objectContaining(args));
     core.send(new ArrayBuffer(2));
@@ -31,13 +31,13 @@ describe("朗读的声音收齐了才算完", () => {
     expect(finished).toBe(false);
     core.send(new ArrayBuffer(2));
     core.send(new ArrayBuffer(2));
-    await expect(speaking).resolves.toBe("lifelike");
+    await expect(speaking).resolves.toEqual({ engine: "lifelike", reason: null });
     expect(heard).toEqual([2, 2, 2]);
   });
 
-  it("系统语音：没有声音要等，立刻返回", async () => {
-    core.invoke.mockResolvedValue({ engine: "system", bytes: 0 });
-    await expect(api.speakText(args, () => {})).resolves.toBe("system");
+  it("系统语音：没有声音要等，立刻返回，带着原因", async () => {
+    core.invoke.mockResolvedValue({ engine: "system", bytes: 0, reason: "还没填 DeepSeek Key" });
+    await expect(api.speakText(args, () => {})).resolves.toEqual({ engine: "system", reason: "还没填 DeepSeek Key" });
   });
 
   it("最后几片一直不来：报错，不永远等着", async () => {

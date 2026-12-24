@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { billedChars, englishForSpeech, splitForSpeech } from "./speechText";
+import { billedChars, englishForSpeech, splitForSpeech, textForDeepSeek } from "./speechText";
 
 const squeeze = (text: string) => text.replace(/\s+/g, "");
 
@@ -47,8 +47,6 @@ describe("英文交给 DeepSeek 之前的整理：数字符号写成单词，单
     ["It is worth $10-20 million ($3-5 each).", "It is worth 10 to 20 million dollars (3 to 5 dollars each)."],
     ["From $10k-$20k to $2m–3m, or £5–£10 million.", "From 10 thousand to 20 thousand dollars to 2 million to 3 million dollars, or 5 to 10 million pounds."],
     ["a $20 bill, an $8 ticket, a $1.5 million house", "a 20 dollar bill, an 8 dollar ticket, a 1.5 million dollar house"],
-    ["$20 - $30", "20 to 30 dollars"],
-    ["$900k-$1m, $900-1 million, $10 -$20", "900 thousand to 1 million dollars, 900 to 1 million dollars, 10 to 20 dollars"],
     ["a $100-million deal, $2-billion", "a 100 million dollar deal, 2 billion dollars"],
     ["2 1/2 cups and 11 3/4 inches", "2 and one half cups and 11 and three quarters inches"],
     ["50%off", "50 percent off"],
@@ -56,21 +54,22 @@ describe("英文交给 DeepSeek 之前的整理：数字符号写成单词，单
     ["Sales rose 12% in 2026.", "Sales rose 12 percent in 2026."],
     ["Read lines 3-5 and pages 10–12.", "Read lines 3 to 5 and pages 10 to 12."],
     ["Up 3-5% in 1998-2005, a 3-5-day trip.", "Up 3 to 5 percent in 1998 to 2005, a 3 to 5-day trip."],
-    ["The project will cost $1 to $2 billion.", "The project will cost 1 to 2 billion dollars."],
-    ["They raised between $50 and $100 million.", "They raised between 50 and 100 million dollars."],
     ["They spend $10-20 million/year.", "They spend 10 to 20 million dollars/year."],
     ["Revenue was $10–$20 million – up from last year.", "Revenue was 10 to 20 million dollars – up from last year."],
     ["Rooms are $100-$150/night, salaries $80-$120k/year.", "Rooms are 100 to 150 dollars/night, salaries 80 to 120 thousand dollars/year."],
     ["Tickets cost $15–$25 – free for children.", "Tickets cost 15 to 25 dollars – free for children."],
-    ["a $100 to $200 fee", "a 100 to 200 dollar fee"],
-    ["It was a $50-to-$100 million deal.", "It was a 50 to 100 million dollar deal."],
-    ["Between US$50 and US$100 million, or US$1 to US$2 billion.", "Between 50 and 100 million dollars, or 1 to 2 billion dollars."],
+    ["$900k-$1m, or $900-1 million", "900 thousand to 1 million dollars, or 900 to 1 million dollars"],
+    ["$20 - $30", "20 dollars - 30 dollars"],
+    ["a $100 to $200 fee", "a 100 dollar to 200 dollars fee"],
     ["The government gave $50 billion to 10 million farmers.", "The government gave 50 billion dollars to 10 million farmers."],
-    ["It fell from $20 to $10, then from $2 billion to $500 million.", "It fell from 20 to 10 dollars, then from 2 billion to 500 million dollars."],
-    ["It grew from $900 to $1 million.", "It grew from 900 dollars to 1 million dollars."],
+    ["It fell from $20 to $10, then from $2 billion to $500 million.", "It fell from 20 dollars to 10 dollars, then from 2 billion dollars to 500 million dollars."],
     ["I have $5 and $10, or $5 to spend.", "I have 5 dollars and 10 dollars, or 5 dollars to spend."],
     ["She paid $5 to 3 people and $100 - 150 people came.", "She paid 5 dollars to 3 people and 100 dollars - 150 people came."],
     ["Add 1/2 cup of sugar & stir 3/4 of it.", "Add one half cup of sugar and stir three quarters of it."],
+    // 跌了 5 美元、跌到 95 美元，不是「5 到 95」
+    ["Tesla shares fell $5 to $95 on Tuesday.", "Tesla shares fell 5 dollars to 95 dollars on Tuesday."],
+    ["Its debt fell by $300 million to $1.2 billion.", "Its debt fell by 300 million dollars to 1.2 billion dollars."],
+    ["Allow 5-10 minutes for ages 3-5, about 10-12 in all.", "Allow 5 to 10 minutes for ages 3 to 5, about 10 to 12 in all."],
     ["women", "Women."],
     ["look forward to", "Look forward to."],
   ])("%s", (text, spoken) => {
@@ -85,11 +84,55 @@ describe("英文交给 DeepSeek 之前的整理：数字符号写成单词，单
     ["a $15 K-pop album", "a 15 dollar K-pop album"],
     ["$10 - 5 = 5", "10 dollars - 5 = 5"],
     ["$10 - $20.50 = x", "10 dollars - 20.50 dollars = x"],
-    ["Pay $5 and $10 to $20 million.", "Pay 5 dollars and 10 to 20 million dollars."],
     ["$100 - $20 discount", "100 dollars - 20 dollars discount"],
     ["$100 - $30 - $20 = $50", "100 dollars - 30 dollars - 20 dollars = 50 dollars"],
   ])("不是量级、也不是范围：%s", (text, spoken) => {
     expect(englishForSpeech(text)).toBe(spoken);
+  });
+
+  it.each([
+    "It costs €30 000 a year.",
+    "The prize is $1 000 000.",
+    "The rent is €1\u00a0200 a month.",
+    "It cost €5 bn.",
+    "He paid £20 m for the player.",
+    "The project could cost $100+ million.",
+    "It cost $2½ million, a loss of $5 mln.",
+    "He won $5 millions.",
+    "It cost $2 1/2 million.",
+  ])("金额没认全，不把单位插进数字中间：%s", (text) => {
+    expect(englishForSpeech(text)).toBe(text);
+  });
+
+  it.each([
+    "Prizes range from $2 to $50 million.",
+    "The project will cost $1 to $2 billion.",
+    "They raised between US$50 and US$100 million.",
+    "It was a $50-to-$100 million deal.",
+    "It will cost $2 or 3 million.",
+    "The fund raised $5, $10 and $15 million.",
+    "The $30 to $50 bn plan",
+    "Offers of $2 or perhaps $3 million came in.",
+    "between US$5 and 10 million",
+  ])("第一个金额借没借后面的量级说不准，整句不动：%s", (text) => {
+    expect(englishForSpeech(text)).toBe(text);
+  });
+
+  it.each([
+    "Step 1 – 2 cups of flour",
+    "Steps 1 – 2 people each",
+    "Season 2 – 10 episodes",
+    "The sale ends 12-24.",
+    "Call 2123-2456 now.",
+    "Order number 1234-2345.",
+    "She stopped at a 7-11 for coffee after the 9-11 attacks.",
+    "What is 3-5? If x = 3-5, then x is negative.",
+  ])("不是范围：%s", (text) => {
+    expect(englishForSpeech(text)).toBe(text);
+  });
+
+  it.each(["polish", "august", "sat", "wed", "fig", "no"])("大写或加句点会变成别的词，原样发：%s", (word) => {
+    expect(englishForSpeech(word)).toBe(word);
   });
 
   it.each([
@@ -115,5 +158,34 @@ describe("英文交给 DeepSeek 之前的整理：数字符号写成单词，单
     "WeChat",
   ])("意思不明确的不动：%s", (text) => {
     expect(englishForSpeech(text)).toBe(text);
+  });
+});
+
+describe("哪些交给 DeepSeek、哪些留给系统语音", () => {
+  it("只有汉字的日语和中文分不开：留给系统语音；有假名的照常", () => {
+    for (const text of ["会議", "返品", "会議中止", "新商品"]) expect(textForDeepSeek(text, "ja")).toBeNull();
+    for (const text of ["お茶", "会議は中止です。", "サイズ"]) expect(textForDeepSeek(text, "ja")).toBe(text);
+    expect(textForDeepSeek("会議", "zh-Hant")).toBe("会議");
+  });
+
+  it.each([
+    ["ja", "価格は$200です。"],
+    ["ko", "가격은 12% 할인, 배송 중입니다."],
+    ["vi", "Giao trong 3-5 ngày."],
+    ["id", "Diskon 12%."],
+    ["th", "ราคา $200"],
+    ["ar", "خصم 12٪"],
+  ])("%s 里带金额、百分号、范围：多半会冒出中文，留给系统语音", (lang, text) => {
+    expect(textForDeepSeek(text, lang)).toBeNull();
+  });
+
+  it("没有这些符号的照常", () => {
+    expect(textForDeepSeek("오늘 2시에 만나요.", "ko")).toBe("오늘 2시에 만나요.");
+    expect(textForDeepSeek("Hôm nay trời rất đẹp.", "vi")).toBe("Hôm nay trời rất đẹp.");
+  });
+
+  it("中文：带量词的范围写成「到」，别的不动", () => {
+    expect(textForDeepSeek("售价$200，3-5天发货，打8-9折，涨了3~5%。", "zh")).toBe("售价$200，3到5天发货，打8-9折，涨了3到5%。");
+    for (const text of ["比分3-2。", "2026-12-24日", "电话 555-0142", "12-24 截止", "型号A3-5个"]) expect(textForDeepSeek(text, "zh")).toBe(text);
   });
 });

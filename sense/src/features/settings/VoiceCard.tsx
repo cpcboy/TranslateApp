@@ -1,8 +1,8 @@
-import { useEffect, useState } from "react";
+import { useEffect, useId, useState } from "react";
 import { cn } from "../../lib/cn";
 import { api, type SpeechVoice } from "../../lib/ipc";
 import { useSpeech } from "../../lib/speech";
-import { SpeakButton } from "../lookup/SpeakButton";
+import { SpeakButton, SpeakProblem, useSpeakProblem } from "../lookup/SpeakButton";
 
 const VOICES: Array<{ id: SpeechVoice; label: string }> = [
   { id: "stella", label: "Stella · 女声" },
@@ -14,6 +14,8 @@ const VOICES: Array<{ id: SpeechVoice; label: string }> = [
 export function VoiceCard() {
   const [voice, setVoice] = useState<SpeechVoice | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const speakId = useId();
+  const speakProblem = useSpeakProblem(speakId);
 
   useEffect(() => {
     api.speechVoice().then(setVoice, (err) => setError(String(err)));
@@ -33,7 +35,14 @@ export function VoiceCard() {
     <div className="rounded-lg border border-line px-4 py-3">
       <div className="flex items-center justify-between gap-3">
         <span className="text-[13.5px] tracking-[0.08em] text-muted">朗读声音</span>
-        <SpeakButton text="你好，这是朗读的声音。Hello, this is how I sound." lang="zh" label="试听朗读声音" caption="试听" />
+        <SpeakButton
+          text="你好，这是朗读的声音。Hello, this is how I sound."
+          lang="zh"
+          label="试听朗读声音"
+          caption="试听"
+          speakId={speakId}
+          explain
+        />
       </div>
       <div role="radiogroup" aria-label="朗读声音" className="mt-2.5 flex flex-wrap gap-2">
         {VOICES.map(({ id, label }) => (
@@ -54,10 +63,16 @@ export function VoiceCard() {
           </button>
         ))}
       </div>
+      {/* 另起一行：和按钮挤在一行，冒出来时会把「停止」从鼠标底下挪走 */}
+      {speakProblem && (
+        <p className="mt-2">
+          <SpeakProblem id={speakId} />
+        </p>
+      )}
       {error && <p className="mt-2 text-[13px] leading-relaxed text-[#f6b09b]">{error}</p>}
       <p className="mt-2 text-[13px] leading-relaxed text-subtle">
         Stella 和 Tide 是 DeepSeek 合成的真人声音，用你填的 DeepSeek Key，按字数从余额里扣：一条例句约一两分钱，长文更多。
-        当前服务不是 DeepSeek，或者遇到它不会念的语言（法语、德语、西班牙语等），会用系统语音。
+        没填 DeepSeek Key、当前服务不是 DeepSeek，或者遇到它不会念的语言（法语、德语、西班牙语等），会用系统语音。
       </p>
     </div>
   );

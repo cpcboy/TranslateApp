@@ -3703,6 +3703,7 @@ version = "0.1.6"
 dependencies = [
  "base64 0.23.1",
  "futures-util",
+ "http-body",
  "keyring",
  "minisign-verify",
  "reqwest",

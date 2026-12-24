@@ -5,6 +5,7 @@ import longTextViewSource from "./LongTextView.tsx?raw";
 import lookupViewSource from "./LookupView.tsx?raw";
 import senseCardSource from "./SenseCard.tsx?raw";
 import speakButtonSource from "./SpeakButton.tsx?raw";
+import voiceCard from "../settings/VoiceCard.tsx?raw";
 
 /**
  * 接线钉子。
@@ -129,7 +130,14 @@ describe("朗读的接线", () => {
   it("内容换了或按钮没了就停；点喇叭不会连带展开义项", () => {
     expect(flat(speakButtonSource)).toContain("useEffect(() => () => stop(id), [stop, id, text]);");
     expect(flat(speakButtonSource)).toContain("event.stopPropagation();");
-    expect(flat(speakButtonSource)).toContain("toggle(id, text, lang);");
+    expect(flat(speakButtonSource)).toContain("toggle(id, text, lang, explain);");
+  });
+
+  it("读着的时候冒出来的说明，不把正文往下推、不挪动「停止」：阅读视图钉在底部，设置里另起一行", () => {
+    expect(longTextView).toMatch(/caption="朗读" disabled=\{!text \|\| busy\} speakId=\{speakId\}/);
+    expect(longTextView).toMatch(/footer=\{ text && \(notices \|\| speakProblem\) \?/);
+    expect(flat(speakButtonSource)).toContain("{!speakId && <SpeakProblem id={id} />}");
+    expect(flat(voiceCard)).toMatch(/speakId=\{speakId\} explain \/> <\/div>/);
   });
 
   it("窗口藏起来就停", () => {

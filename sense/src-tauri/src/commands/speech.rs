@@ -7,16 +7,18 @@
 //! （2026-12-24：每 10,000 字符 0.45 美元，限时五折；一个汉字算 2 个字符），所以读过的声音留在内存里，再点不重复花钱。
 
 use std::collections::VecDeque;
-use std::future::Future;
+use std::future::{poll_fn, Future};
+use std::pin::Pin;
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
-use futures_util::StreamExt;
+use http_body::Body as _;
 use serde::Serialize;
 use serde_json::{json, Value};
 use tauri::ipc::{Channel, InvokeResponseBody};
 use tauri::AppHandle;
 use tokio::sync::watch;
+use tokio::time::{timeout, timeout_at, Instant};
 
 use crate::providers::{self as provider_registry, openai_compat, Provider};
 use crate::{secrets, settings};
@@ -33,8 +35,8 @@ const SPOKEN: &[&str] = &["zh", "zh-Hant", "en", "ja", "ko", "ar", "th", "vi", "
 
 /// 一次请求最多多少计费字符（接口的上限）。前端会先切成小段，这里只是兜底。
 const MAX_BILLED: usize = 10_000;
-/// 实测 0.7–1 秒开始出声。等不到就让用户先听系统语音，别对着没声音的按钮发呆。
-const HEADERS_TIMEOUT: Duration = Duration::from_secs(8);
+/// 从发出请求到第一声最多等多久（响应头也算在内）。实测 0.7–1 秒；等不到就让用户先听系统语音，别对着没声音的按钮发呆。
+const FIRST_AUDIO_TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 8 });
 /// 已经开始出声后，多久没有新数据算断了。
 const IDLE_TIMEOUT: Duration = Duration::from_secs(10);
 /// 整条请求的上限。
@@ -44,8 +46,8 @@ const TOTAL_TIMEOUT: Duration = Duration::from_secs(90);
 const SAMPLE_RATE: &str = "24000";
 /// 攒够 0.2 秒再推一次：接口一片最小只有几十字节，逐片推太碎。必须是偶数（一个采样两个字节）。
 const FLUSH_BYTES: usize = 9_600;
-/// 内存里最多留多少声音：约 7 分钟。
-const CACHE_BYTES: usize = 20 * 1024 * 1024;
+/// 内存里最多留多少声音：约 36 分钟，一整篇长文放得下。放不下的话，按顺序重听时每一段都刚好被挤掉，全部重新花钱。
+const CACHE_BYTES: usize = 100 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -61,9 +63,17 @@ pub struct SpeakResult {
     pub engine: Engine,
     /// 一共推了多少字节。通道和返回值走的不是一条路，前端靠它知道声音有没有收齐
     pub bytes: usize,
+    /// 选的是 DeepSeek 的声音、却只能用系统语音的原因；本来就该用系统语音时没有
+    pub reason: Option<&'static str>,
 }
 
-const USE_SYSTEM: SpeakResult = SpeakResult { engine: Engine::System, bytes: 0 };
+/// 这段用系统语音读。
+fn use_system(reason: Option<&'static str>) -> SpeakResult {
+    SpeakResult { engine: Engine::System, bytes: 0, reason }
+}
+
+const NOT_DEEPSEEK: &str = "当前服务不是 DeepSeek";
+const NO_KEY: &str = "还没填 DeepSeek Key";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum SpeechError {
@@ -94,9 +104,12 @@ impl SpeechError {
 
 // ───────────────────────── 选哪个声音 ─────────────────────────
 
+/// 没选过是默认的；写了认不得的值，用不花钱、不上网的那个。
 fn voice_in(doc: &Value) -> &'static str {
-    let saved = doc.get(SETTINGS_KEY).and_then(Value::as_str);
-    VOICES.iter().find(|voice| Some(**voice) == saved).unwrap_or(&VOICES[0])
+    let Some(saved) = doc.get(SETTINGS_KEY) else {
+        return VOICES[0];
+    };
+    VOICES.iter().find(|voice| Some(**voice) == saved.as_str()).unwrap_or(&SYSTEM)
 }
 
 fn validate_voice(voice: &str) -> Result<&'static str, String> {
@@ -118,7 +131,7 @@ fn endpoint(provider: &Provider, voice: &str, lang: &str) -> Option<String> {
     Some(format!("{base}/v1/tools/tts"))
 }
 
-/// 能用 DeepSeek 读的话，给出地址和 Key；`None` = 用系统语音。
+/// 能用 DeepSeek 读的话，给出地址和 Key；不能的话说明为什么。
 ///
 /// 没填 Key 就没有这个声音可用，不是出错。要在查「读过的声音」之前问：Key 删掉以后，存着的声音也不再放。
 /// 不需要 Key 的配置、本来就用系统语音的，都不去碰钥匙串。
@@ -127,14 +140,25 @@ fn access(
     voice: &str,
     lang: &str,
     read_key: impl FnOnce(&str) -> Result<Option<String>, String>,
-) -> Result<Option<(String, Option<String>)>, String> {
+) -> Result<Access, String> {
     let Some(url) = endpoint(provider, voice, lang) else {
-        return Ok(None);
+        let wrong_provider = voice != SYSTEM && provider.id != "deepseek";
+        return Ok(Access::System(wrong_provider.then_some(NOT_DEEPSEEK)));
     };
     if !provider.requires_key {
-        return Ok(Some((url, None)));
+        return Ok(Access::DeepSeek { url, key: None });
     }
-    Ok(read_key(&provider.id)?.map(|key| (url, Some(key))))
+    Ok(match read_key(&provider.id)? {
+        Some(key) => Access::DeepSeek { url, key: Some(key) },
+        None => Access::System(Some(NO_KEY)),
+    })
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Access {
+    DeepSeek { url: String, key: Option<String> },
+    /// 用系统语音；带着为什么用不了选中的声音
+    System(Option<&'static str>),
 }
 
 /// 计费字符数：汉字算 2，其它算 1。
@@ -210,15 +234,42 @@ fn is_expected_audio(content_type: &str) -> bool {
     })
 }
 
+/// 收完的一段声音。
+#[derive(Debug, PartialEq, Eq)]
+struct Clip {
+    audio: Vec<u8>,
+    /// 确认收全了。没收全也看不出来的（HTTP/1 既没写长度、也没分块）不存：存下来，每次重听都是同一段残的
+    whole: bool,
+}
+
 /// 请求一段声音：每攒够一点就交给 `on_audio`（总是偶数个字节），全部收完返回整段。
+/// `pool`：用的是云端共用连接池时，它的 Base URL——连接是死是活要记回去，休眠唤醒后的检查靠它。
 async fn fetch(
     client: &reqwest::Client,
+    pool: Option<&str>,
     url: &str,
     key: Option<&str>,
     voice: &str,
     text: &str,
     on_audio: &mut (dyn FnMut(&[u8]) + Send),
-) -> Result<Vec<u8>, SpeechError> {
+) -> Result<Clip, SpeechError> {
+    let result = fetch_clip(client, pool, url, key, voice, text, on_audio).await;
+    if let (Some(base_url), Err(SpeechError::Timeout)) = (pool, &result) {
+        openai_compat::mark_pool_suspect(base_url);
+    }
+    result
+}
+
+async fn fetch_clip(
+    client: &reqwest::Client,
+    pool: Option<&str>,
+    url: &str,
+    key: Option<&str>,
+    voice: &str,
+    text: &str,
+    on_audio: &mut (dyn FnMut(&[u8]) + Send),
+) -> Result<Clip, SpeechError> {
+    let deadline = Instant::now() + FIRST_AUDIO_TIMEOUT;
     let mut request = client
         .post(url)
         .timeout(TOTAL_TIMEOUT)
@@ -226,10 +277,13 @@ async fn fetch(
     if let Some(key) = key {
         request = request.bearer_auth(key);
     }
-    let response = tokio::time::timeout(HEADERS_TIMEOUT, request.send())
+    let response = timeout_at(deadline, request.send())
         .await
         .map_err(|_| SpeechError::Timeout)?
         .map_err(|err| if err.is_timeout() { SpeechError::Timeout } else { SpeechError::Network })?;
+    if let Some(base_url) = pool {
+        openai_compat::mark_pool_healthy(base_url);
+    }
 
     let status = response.status();
     if !status.is_success() {
@@ -240,14 +294,31 @@ async fn fetch(
         return Err(SpeechError::NotAudio);
     }
 
+    let http2 = response.version() == reqwest::Version::HTTP_2;
+    let framed = [reqwest::header::CONTENT_LENGTH, reqwest::header::TRANSFER_ENCODING]
+        .iter()
+        .any(|name| response.headers().contains_key(name));
+
     let mut audio = Vec::new();
     let mut sent = 0;
-    let mut stream = response.bytes_stream();
+    let mut body = reqwest::Body::from(response);
     loop {
-        let next = tokio::time::timeout(IDLE_TIMEOUT, stream.next()).await;
-        match next.map_err(|_| SpeechError::Interrupted)? {
-            // 接口的约定：中途合成失败就直接断开，所以没有正常收尾的一律算断了
-            Some(chunk) => audio.extend_from_slice(&chunk.map_err(|_| SpeechError::Interrupted)?),
+        let next = poll_fn(|cx| Pin::new(&mut body).poll_frame(cx));
+        // 一声都没出之前，和等响应头共用一个时限；出声之后才按「多久没有新数据」算
+        let next = if sent == 0 {
+            timeout_at(deadline, next).await.map_err(|_| SpeechError::Timeout)?
+        } else {
+            timeout(IDLE_TIMEOUT, next).await.map_err(|_| SpeechError::Interrupted)?
+        };
+        // 接口的约定：中途合成失败就直接断开，所以没有正常收尾的一律算断了
+        match next.transpose().map_err(|_| SpeechError::Interrupted)? {
+            Some(frame) => {
+                if let Ok(data) = frame.into_data() {
+                    audio.extend_from_slice(&data);
+                }
+            }
+            // HTTP/2 用 NO_ERROR 掐断时，网络库也当成正常结束：再问一次是不是真到了结尾
+            None if http2 && !body.is_end_stream() => return Err(SpeechError::Interrupted),
             None => break,
         }
         if audio.len() - sent >= FLUSH_BYTES {
@@ -263,7 +334,7 @@ async fn fetch(
     if sent < audio.len() {
         on_audio(&audio[sent..]);
     }
-    Ok(audio)
+    Ok(Clip { audio, whole: http2 || framed })
 }
 
 /// `work` 做完，或者这一条被停掉（返回 `None`；`work` 随之丢弃，请求跟着断开）。
@@ -277,10 +348,11 @@ async fn unless_stopped<T>(id: u64, work: impl Future<Output = T>) -> Option<T> 
 
 // ───────────────────────── 命令 ─────────────────────────
 
-/// 选中的声音：`stella` / `tide` / `system`。配置读不出来就用默认的。
+/// 选中的声音：`stella` / `tide` / `system`。
+/// 配置读不出来就报错，不猜：猜成默认的，选了系统语音的人会被悄悄换成要花钱、要上网的那个。
 #[tauri::command]
-pub fn speech_voice(app: AppHandle) -> &'static str {
-    settings::read_value(&app).map_or(VOICES[0], |doc| voice_in(&doc))
+pub fn speech_voice(app: AppHandle) -> Result<&'static str, String> {
+    settings::read_value(&app).map(|doc| voice_in(&doc))
 }
 
 #[tauri::command]
@@ -301,10 +373,11 @@ pub async fn speak_text(
     lang: String,
     on_audio: Channel<InvokeResponseBody>,
 ) -> Result<SpeakResult, String> {
-    let voice = speech_voice(app.clone());
+    let voice = speech_voice(app.clone())?;
     let provider = provider_registry::active(&app)?;
-    let Some((url, key)) = access(&provider, voice, &lang, secrets::get_key)? else {
-        return Ok(USE_SYSTEM);
+    let (url, key) = match access(&provider, voice, &lang, secrets::get_key)? {
+        Access::DeepSeek { url, key } => (url, key),
+        Access::System(reason) => return Ok(use_system(reason)),
     };
     if billed(&text) > MAX_BILLED {
         return Err("这一段太长了".into());
@@ -321,21 +394,23 @@ pub async fn speak_text(
     let saved = cache().get(&cache_key);
     if let Some(audio) = saved {
         push(&audio);
-        return Ok(SpeakResult { engine: Engine::Lifelike, bytes });
+        return Ok(SpeakResult { engine: Engine::Lifelike, bytes, reason: None });
     }
 
-    let client = openai_compat::client_after_sleep_check(&provider.base_url);
-    let work = fetch(client, &url, key.as_deref(), voice, &text, &mut push);
+    let (client, pooled) = openai_compat::client_after_sleep_check(&provider.base_url);
+    let pool = pooled.then_some(provider.base_url.as_str());
+    let work = fetch(client, pool, &url, key.as_deref(), voice, &text, &mut push);
     match unless_stopped(id, work).await {
         None => {}
-        Some(Ok(audio)) => cache().put(cache_key, audio, CACHE_BYTES),
+        Some(Ok(clip)) if clip.whole => cache().put(cache_key, clip.audio, CACHE_BYTES),
+        Some(Ok(_)) => {}
         Some(Err(err)) => {
             // 只记原因，不记读的是什么
             eprintln!("[sense] 朗读失败：{err:?}");
             return Err(err.message());
         }
     }
-    Ok(SpeakResult { engine: Engine::Lifelike, bytes })
+    Ok(SpeakResult { engine: Engine::Lifelike, bytes, reason: None })
 }
 
 #[cfg(test)]
@@ -381,17 +456,21 @@ mod tests {
     fn without_a_key_the_system_voice_is_used() {
         const URL: &str = "https://api.deepseek.com/v1/tools/tts";
         let mut deepseek = provider("deepseek", "https://api.deepseek.com/v1");
-        assert_eq!(access(&deepseek, "stella", "en", |_| Ok(None)), Ok(None), "没填、或刚删掉");
+        assert_eq!(access(&deepseek, "stella", "en", |_| Ok(None)), Ok(Access::System(Some(NO_KEY))), "没填、或刚删掉");
         let with_key = access(&deepseek, "stella", "en", |id| Ok(Some(format!("key of {id}"))));
-        assert_eq!(with_key, Ok(Some((URL.into(), Some("key of deepseek".into())))));
+        assert_eq!(with_key, Ok(Access::DeepSeek { url: URL.into(), key: Some("key of deepseek".into()) }));
         let broken = access(&deepseek, "stella", "en", |_| Err("钥匙串打不开".into()));
         assert_eq!(broken, Err("钥匙串打不开".into()), "读不出来是出错，要说");
 
         let untouched = |_: &str| -> Result<Option<String>, String> { panic!("不该碰钥匙串") };
-        assert_eq!(access(&deepseek, SYSTEM, "en", untouched), Ok(None));
-        assert_eq!(access(&deepseek, "stella", "fr", untouched), Ok(None));
+        // 本来就该用系统语音的不用解释；选了 Stella 却用不了的要说为什么
+        assert_eq!(access(&deepseek, SYSTEM, "en", untouched), Ok(Access::System(None)));
+        assert_eq!(access(&deepseek, "stella", "fr", untouched), Ok(Access::System(None)));
+        let qwen = provider("qwen", "https://dashscope.aliyuncs.com/compatible-mode/v1");
+        assert_eq!(access(&qwen, "stella", "en", untouched), Ok(Access::System(Some(NOT_DEEPSEEK))));
+        assert_eq!(access(&qwen, SYSTEM, "en", untouched), Ok(Access::System(None)));
         deepseek.requires_key = false;
-        assert_eq!(access(&deepseek, "stella", "en", untouched), Ok(Some((URL.into(), None))));
+        assert_eq!(access(&deepseek, "stella", "en", untouched), Ok(Access::DeepSeek { url: URL.into(), key: None }));
 
         // 顺序也要守住：先问有没有 Key，再查读过的声音
         let source = include_str!("speech.rs");
@@ -401,12 +480,14 @@ mod tests {
     }
 
     #[test]
-    fn voice_setting_falls_back_to_the_default() {
+    fn only_a_missing_voice_setting_means_the_default() {
         assert_eq!(voice_in(&json!({})), "stella");
         assert_eq!(voice_in(&json!({ "speech_voice": "tide" })), "tide");
         assert_eq!(voice_in(&json!({ "speech_voice": "system" })), "system");
-        assert_eq!(voice_in(&json!({ "speech_voice": "robot" })), "stella");
-        assert_eq!(voice_in(&json!({ "speech_voice": 3 })), "stella");
+        // 认不得的值不能猜成要花钱的那个
+        for odd in [json!("System"), json!("robot"), json!(3), json!(null)] {
+            assert_eq!(voice_in(&json!({ "speech_voice": odd })), "system", "{odd}");
+        }
         assert_eq!(validate_voice("tide"), Ok("tide"));
         assert!(validate_voice("robot").is_err());
     }
@@ -492,10 +573,15 @@ mod tests {
 
     const PCM: &str = "200 OK\r\nContent-Type: audio/pcm; rate=24000; encoding=signed-integer; bits=16; channels=1";
 
-    async fn fetch_from(url: &str) -> (Result<Vec<u8>, SpeechError>, Vec<Vec<u8>>) {
-        let client = reqwest::Client::builder().no_proxy().build().expect("构建客户端");
+    async fn fetch_from(url: &str) -> (Result<Clip, SpeechError>, Vec<Vec<u8>>) {
+        fetch_with(reqwest::Client::builder().no_proxy(), None, url).await
+    }
+
+    async fn fetch_with(client: reqwest::ClientBuilder, pool: Option<&str>, url: &str) -> (Result<Clip, SpeechError>, Vec<Vec<u8>>) {
+        let client = client.build().expect("构建客户端");
         let mut pushed = Vec::new();
-        let result = fetch(&client, url, Some("k-test"), "tide", "Hello.", &mut |audio: &[u8]| pushed.push(audio.to_vec())).await;
+        let mut keep = |audio: &[u8]| pushed.push(audio.to_vec());
+        let result = fetch(&client, pool, url, Some("k-test"), "tide", "Hello.", &mut keep).await;
         (result, pushed)
     }
 
@@ -506,9 +592,10 @@ mod tests {
         let (url, server) = serve(PCM, audio.chunks(1_001).map(<[u8]>::to_vec).collect(), true);
         let (result, pushed) = fetch_from(&url).await;
 
-        let whole = result.expect("正常收完");
-        assert_eq!(whole, audio[..30_002], "末尾落单的一个字节不要");
-        assert_eq!(pushed.concat(), whole, "推出去的拼起来就是整段");
+        let clip = result.expect("正常收完");
+        assert!(clip.whole, "分块发的，收没收全看得出来");
+        assert_eq!(clip.audio, audio[..30_002], "末尾落单的一个字节不要");
+        assert_eq!(pushed.concat(), clip.audio, "推出去的拼起来就是整段");
         assert!(pushed.iter().all(|part| part.len() % 2 == 0));
         assert!(pushed.len() >= 3, "边收边推，不是攒到最后：{}", pushed.len());
 
@@ -553,5 +640,107 @@ mod tests {
         // 没有服务在听
         let (result, _) = fetch_from("http://127.0.0.1:9/v1/tools/tts").await;
         assert_eq!(result, Err(SpeechError::Network));
+    }
+
+    /// 照给定的字节原样回一次；`hold` 之后才断开。
+    fn serve_raw(reply: Vec<u8>, hold: Duration) -> String {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("绑定端口");
+        let port = listener.local_addr().expect("取端口").port();
+        std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().expect("接受连接");
+            // 等请求发完再回：读到一小会儿没有新数据为止
+            let _ = socket.set_read_timeout(Some(Duration::from_millis(150)));
+            let mut buf = [0u8; 4096];
+            while matches!(socket.read(&mut buf), Ok(read) if read > 0) {}
+            let _ = socket.write_all(&reply);
+            let _ = socket.flush();
+            std::thread::sleep(hold);
+        });
+        format!("http://127.0.0.1:{port}/v1/tools/tts")
+    }
+
+    /// 一帧 HTTP/2。
+    fn frame(kind: u8, flags: u8, stream: u32, payload: &[u8]) -> Vec<u8> {
+        let mut out = (payload.len() as u32).to_be_bytes()[1..].to_vec();
+        out.extend([kind, flags]);
+        out.extend(stream.to_be_bytes());
+        out.extend(payload);
+        out
+    }
+
+    /// 200 + `content-type: audio/pcm` + 20,000 字节声音，再加上 `ending`。
+    fn http2_reply(ending: Vec<u8>) -> Vec<u8> {
+        let mut head = vec![0x88, 0x0f, 0x10, 9]; // :status 200；content-type（静态表第 31 项）
+        head.extend(b"audio/pcm");
+        let mut reply = [frame(4, 0, 0, &[]), frame(4, 1, 0, &[]), frame(1, 4, 1, &head)].concat();
+        reply.extend(frame(0, 0, 1, &[1; 10_000]));
+        reply.extend(frame(0, 0, 1, &[1; 10_000]));
+        reply.extend(ending);
+        reply
+    }
+
+    #[tokio::test]
+    async fn an_http2_reply_cut_off_politely_is_still_a_failure() {
+        let http2 = || reqwest::Client::builder().no_proxy().http2_prior_knowledge();
+        let hold = Duration::from_millis(500);
+
+        // 正常收尾：最后一帧带 END_STREAM
+        let url = serve_raw(http2_reply(frame(0, 1, 1, &[])), hold);
+        let clip = fetch_with(http2(), None, &url).await.0.expect("收完了");
+        assert_eq!((clip.audio.len(), clip.whole), (20_000, true));
+
+        // RST_STREAM(NO_ERROR)：网络库不报错，以前会当成收完、还存下来
+        let url = serve_raw(http2_reply(frame(3, 0, 1, &[0; 4])), hold);
+        assert_eq!(fetch_with(http2(), None, &url).await.0, Err(SpeechError::Interrupted));
+    }
+
+    #[tokio::test]
+    async fn a_reply_that_cannot_prove_it_is_whole_is_not_kept() {
+        let mut reply = b"HTTP/1.1 200 OK\r\nContent-Type: audio/pcm\r\nConnection: close\r\n\r\n".to_vec();
+        reply.extend([1; 20_000]);
+        let clip = fetch_from(&serve_raw(reply, Duration::ZERO)).await.0.expect("照样放出来");
+        assert_eq!((clip.audio.len(), clip.whole), (20_000, false));
+    }
+
+    #[tokio::test]
+    async fn silence_after_the_headers_counts_towards_the_same_limit() {
+        // 响应头马上就到，然后一声不出
+        let mut reply = format!("HTTP/1.1 {PCM}\r\nTransfer-Encoding: chunked\r\n\r\n").into_bytes();
+        reply.extend(b"4\r\n\0\0\0\0\r\n"); // 只来了两个采样，还不够推一次
+        let started = Instant::now();
+        let (result, pushed) = fetch_from(&serve_raw(reply, Duration::from_secs(3))).await;
+        assert_eq!((result, pushed.len()), (Err(SpeechError::Timeout), 0), "没出过声，就不能说「传到一半断了」");
+        assert!(started.elapsed() <= FIRST_AUDIO_TIMEOUT * 2, "{:?}", started.elapsed());
+    }
+
+    #[tokio::test]
+    async fn speech_reports_whether_the_shared_connection_is_alive() {
+        // 不记的话，朗读续着的那条连接休眠后死了也没人知道，下一次查词会撞上去干等
+        const BASE: &str = "https://speech-pool.test/v1";
+        let uses_pool = || openai_compat::client_after_sleep_check(BASE).1;
+        let plain = || reqwest::Client::builder().no_proxy();
+        assert!(uses_pool());
+
+        let mut silent = format!("HTTP/1.1 {PCM}\r\nTransfer-Encoding: chunked\r\n\r\n").into_bytes();
+        silent.extend(b"4\r\n\0\0\0\0\r\n");
+        let url = serve_raw(silent, Duration::from_secs(3));
+        assert_eq!(fetch_with(plain(), Some(BASE), &url).await.0, Err(SpeechError::Timeout));
+        assert!(!uses_pool(), "没声音超时了：下一次要新建连接");
+
+        let (url, _server) = serve(PCM, vec![vec![0; 100]], true);
+        fetch_with(plain(), Some(BASE), &url).await.0.expect("收完了");
+        assert!(uses_pool(), "有回应就是活的，记回来");
+        assert!(!openai_compat::client_after_sleep_check("http://127.0.0.1:1/v1").1, "本机的不归这张表管");
+    }
+
+    #[test]
+    fn one_long_passage_can_be_replayed_from_memory() {
+        // 译文上限约 8192 token，中文约一万字 = 20 段；一段约 5 MB
+        let mut cache = AudioCache::default();
+        for piece in 0..20 {
+            cache.put(piece.to_string(), vec![0; 5_100_000], CACHE_BYTES);
+        }
+        assert!((0..20).all(|piece| cache.get(&piece.to_string()).is_some()), "按顺序重听，一段都不该再花钱");
     }
 }

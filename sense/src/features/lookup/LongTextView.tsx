@@ -1,10 +1,10 @@
-import { useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { api, type GrammarIssue, type LanguagePair, type WordGloss } from "../../lib/ipc";
 import { confirmedSourceCode, paneTitles } from "../../lib/languages";
 import { UiScaleContext } from "../../lib/uiScaleContext";
 import { glossPosition, isEcho, lastBlockIsOpen, markedCount, shouldCheckGrammar, sliceAround, splitMarked } from "./reading";
 import { createScrollSync } from "./scrollSync";
-import { SpeakButton } from "./SpeakButton";
+import { SpeakButton, SpeakProblem, useSpeakProblem } from "./SpeakButton";
 
 /** 复制到剪贴板：优先 Clipboard API，不行就退回 textarea + execCommand。 */
 async function copyText(value: string): Promise<boolean> {
@@ -252,6 +252,10 @@ export function LongTextView({
     }
   };
 
+  // 朗读的说明也钉在右栏底部：它是读着的时候冒出来的，放在标题栏里会把正文往下推
+  const speakId = useId();
+  const speakProblem = useSpeakProblem(speakId);
+
   // 「译文不完整」这类提示：有译文时钉在右栏底部、不随正文滚，不用滚动也看得见；没有译文时就放在正文的位置
   const notices = !busy && (error || incomplete || truncated) && (
     <div className="space-y-3">
@@ -336,6 +340,7 @@ export function LongTextView({
                 label="朗读译文"
                 caption="朗读"
                 disabled={!text || busy}
+                speakId={speakId}
               />
             )}
             <CopyButton
@@ -356,7 +361,14 @@ export function LongTextView({
         }
         scrollRef={rightRef}
         onScroll={syncScroll("right")}
-        footer={text ? notices : null}
+        footer={
+          text && (notices || speakProblem) ? (
+            <div className="space-y-3">
+              {speakProblem && <SpeakProblem id={speakId} />}
+              {notices}
+            </div>
+          ) : null
+        }
       >
         <div onMouseUp={onMouseUp}>
           <Prose text={text} tone="target" streaming={busy} />

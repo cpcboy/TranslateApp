@@ -34,6 +34,8 @@ rusqlite = { version = "0.40.2", features = ["bundled"] }
 keyring = "4.2.0"
 reqwest = { version = "0.13.5", default-features = false, features = ["json", "stream", "rustls", "http2", "charset"] }
 futures-util = "0.3.34"
+# 只用它的 trait：读完声音之后问一句「真的到结尾了吗」，见 src/commands/speech.rs 的 fetch（reqwest 自己就依赖它）
+http-body = "1"
 
 [dev-dependencies]
 # 只给测试用：核对 tauri.conf.json 里的更新公钥是真的 minisign 公钥（两个都已经在更新插件的依赖树里）
