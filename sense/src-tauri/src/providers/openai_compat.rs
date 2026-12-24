@@ -213,6 +213,16 @@ fn should_bypass_pool(base_url: &str) -> bool {
         .is_some_and(|entry| should_bypass_pool_at(entry, now_mono, now_wall))
 }
 
+/// 按目标地址挑客户端；连接池可疑（刚休眠唤醒、上次探活失败）时给一个会新建连接的，免得排在死连接后面。
+/// 给不走 `stream_chat` 的请求用（朗读）。
+pub fn client_after_sleep_check(base_url: &str) -> &'static reqwest::Client {
+    if !crate::is_loopback(base_url) && should_bypass_pool(base_url) {
+        crate::fresh_client_for(base_url)
+    } else {
+        crate::client_for(base_url)
+    }
+}
+
 fn record_pool_probe(base_url: &str, ok: bool, now_mono: Instant, now_wall: SystemTime) {
     let key = pool_origin_key(base_url);
     let mut table = POOL_HEALTH

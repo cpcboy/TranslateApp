@@ -2,7 +2,7 @@
 /**
  * 本地 OpenAI 兼容 mock 服务，只用于端到端测试。
  *
- * 它说的是真协议：GET /v1/models、POST /v1/chat/completions（SSE 分片）。
+ * 它说的是真协议：GET /v1/models、POST /v1/chat/completions（SSE 分片）、POST /v1/tools/tts（DeepSeek 朗读，回无声的 PCM）。
  * 应用走的代码路径与连真实模型时完全一致，区别只是数据是固定的。
  *
  * 按 system 提示词里的标记认请求类型（见 MARKERS）：查词 / 截屏翻译 / 长文翻译 / 语法检查 / 划词解析。
@@ -254,6 +254,26 @@ export function createMock({
 
       // 只在客户端断开（res 关闭）时收尾；req 的 close 会在请求体读完就触发。
       res.on("close", () => clearInterval(timer));
+    });
+    return;
+  }
+
+  if (req.method === "POST" && req.url?.endsWith("/tools/tts")) {
+    const chunks = [];
+    req.on("data", (chunk) => chunks.push(chunk));
+    req.on("end", () => {
+      const { text = "", voice_id = "stella", format = "wav" } = parseJson(Buffer.concat(chunks).toString("utf8"), {});
+      log(`  > tts voice=${voice_id} format=${format} chars=${[...text].length}`);
+      if (!text.trim() || format !== "pcm") {
+        res.writeHead(400, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: { message: "mock 只会回 pcm，且要有文字" } }));
+        return;
+      }
+      res.writeHead(200, { "Content-Type": "audio/pcm; rate=24000; encoding=signed-integer; bits=16; channels=1" });
+      // 每个字符 60 毫秒的无声，分片大小故意不整齐（真接口也是），验证时不会吵到人
+      const audio = Buffer.alloc([...text].length * 1_440 * 2);
+      for (let cursor = 0; cursor < audio.length; cursor += 4_095) res.write(audio.subarray(cursor, cursor + 4_095));
+      res.end();
     });
     return;
   }

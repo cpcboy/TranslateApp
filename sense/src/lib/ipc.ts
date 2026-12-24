@@ -1,4 +1,4 @@
-import { invoke } from "@tauri-apps/api/core";
+import { Channel, invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { parseUpdateStatus, type UpdateStatus } from "./updateStatus";
 import type { Frame } from "./windowFrame";
@@ -136,6 +136,14 @@ export type CaptureView = {
   scale?: number;
 };
 
+/** 朗读用的声音：前两个是 DeepSeek 的（女声、男声），`system` 是 macOS 自带的 */
+export type SpeechVoice = "stella" | "tide" | "system";
+
+type SpeakResult = { engine: "lifelike" | "system"; bytes: number };
+
+/** 返回值已经到了，最后几片声音还没到时最多等多久 */
+const LAST_AUDIO_MS = 5_000;
+
 export type LookupArgs = {
   word: string;
   lang?: "en" | "zh";
@@ -219,6 +227,39 @@ export const api = {
   checkGrammar: (text: string) => invoke<GrammarIssue[]>("check_grammar", { text }),
   explainWord: (term: string, context: string) =>
     invoke<WordGloss>("explain_word", { term, context }),
+  speechVoice: () => invoke<SpeechVoice>("speech_voice"),
+  setSpeechVoice: (voice: SpeechVoice) => invoke<SpeechVoice>("set_speech_voice", { voice }),
+  /**
+   * 读一段：声音一片片交给 `onAudio`，全部到齐才返回。
+   * 返回 `system` 表示 DeepSeek 读不了这段（没选它、没填 Key、它不会这种语言），请用系统语音。
+   * `id` 只增不减，`stopSpeech(id)` 停掉这一条以及更早的。
+   */
+  speakText: async (
+    args: { id: number; text: string; lang: string },
+    onAudio: (pcm: ArrayBuffer) => void,
+  ): Promise<SpeakResult["engine"]> => {
+    let received = 0;
+    let arrived = () => {};
+    const channel = new Channel<ArrayBuffer>((pcm) => {
+      received += pcm.byteLength;
+      onAudio(pcm);
+      arrived();
+    });
+    const { engine, bytes } = await invoke<SpeakResult>("speak_text", { ...args, onAudio: channel });
+    // 声音和返回值走的不是一条路，返回值可能先到：等最后几片到齐
+    if (received < bytes) {
+      await new Promise<void>((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error("声音没有收全")), LAST_AUDIO_MS);
+        arrived = () => {
+          if (received < bytes) return;
+          clearTimeout(timer);
+          resolve();
+        };
+      });
+    }
+    return engine;
+  },
+  stopSpeech: (id: number) => invoke<void>("stop_speech", { id }),
   invalidateLookup: (word: string, lang: string, context?: string) =>
     invoke<void>("invalidate_lookup", { word, lang, context }),
   /** 自动更新：状态 / 立刻检查（发现新版本会一直下载到验签完成才返回）/ 装上并重启 / 开关 */

@@ -3,6 +3,7 @@ import { api, type HotkeyView, type ProviderView } from "../../lib/ipc";
 import { UpdateCard } from "../update/UpdateCard";
 import type { UpdateController } from "../update/useUpdate";
 import { isUnsavedForm } from "./form";
+import { VoiceCard } from "./VoiceCard";
 
 export function SettingsView({ onBack, update }: { onBack: () => void; update: UpdateController }) {
   const [providers, setProviders] = useState<ProviderView[]>([]);
@@ -333,6 +334,8 @@ export function SettingsView({ onBack, update }: { onBack: () => void; update: U
             至少包含 ⌃ 或 ⌘，主键支持字母、数字、空格。改完立刻生效，不用重启。
           </p>
         </div>
+
+        <VoiceCard />
 
         <UpdateCard update={update} />
 

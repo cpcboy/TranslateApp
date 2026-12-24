@@ -259,3 +259,19 @@ describe("mock-provider 的日志认得出翻译目标语言（端到端验证�
     expect(describeRequest(null)).toEqual({ task: "word", target: null });
   });
 });
+
+describe("mock-provider 的朗读接口", () => {
+  const speak = (body: unknown) => fetch(`${base}/tools/tts`, { method: "POST", body: JSON.stringify(body) });
+
+  it("回无声的 PCM，响应头和真接口一样", async () => {
+    const response = await speak({ text: "hello", voice_id: "tide", format: "pcm" });
+    expect(response.headers.get("content-type")).toBe("audio/pcm; rate=24000; encoding=signed-integer; bits=16; channels=1");
+    const audio = new Uint8Array(await response.arrayBuffer());
+    expect(audio.length).toBe(5 * 1_440 * 2);
+    expect(audio.every((byte) => byte === 0)).toBe(true);
+  });
+
+  it("没有文字：400", async () => {
+    expect((await speak({ text: " ", format: "pcm" })).status).toBe(400);
+  });
+});

@@ -24,6 +24,7 @@ export function SpeakButton({
 }) {
   const id = useId();
   const active = useSpeech((state) => state.speaking === id);
+  const loading = useSpeech((state) => state.speaking === id && state.loading);
   const problem = useSpeech((state) => (state.problem?.id === id ? state.problem.message : null));
   const toggle = useSpeech((state) => state.toggle);
   const stop = useSpeech((state) => state.stop);
@@ -38,6 +39,7 @@ export function SpeakButton({
         type="button"
         aria-label={title}
         aria-pressed={active}
+        aria-busy={loading}
         title={title}
         disabled={disabled}
         onClick={(event) => {
@@ -49,6 +51,7 @@ export function SpeakButton({
           active
             ? "border-[rgba(255,107,74,0.5)] text-acc"
             : "border-line text-muted hover:border-line-strong hover:text-paper",
+          loading && "animate-pulse", // 声音还没到：闪着，说明点上了
           className,
         )}
       >

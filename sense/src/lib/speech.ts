@@ -1,8 +1,15 @@
 import { create } from "zustand";
+import { api } from "./ipc";
+import { PcmPlayer, PlaybackStalled, sleep } from "./pcmPlayer";
+import { englishForSpeech, splitForSpeech } from "./speechText";
 
 /**
- * 朗读答案：用系统自带的语音（WebView 的 speechSynthesis），在本机合成——文字不离开电脑、不经过模型、不花钱。
- * （第一次读某种语言时，macOS 可能自己去苹果那边下载一个声音文件。）
+ * 朗读答案。有两种声音，用哪种由 Rust 定（`commands/speech.rs`）：
+ *
+ * - **DeepSeek 的真人声音**（默认）：当前服务是 DeepSeek、它又会念这种语言时用。要联网，按字数收费。
+ * - **系统语音**（WebView 的 `speechSynthesis`）：在本机合成，不花钱，但机器味重。
+ *   在设置里选了它、换了别的服务、DeepSeek 不会念的语言，都用它；DeepSeek 出错时也先用它顶上，并写明原因。
+ *   （第一次读某种语言时，macOS 可能自己去苹果那边下载一个声音文件。）
  *
  * 同一时刻只读一段：点另一个按钮就换过去，再点一次正在读的就停。
  */
@@ -41,84 +48,180 @@ export function hasVoiceFor(tag: string, voices: ReadonlyArray<{ lang: string }>
 type SpeechState = {
   /** 正在读的那颗按钮的编号；没在读为 null */
   speaking: string | null;
-  /** 上一次没读成的原因，写在那颗按钮旁边 */
+  /** 正在等第一声 */
+  loading: boolean;
+  /** 没读成、或换成了系统语音的原因，写在那颗按钮旁边 */
   problem: { id: string; message: string } | null;
   toggle: (id: string, text: string, langCode: string) => void;
   /** 停下。给了编号就只在正在读它的时候停：一颗按钮消失，不该打断别处的朗读 */
   stop: (id?: string) => void;
 };
 
-/** 正在读的那一段。留着引用：WebKit 里没人引用的 utterance 可能被回收，`end` 事件就永远不来，按钮停在「正在读」 */
-let current: SpeechSynthesisUtterance | null = null;
+/** 点一次按钮就是一次。换一段、停掉都会换掉 `current`：异步的活儿回来时，先看 `current` 还是不是自己 */
+type Turn = {
+  id: string;
+  /** 正在向 DeepSeek 要的那一条 */
+  request: number | null;
+  /** 留着引用：WebKit 里没人引用的 utterance 可能被回收，`end` 事件就永远不来，按钮停在「正在读」 */
+  utterance: SpeechSynthesisUtterance | null;
+  /** 点它的时候，系统语音正在读另一段 */
+  afterSystem: boolean;
+  /** DeepSeek 没读成的原因 */
+  failure: string | null;
+};
+
+let current: Turn | null = null;
+const player = new PcmPlayer();
+
+/** 给 Rust 的编号只增不减，页面重新载入也不倒退：Rust 记着「停到了几号」，倒退的话新的朗读会一开始就被停掉 */
+let lastRequest = Date.now();
 
 /**
- * 换一段读时，停掉上一段和开始下一段之间隔的毫秒数。
+ * 换一段读时，停掉系统语音的上一段和开始下一段之间隔的毫秒数。
  *
  * WebKit 的「读完了」不带是哪一段：上一段的通知要是在下一段开始之后才到，就会记在下一段头上——
  * 按钮回到「没在读」，声音却还在念，查别的词也停不下来。隔一会儿再开始，迟到的通知就落空了。
  */
 const SWITCH_GAP_MS = 80;
+/** 长文还剩这么多秒没放完时，去取下一段 */
+const AHEAD_SECONDS = 8;
+/** 时钟走到头时，声音还在去耳机的路上（蓝牙尤其慢）：等一会儿再关，别吃掉最后一个字 */
+const TAIL_MS = 300;
 
-export const useSpeech = create<SpeechState>((set, get) => ({
-  speaking: null,
-  problem: null,
+const systemVoice = () => globalThis.speechSynthesis as SpeechSynthesis | undefined;
+/** 单测和浏览器预览里没有 Rust，只有系统语音 */
+const hasBackend = () => "__TAURI_INTERNALS__" in globalThis;
 
-  toggle: (id, text, langCode) => {
-    if (get().speaking === id) {
-      get().stop();
-      return;
-    }
-    const content = text.trim();
-    if (!content) return;
+export const useSpeech = create<SpeechState>((set, get) => {
+  /** 停掉正在读的，不动界面状态 */
+  const halt = () => {
+    const turn = current;
+    current = null;
+    if (turn?.request != null) api.stopSpeech(turn.request).catch(() => {});
+    player.stop();
+    systemVoice()?.cancel();
+    return turn;
+  };
 
-    const synth = globalThis.speechSynthesis as SpeechSynthesis | undefined;
+  const finish = (turn: Turn, message: string | null) => {
+    // 被换掉的那一段也会补一个 canceled 事件，不能把后来的那段标成读完
+    if (current !== turn) return;
+    current = null;
+    player.stop();
+    set({ speaking: null, loading: false, problem: message ? { id: turn.id, message } : null });
+  };
+
+  const readWithSystem = (turn: Turn, content: string, langCode: string) => {
+    player.stop();
+    const synth = systemVoice();
     const tag = voiceTag(langCode);
     if (!synth || !hasVoiceFor(tag, synth.getVoices())) {
-      get().stop();
-      set({
-        problem: {
-          id,
-          message: synth ? "这台 Mac 没有这种语言的语音，可在「系统设置 → 辅助功能 → 朗读内容」里下载" : "这台电脑用不了系统朗读",
-        },
-      });
+      const missing = synth
+        ? "这台 Mac 没有这种语言的语音，可在「系统设置 → 辅助功能 → 朗读内容」里下载"
+        : "这台电脑用不了系统朗读";
+      finish(turn, turn.failure ? `${turn.failure}；${missing}` : missing);
       return;
     }
 
+    // 换了声音要说一声，读完了也留着：一个词一秒就读完，跟着消失就看不见了
+    const note = turn.failure ? `${turn.failure}，这次用的是系统语音` : null;
     const utterance = new SpeechSynthesisUtterance(content);
     // 只给语言、不指定声音，由系统挑：自己从列表里选，容易选到 Bad News、Zarvox 这类搞怪声音
     utterance.lang = tag;
-    const finish = (message: string | null) => {
-      // 被换掉的那一段也会补一个 canceled 事件，不能把后来的那段标成读完
-      if (current !== utterance) return;
-      current = null;
-      set({ speaking: null, problem: message ? { id, message } : null });
-    };
-    utterance.onend = () => finish(null);
+    utterance.onend = () => finish(turn, note);
     utterance.onerror = (event) =>
-      finish(event.error === "canceled" || event.error === "interrupted" ? null : "没读出来，再点一次试试");
+      finish(turn, event.error === "canceled" || event.error === "interrupted" ? note : "没读出来，再点一次试试");
+    turn.utterance = utterance;
+    set({ loading: false, problem: note ? { id: turn.id, message: note } : null });
 
-    const switching = current !== null;
-    current = utterance;
-    set({ speaking: id, problem: null });
-    synth.cancel();
-    if (!switching) {
+    if (!turn.afterSystem) {
       synth.speak(utterance);
       return;
     }
     setTimeout(() => {
       // 等的这一会儿里又被停掉、或换成了别的，就不读了
-      if (current === utterance) synth.speak(utterance);
+      if (current === turn) synth.speak(utterance);
     }, SWITCH_GAP_MS);
-  },
+  };
 
-  stop: (id) => {
-    if (id !== undefined && get().speaking !== id) {
-      // 没在读它，但它旁边可能还挂着上一段内容的「读不了」
-      if (get().problem?.id === id) set({ problem: null });
-      return;
+  const readLifelike = async (turn: Turn, content: string, langCode: string) => {
+    let heard = false;
+    try {
+      player.open(); // 到这里还在点击的当下，没有等过任何东西
+      const spoken = langCode === "en" ? englishForSpeech(content) : content;
+      for (const [index, piece] of splitForSpeech(spoken).entries()) {
+        if (index > 0) await player.waitUntilLeft(AHEAD_SECONDS);
+        if (current !== turn) return;
+        const request = (lastRequest += 1);
+        turn.request = request;
+        const engine = await api.speakText({ id: request, text: piece, lang: langCode }, (pcm) => {
+          // 停掉、换掉、已经报错的那一条，迟到的声音不能混进来
+          if (current !== turn || turn.request !== request) return;
+          player.push(pcm);
+          if (!heard) set({ loading: false });
+          heard = true;
+        });
+        if (current !== turn) return;
+        turn.request = null;
+        if (engine === "system") {
+          readWithSystem(turn, content, langCode);
+          return;
+        }
+      }
+      await player.waitUntilLeft(0);
+      await sleep(TAIL_MS);
+      finish(turn, null);
+    } catch (err) {
+      if (current !== turn) return;
+      turn.request = null;
+      if (err instanceof PlaybackStalled) {
+        finish(turn, "声音没放出来，再点一次试试");
+        return;
+      }
+      const reason = String(err).replace(/^Error:\s*/, "");
+      if (!heard) {
+        turn.failure = reason;
+        readWithSystem(turn, content, langCode);
+        return;
+      }
+      // 已经读了一部分：收到的放完再说，别话说一半就掐
+      await player.waitUntilLeft(0).catch(() => {});
+      finish(turn, `${reason}，后面的没有读`);
     }
-    current = null;
-    set({ speaking: null, problem: null });
-    (globalThis.speechSynthesis as SpeechSynthesis | undefined)?.cancel();
-  },
-}));
+  };
+
+  return {
+    speaking: null,
+    loading: false,
+    problem: null,
+
+    toggle: (id, text, langCode) => {
+      if (get().speaking === id) {
+        get().stop();
+        return;
+      }
+      const content = text.trim();
+      if (!content) return;
+
+      const previous = halt();
+      const turn: Turn = { id, request: null, utterance: null, afterSystem: Boolean(previous?.utterance), failure: null };
+      current = turn;
+      set({ speaking: id, loading: true, problem: null });
+      if (!hasBackend()) {
+        readWithSystem(turn, content, langCode);
+        return;
+      }
+      void readLifelike(turn, content, langCode);
+    },
+
+    stop: (id) => {
+      if (id !== undefined && get().speaking !== id) {
+        // 没在读它，但它旁边可能还挂着上一段内容的「读不了」
+        if (get().problem?.id === id) set({ problem: null });
+        return;
+      }
+      halt();
+      set({ speaking: null, loading: false, problem: null });
+    },
+  };
+});
