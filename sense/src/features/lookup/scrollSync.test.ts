@@ -223,4 +223,22 @@ describe("两栏同步滚动", () => {
     expect(right.scrollTop).toBe(0);
     expect(settle(rig)).toBe(0);
   });
+
+  it("内容变矮、浏览器把位置往回夹（hold）：不带动对方；用户接着滚，照常同步", () => {
+    let now = 0;
+    const left = new FakePane(8000, 600);
+    const right = new FakePane(4000, 600);
+    const sync = createScrollSync(() => now);
+
+    right.scrollTop = 3373; // 译文写完、光标撤掉，停在最底下的右栏被夹到这里；左栏还在开头
+    sync.hold(right);
+    now = 16;
+    sync(right, left); // 夹回来引出的 scroll 事件
+    expect(left.scrollTop).toBe(0);
+
+    right.scrollTop = 1700; // 用户自己往回滚
+    now = 32;
+    sync(right, left);
+    expect(left.scrollTop).toBe(3700);
+  });
 });

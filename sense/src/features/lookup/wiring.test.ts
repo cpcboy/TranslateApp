@@ -83,6 +83,20 @@ describe("LookupView 的接线", () => {
 });
 
 describe("LongTextView 的接线", () => {
+  it("译文边出边长时不替用户滚动：没有自动跟到底；写到一半不同步两栏", () => {
+    expect(longTextView).not.toMatch(/scrollIntoView|scrollTo\(|scrollBy\(/);
+    // 组件自己只在「新开始一次翻译」时写滚动位置，而且只写 0
+    expect(longTextView.match(/scrollTop = [^;]+;/g)).toEqual(["scrollTop = 0;", "scrollTop = 0;"]);
+    expect(longTextView).toContain("const fresh = busy && !text;");
+    expect(longTextView).toContain("if (!fresh) return;");
+    expect(longTextView).toContain("}, [fresh, source]);");
+    expect(longTextView).toMatch(/const syncScroll = [^{]*\{[^}]*if \(busy\) return;/);
+  });
+
+  it("写完时认下右栏的位置：光标撤掉引起的回夹不带动左栏", () => {
+    expect(longTextView).toContain("if (!busy && rightRef.current) scrollSync.hold(rightRef.current);");
+  });
+
   it("语法检查的语种来自 Rust 确认的原文语言，不写死", () => {
     expect(longTextView).toContain("const sourceLang = confirmedSourceCode(languages);");
     expect(longTextView).toMatch(/shouldCheckGrammar\(\{[^}]*\bsourceLang\b[^}]*\}\)/);

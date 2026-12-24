@@ -1,7 +1,7 @@
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 
-import { EchoNotice, Pane, Prose } from "./LongTextView";
+import { EchoNotice, LongTextView, Pane, Prose } from "./LongTextView";
 
 describe("阅读视图的段落：文字方向", () => {
   it("每个段落、小标题、列表都带 dir=auto：阿拉伯语、希伯来语从右往左，中英文照旧从左往右", () => {
@@ -78,5 +78,53 @@ describe("阅读视图两栏的标题栏", () => {
 
   it("标题带语种：原样显示", () => {
     expect(render("原文 · 自动识别")).toContain("原文 · 自动识别");
+  });
+});
+
+describe("没写完的提示：不滚动也看得见，也不挪动正文", () => {
+  const render = (props: Partial<Parameters<typeof LongTextView>[0]>) =>
+    renderToStaticMarkup(
+      <LongTextView
+        source="Original text."
+        text="已经收到的译文。"
+        busy={false}
+        truncated={false}
+        incomplete={null}
+        error={null}
+        languages={null}
+        autoTarget
+        onStop={() => {}}
+        onRetry={() => {}}
+        onBack={() => {}}
+        {...props}
+      />,
+    );
+  /** 右栏拆成两截：滚动区里的正文，和滚动区下面钉住的部分（没有就是空串） */
+  const answer = (html: string) => {
+    const pane = html.split("<section")[2] ?? "";
+    const at = pane.indexOf('<div class="max-h-[40%] shrink-0');
+    return at < 0 ? { body: pane, footer: "" } : { body: pane.slice(0, at), footer: pane.slice(at) };
+  };
+
+  it.each([
+    ["中途报错", { error: "连接断开" }, "译文不完整：连接断开"],
+    ["点了停止", { incomplete: "你点了停止" }, "译文不完整：你点了停止"],
+    ["触到输出上限", { truncated: true }, "译文触到输出上限"],
+  ])("%s：有译文时钉在滚动区外面", (_name, props, message) => {
+    const { body, footer } = answer(render(props));
+    expect(footer).toContain(message);
+    expect(body).toContain("已经收到的译文。");
+    expect(body).not.toContain(message);
+  });
+
+  it("一个字都没收到：提示放在正文的位置，下面不另起一块", () => {
+    const { body, footer } = answer(render({ text: "", error: "网络错误" }));
+    expect(body).toContain("网络错误");
+    expect(footer).toBe("");
+  });
+
+  it("正常写完、还在写：都没有这一块", () => {
+    expect(answer(render({})).footer).toBe("");
+    expect(answer(render({ busy: true })).footer).toBe("");
   });
 });

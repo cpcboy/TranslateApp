@@ -1,4 +1,4 @@
-import { useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { api, type GrammarIssue, type LanguagePair, type WordGloss } from "../../lib/ipc";
 import { confirmedSourceCode, paneTitles } from "../../lib/languages";
 import { UiScaleContext } from "../../lib/uiScaleContext";
@@ -96,13 +96,16 @@ export function LongTextView({
 
   const leftRef = useRef<HTMLDivElement>(null);
   const rightRef = useRef<HTMLDivElement>(null);
-  const endRef = useRef<HTMLDivElement>(null);
   const checkedFor = useRef<string>("");
 
-  // 流式时右栏自动跟到底；没写完时也滚到底，让「不完整」提示一眼可见
-  useEffect(() => {
-    if (busy || ((error || incomplete) && text)) endRef.current?.scrollIntoView({ block: "end" });
-  }, [text, busy, error, incomplete]);
+  // 两栏的滚动位置只归用户：译文边出边长、写完、中断，都不许替他滚（以前右栏自动跟到底，还带着左栏一起跑，没法读）。
+  // 唯一的例外是新开始一次翻译（译文还是空的）：两栏回到开头，不留着上一篇的位置
+  const fresh = busy && !text;
+  useLayoutEffect(() => {
+    if (!fresh) return;
+    if (leftRef.current) leftRef.current.scrollTop = 0;
+    if (rightRef.current) rightRef.current.scrollTop = 0;
+  }, [fresh, source]);
 
   // 原文换了（粘贴了另一篇）：上一篇的标记、还在路上的语法检查结果都作废。
   // 输入框在阅读视图里一直可用，这个组件不会因此重新挂载；不清的话，上一篇的波浪线和
@@ -229,10 +232,17 @@ export function LongTextView({
   // 两栏按比例同步滚动；写对方 scrollTop 引出的回响事件怎么挡住的，见 scrollSync.ts
   const [scrollSync] = useState(() => createScrollSync());
   const syncScroll = (from: "left" | "right") => () => {
+    // 译文还在长：按「只出了一部分的译文」算比例，右栏动一下左栏就会窜出老远。写完再同步
+    if (busy) return;
     const a = from === "left" ? leftRef.current : rightRef.current;
     const b = from === "left" ? rightRef.current : leftRef.current;
     if (a && b) scrollSync(a, b);
   };
+  // 写完的那一刻光标撤掉、译文换成定稿，右栏会矮一点；用户正停在最底下时，浏览器会把它往回夹，
+  // 冒出一个不是用户滚的 scroll 事件。认下现在的位置，别让它把左栏带走
+  useLayoutEffect(() => {
+    if (!busy && rightRef.current) scrollSync.hold(rightRef.current);
+  }, [busy, text, scrollSync]);
 
   const copy = async (which: "source" | "target", value: string) => {
     if (!value) return;
@@ -241,6 +251,49 @@ export function LongTextView({
       window.setTimeout(() => setCopied(null), 1400);
     }
   };
+
+  // 「译文不完整」这类提示：有译文时钉在右栏底部、不随正文滚，不用滚动也看得见；没有译文时就放在正文的位置
+  const notices = !busy && (error || incomplete || truncated) && (
+    <div className="space-y-3">
+      {/* 有半篇译文时也必须报错：不许把中途断掉的结果当成完整译文 */}
+      {error && (
+        <div role="alert" className="rounded-lg border border-[rgba(255,82,48,0.35)] bg-[rgba(255,82,48,0.08)] px-4 py-3">
+          <p className="text-[13.5px] leading-relaxed text-[#f6b09b]">
+            {text ? `译文不完整：${error.replace(/[。.\s]+$/, "")}。上面只是已经收到的部分。` : error}
+          </p>
+          <button
+            type="button"
+            onClick={onRetry}
+            className="mt-2 rounded-md border border-line-strong px-3 py-1.5 text-[13px] text-paper hover:bg-[rgba(248,246,241,0.06)]"
+          >
+            {text ? "重新翻译" : "重试"}
+          </button>
+        </div>
+      )}
+
+      {/* 没报错、但也没正常写完（停止、内容策略、连接提前关闭）：同样要明说 */}
+      {!error && incomplete && (
+        <div role="status" className="rounded-lg border border-[rgba(240,180,94,0.35)] bg-[rgba(240,180,94,0.08)] px-4 py-3">
+          <p className="text-[13.5px] leading-relaxed text-[#f0b45e]">
+            {text ? `译文不完整：${incomplete}。上面只是已经收到的部分。` : `没有译文：${incomplete}。`}
+          </p>
+          <button
+            type="button"
+            onClick={onRetry}
+            className="mt-2 rounded-md border border-line-strong px-3 py-1.5 text-[13px] text-paper hover:bg-[rgba(248,246,241,0.06)]"
+          >
+            重新翻译
+          </button>
+        </div>
+      )}
+
+      {truncated && (
+        <p className="rounded-lg border border-[rgba(240,180,94,0.35)] bg-[rgba(240,180,94,0.08)] px-3 py-2 text-[13px] leading-relaxed text-[#f0b45e]">
+          译文触到输出上限，最后一段可能不完整。可以选中剩余部分再翻一次。
+        </p>
+      )}
+    </div>
+  );
 
   return (
     <div className="flex h-full min-h-0 gap-3">
@@ -303,6 +356,7 @@ export function LongTextView({
         }
         scrollRef={rightRef}
         onScroll={syncScroll("right")}
+        footer={text ? notices : null}
       >
         <div onMouseUp={onMouseUp}>
           <Prose text={text} tone="target" streaming={busy} />
@@ -310,49 +364,7 @@ export function LongTextView({
 
         {busy && <span className="ml-[1px] inline-block h-[1.1em] w-[2px] animate-pulse bg-acc align-middle" />}
 
-        {/* 有半篇译文时也必须报错：不许把中途断掉的结果当成完整译文 */}
-        {!busy && error && (
-          <div
-            role="alert"
-            className={`rounded-lg border border-[rgba(255,82,48,0.35)] bg-[rgba(255,82,48,0.08)] px-4 py-3 ${text ? "mt-3" : ""}`}
-          >
-            <p className="text-[13.5px] leading-relaxed text-[#f6b09b]">
-              {text ? `译文不完整：${error.replace(/[。.\s]+$/, "")}。上面只是已经收到的部分。` : error}
-            </p>
-            <button
-              type="button"
-              onClick={onRetry}
-              className="mt-2 rounded-md border border-line-strong px-3 py-1.5 text-[13px] text-paper hover:bg-[rgba(248,246,241,0.06)]"
-            >
-              {text ? "重新翻译" : "重试"}
-            </button>
-          </div>
-        )}
-
-        {/* 没报错、但也没正常写完（停止、内容策略、连接提前关闭）：同样要明说 */}
-        {!busy && !error && incomplete && (
-          <div
-            role="status"
-            className={`rounded-lg border border-[rgba(240,180,94,0.35)] bg-[rgba(240,180,94,0.08)] px-4 py-3 ${text ? "mt-3" : ""}`}
-          >
-            <p className="text-[13.5px] leading-relaxed text-[#f0b45e]">
-              {text ? `译文不完整：${incomplete}。上面只是已经收到的部分。` : `没有译文：${incomplete}。`}
-            </p>
-            <button
-              type="button"
-              onClick={onRetry}
-              className="mt-2 rounded-md border border-line-strong px-3 py-1.5 text-[13px] text-paper hover:bg-[rgba(248,246,241,0.06)]"
-            >
-              重新翻译
-            </button>
-          </div>
-        )}
-
-        {truncated && (
-          <p className="mt-3 rounded-lg border border-[rgba(240,180,94,0.35)] bg-[rgba(240,180,94,0.08)] px-3 py-2 text-[13px] leading-relaxed text-[#f0b45e]">
-            译文触到输出上限，最后一段可能不完整。可以选中剩余部分再翻一次。
-          </p>
-        )}
+        {!text && notices}
 
         {/* 写完了、没出错，译文却和原文一样：说一声，别让人以为是坏了 */}
         {!busy && !error && !incomplete && text && isEcho(source, text) && (
@@ -362,8 +374,6 @@ export function LongTextView({
             auto={autoTarget}
           />
         )}
-
-        <div ref={endRef} />
       </Pane>
 
       {gloss && (
@@ -433,6 +443,7 @@ export function Pane({
   children,
   scrollRef,
   onScroll,
+  footer,
 }: {
   title: string;
   hint?: string;
@@ -440,6 +451,8 @@ export function Pane({
   children: React.ReactNode;
   scrollRef?: React.RefObject<HTMLDivElement | null>;
   onScroll?: () => void;
+  /** 钉在滚动区下面的内容：不随正文滚，出现和消失也不挪动正文 */
+  footer?: React.ReactNode;
 }) {
   return (
     <section className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-2xl border border-line bg-panel">
@@ -454,6 +467,7 @@ export function Pane({
       <div ref={scrollRef} onScroll={onScroll} className="min-h-0 flex-1 overflow-y-auto px-4 py-3">
         {children}
       </div>
+      {footer && <div className="max-h-[40%] shrink-0 overflow-y-auto border-t border-line px-4 py-3">{footer}</div>}
     </section>
   );
 }

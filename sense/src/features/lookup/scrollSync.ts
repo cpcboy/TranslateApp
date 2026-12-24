@@ -28,7 +28,7 @@ const ECHO_TTL_MS = 1000;
 export function createScrollSync(now: () => number = () => performance.now()) {
   const echoes = new Map<ScrollBox, { top: number; at: number }>();
 
-  return function sync(from: ScrollBox, to: ScrollBox): void {
+  function sync(from: ScrollBox, to: ScrollBox): void {
     const echo = echoes.get(from);
     if (echo) {
       // 命中后刻意不删条目：一次写入之后可能连着来不止一个事件，都得认出来
@@ -41,5 +41,15 @@ export function createScrollSync(now: () => number = () => performance.now()) {
     to.scrollTop = ratio * Math.max(0, to.scrollHeight - to.clientHeight);
     // 以写完之后读到的位置为准（取整、夹到边界后的实际值）；没动就不会有事件，也就不用记
     if (to.scrollTop !== before) echoes.set(to, { top: to.scrollTop, at: now() });
+  }
+
+  /**
+   * 认下一栏现在的位置：接下来停在这里的 scroll 事件不是用户滚的，不带动对方。
+   * 用在内容变矮、浏览器把滚动位置往回夹的时候（读 `scrollTop` 会先完成排版，拿到的就是夹完的值）。
+   */
+  sync.hold = (pane: ScrollBox): void => {
+    echoes.set(pane, { top: pane.scrollTop, at: now() });
   };
+
+  return sync;
 }
