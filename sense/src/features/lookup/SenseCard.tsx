@@ -2,6 +2,7 @@ import { useMemo, useState } from "react";
 import type { Sense, WordEntry } from "../../lib/schema";
 import { cn } from "../../lib/cn";
 import { posLabel, registerLabel, sceneLine, WARN_REGISTER } from "./labels";
+import { SpeakButton } from "./SpeakButton";
 
 const BAND_LABEL: Record<string, string> = {
   high: "高频",
@@ -52,10 +53,13 @@ export function SenseCard({
           >
             {entry.word}
           </h1>
-          <p className="mt-2 font-mono text-[15px] tracking-[0.01em] text-muted">
-            {ipa || "—"}
-            {posLine ? <span className="text-subtle"> · {posLine}</span> : null}
-          </p>
+          <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1.5">
+            <p className="font-mono text-[15px] tracking-[0.01em] text-muted">
+              {ipa || "—"}
+              {posLine ? <span className="text-subtle"> · {posLine}</span> : null}
+            </p>
+            <SpeakButton text={entry.word} lang={entry.lang} label={`朗读 ${entry.word}`} />
+          </div>
         </div>
         <div className="shrink-0 pt-1 text-right">
           <div className="inline-block rounded-full border border-line px-3.5 py-2 font-mono text-[14px] text-muted">
@@ -166,8 +170,9 @@ function SenseRow({
         style={{ opacity }}
       />
 
-      <button type="button" onClick={onToggle} className="block w-full text-left">
-        <div className="flex items-baseline gap-3">
+      {/* 整块点一下都是展开 / 收起，但朗读按钮不能套在按钮里：真按钮只留标题这一行（键盘走它），点击冒泡到外层处理 */}
+      <div onClick={onToggle} className="cursor-default select-none">
+        <button type="button" aria-expanded={open} className="flex w-full items-baseline gap-3 text-left">
           <span className="font-mono text-[14px] text-subtle">{String(index + 1).padStart(2, "0")}</span>
           <span className="text-[21px] font-semibold leading-[1.4] text-paper">{sense.gloss_zh}</span>
           <small className="text-[14px] font-normal text-subtle">
@@ -182,18 +187,14 @@ function SenseRow({
           <span className="ml-auto shrink-0 font-mono text-[15px] text-muted">
             {Math.round(sense.share * 100)}%
           </span>
-        </div>
+        </button>
 
         {example && (
           <>
             {/* 拉丁斜体只给英文例句：中文没有斜体字面，合成斜体会把字糊掉 */}
-            <p
-              className={cn(
-                "mt-2.5 text-[17px] leading-[1.55] text-[#e6e1d8]",
-                lang === "en" && "ex-en",
-              )}
-            >
-              {example.text}
+            <p className="mt-2.5 text-[17px] leading-[1.55] text-[#e6e1d8]">
+              <span className={cn(lang === "en" && "ex-en")}>{example.text}</span>{" "}
+              <SpeakButton text={example.text} lang={lang} label="朗读例句" className="mr-2 align-middle" />
             </p>
             <p className="mt-2 flex flex-wrap items-center gap-2.5 text-[16px] leading-[1.6] text-muted">
               <span>{example.translation}</span>
@@ -211,7 +212,7 @@ function SenseRow({
             style={{ width: `${Math.max(3, Math.round(sense.share * 100))}%`, opacity: 0.9 }}
           />
         </div>
-      </button>
+      </div>
 
       {open && (
         <div className="mt-2.5 space-y-2 rounded-lg bg-[rgba(248,246,241,0.06)] px-4 py-3">

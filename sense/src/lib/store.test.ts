@@ -185,6 +185,62 @@ const reply = (raw: string, source: "cache" | "network" = "network") => ({
   finish_reason: "stop",
 });
 
+describe("查词：模型说输入是一句话，不是词", () => {
+  const translated = { text: "The boss isn't in.", truncated: false, incomplete: null };
+
+  it("改走整句翻译：不重试、不标废缓存，也不留下查词卡或错误", async () => {
+    mocks.lookup.mockResolvedValue(reply('{"kind":"sentence"}'));
+    mocks.translateText.mockResolvedValue(translated);
+    await useLookup.getState().run("老板不在");
+    const state = useLookup.getState();
+    expect(mocks.lookup).toHaveBeenCalledTimes(1);
+    expect(mocks.translateText).toHaveBeenCalledTimes(1);
+    expect(mocks.translateText.mock.calls[0][0]).toBe("老板不在");
+    expect(mocks.invalidateLookup).not.toHaveBeenCalled();
+    expect(state.status).toBe("done");
+    expect(state.longSource).toBe("老板不在");
+    expect(state.longText).toBe("The boss isn't in.");
+    expect(state.entry).toBeNull();
+    expect(state.error).toBeNull();
+  });
+
+  it("第一次输出是坏的、重试才说是一句话：同样改走翻译", async () => {
+    mocks.lookup.mockResolvedValueOnce(reply("坏的")).mockResolvedValueOnce(reply('```json\n{"kind": "sentence"}\n```'));
+    mocks.translateText.mockResolvedValue(translated);
+    await useLookup.getState().run("老板不在");
+    expect(mocks.lookup).toHaveBeenCalledTimes(2);
+    expect(useLookup.getState().longText).toBe("The boss isn't in.");
+  });
+
+  it("等模型判断的时候用户又查了别的词：不能再跳去翻译上一句", async () => {
+    let answer: (value: unknown) => void = () => {};
+    mocks.lookup.mockImplementationOnce(() => new Promise((resolve) => (answer = resolve)));
+    const first = useLookup.getState().run("老板不在");
+    await vi.waitFor(() => expect(mocks.lookup).toHaveBeenCalledTimes(1));
+    mocks.lookup.mockResolvedValue(reply(rawEntry("charge")));
+    await useLookup.getState().run("charge");
+    answer(reply('{"kind":"sentence"}'));
+    await first;
+    expect(mocks.translateText).not.toHaveBeenCalled();
+    expect(useLookup.getState().entry?.word).toBe("charge");
+  });
+
+  it("是词的时候，词条里带着的 kind 不进界面用的词条", async () => {
+    mocks.lookup.mockResolvedValue(reply(JSON.stringify({ kind: "term", ...makeEntry("recharge") })));
+    await useLookup.getState().run("充电");
+    expect(useLookup.getState().entry?.word).toBe("recharge");
+    expect(useLookup.getState().entry).not.toHaveProperty("kind");
+    expect(mocks.translateText).not.toHaveBeenCalled();
+  });
+
+  it("英文输入没有这个约定：照旧当格式不对处理", async () => {
+    mocks.lookup.mockResolvedValue(reply('{"kind":"sentence"}'));
+    await useLookup.getState().run("refuse");
+    expect(mocks.translateText).not.toHaveBeenCalled();
+    expect(useLookup.getState().status).toBe("error");
+  });
+});
+
 describe("查词：中文输入先译成英文，再解析那个英文词", () => {
   it("拿回英文词条：一次就成，卡片是英文词，没有警告", async () => {
     mocks.lookup.mockResolvedValue(reply(rawEntry("recharge")));

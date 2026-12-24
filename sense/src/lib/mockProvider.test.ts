@@ -177,6 +177,12 @@ describe("mock-provider 对每种请求都回对形状的数据", () => {
     expect(out.word).toBe("充电");
   });
 
+  it("查词（中文输入其实是一句话）：按提示词第零步只回 kind", async () => {
+    expect(wordZhPrompt).toContain('只输出 {"kind":"sentence"}');
+    const out = JSON.parse(await ask(wordZhPrompt, JSON.stringify({ word: "老板不在", lang: "zh", level: "B2", context: null })));
+    expect(out).toEqual({ kind: "sentence" });
+  });
+
   it("查词（中文输入，对照表里没有的词）：照样是英文词条", async () => {
     const out = JSON.parse(await ask(wordZhPrompt, JSON.stringify({ word: "完全没见过的词", lang: "zh", level: "B2", context: null })));
     expect(out.lang).toBe("en");

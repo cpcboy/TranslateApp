@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import appSource from "../../App.tsx?raw";
 import longTextViewSource from "./LongTextView.tsx?raw";
 import lookupViewSource from "./LookupView.tsx?raw";
+import speakButtonSource from "./SpeakButton.tsx?raw";
 
 /**
  * 接线钉子。
@@ -90,6 +91,23 @@ describe("LongTextView 的接线", () => {
 
   it("译文和原文一样的说明知道原文语言是否已确认（确认了就不说「原文可能本来就是目标语言」）", () => {
     expect(longTextView).toContain("sourceKnown={sourceLang !== null && sourceLang !== languages?.target.code}");
+  });
+});
+
+describe("朗读的接线", () => {
+  it("译文按目标语言选声，没译完、没内容时不能点", () => {
+    expect(longTextView).toMatch(
+      /languages && \( <SpeakButton text=\{text\} lang=\{languages\.target\.code\}[^>]*disabled=\{!text \|\| busy\}/,
+    );
+  });
+
+  it("内容换了或按钮没了就停；点喇叭不会连带展开义项", () => {
+    expect(flat(speakButtonSource)).toContain("useEffect(() => () => stop(id), [stop, id, text]);");
+    expect(flat(speakButtonSource)).toContain("event.stopPropagation();");
+  });
+
+  it("窗口藏起来就停", () => {
+    expect(app).toContain("if (document.hidden) useSpeech.getState().stop();");
   });
 });
 

@@ -117,6 +117,9 @@ const ZH_TO_EN = {
   微信: { word: "WeChat", notes: null },
 };
 
+/** 模型认得出、前端的规则认不出的短句：提示词要求这时只回 {"kind":"sentence"}，应用改走整句翻译 */
+const ZH_SENTENCES = new Set(["老板不在", "明天下午开会"]);
+
 /** 一个没按提示词来的模型：中文输入仍然给中文词条（以前的行为），用来验证降级路径 */
 const chineseEntry = (word, bad) => ({
   ...makeEntry(word, bad),
@@ -165,8 +168,9 @@ function answerFor(body, bad, untranslated = false, drop = [], unclosedLast = fa
   const { word = "charge", lang = "en" } = parseJson(user, {});
   if (lang === "zh") {
     if (untranslated || !system.includes(ZH_SECTION)) return JSON.stringify(chineseEntry(word, bad));
+    if (ZH_SENTENCES.has(word)) return JSON.stringify({ kind: "sentence" });
     const english = ZH_TO_EN[word] ?? { word: "charge", notes: null };
-    return JSON.stringify(makeEntry(english.word, bad, english.notes));
+    return JSON.stringify({ kind: "term", ...makeEntry(english.word, bad, english.notes) });
   }
   return JSON.stringify(makeEntry(word, bad));
 }

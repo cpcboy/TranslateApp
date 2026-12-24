@@ -216,7 +216,9 @@ pub async fn lookup(
     );
 
     // 只缓存「结构完整」的输出：半截 JSON 进了库，下次查询会拿着坏数据反复失败。
-    if looks_complete(&outcome.text) {
+    if is_sentence_reply(&outcome.text) {
+        // 模型说这是一句话，不是词：前端会改走整句翻译。不缓存，偶尔判错的话下次再查还有机会判对；也不算「输出不完整」
+    } else if looks_complete(&outcome.text) {
         if let Err(err) = cache.put(&key, &word, &lang, &provider.model, &outcome.text) {
             // 缓存写失败不该让用户拿不到结果，只记日志。
             eprintln!("[sense] {err}");
@@ -296,6 +298,11 @@ fn looks_complete(raw: &str) -> bool {
         .and_then(|item| item.as_array())
         .map(|items| !items.is_empty())
         .unwrap_or(false)
+}
+
+/// 模型认出输入是一句话、不是词时的答复（system-word-zh.txt 第零步）。前端按同一个写法认：translated.ts 的 `isSentenceReply`。
+fn is_sentence_reply(raw: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(raw).is_ok_and(|value| value["kind"] == "sentence")
 }
 
 /// 前端校验失败时调用：把这条缓存标成过期，避免下次又读到坏数据。
@@ -415,6 +422,16 @@ mod tests {
 
         let full = r#"{"schema_version":1,"word":"charge","lang":"en","pronunciation":{"ipa":null,"pinyin":null},"pos":[],"frequency":{"zipf":null,"band":null},"senses":[{"rank":1}],"confusables":[],"notes":null}"#;
         assert!(looks_complete(full));
+    }
+
+    #[test]
+    fn a_sentence_verdict_is_neither_cached_nor_logged_as_broken() {
+        for raw in [r#"{"kind":"sentence"}"#, " {\"kind\": \"sentence\"}\n"] {
+            assert!(is_sentence_reply(raw), "{raw}");
+        }
+        for raw in ["", "{\"kind\":\"sent", r#"{"kind":"term"}"#, r#"{"sentence":true}"#, "[true]", "null"] {
+            assert!(!is_sentence_reply(raw), "{raw}");
+        }
     }
 
     #[test]

@@ -12,8 +12,10 @@
  * 3. 含日文假名或韩文：词典只支持中英，这类文字交给翻译。
  * 4. 含汉字：超过 12 个字；或者至少 9 个字且句中有逗号、顿号、分号、句末标点；
  *    或者只在末尾有一个句末标点，但至少 8 个字。8 个字以内的成语、谚语、短问
- *    （「画蛇添足。」「塞翁失马，焉知非福」「怎么回事？」）仍查词典；代价是 8 个字以内的完整短句
- *    （「我不知道。」）也会进词典。引号、书名号包着的不影响判断。
+ *    （「画蛇添足。」「塞翁失马，焉知非福」「怎么回事？」）仍查词典。引号、书名号包着的不影响判断。
+ *    12 个字以内的短句单靠长度和标点认不出来（「她又回复了」以前进词典，只挑出一个 reply），
+ *    所以一眼能认的在这里直接走翻译（`isObviousHanSentence`）；认不出的（「老板不在」）仍送词典，
+ *    由模型判断：提示词让它遇到整句时只回 `{"kind":"sentence"}`，store 看到就改走翻译。
  * 5. 拉丁文字（中英混排时也按这一条数英文词）：超过 8 个单词；或者至少 3 个单词且以句末标点结尾；
  *    或者至少 3 个单词且句末标点后面还有内容（多句）。缩写点（Dr. / Sen. / Inc. / etc. / U.S. / Ph.D.）
  *    不算句末，只对句号生效——问号、感叹号后面一定是句子边界；小数（3.14）、Node.js 这类也不是缩写。
@@ -77,6 +79,21 @@ function endsLikeSentence(text: string): boolean {
   return !isAbbreviation(last.slice(0, -1)) && !isAbbreviation(last);
 }
 
+/** 人称代词后面紧跟「又、还、不、是、在」这类词：后面必是谓语。只有代词不算——我们公司、你死我活、他山之石都不是句子 */
+const PRONOUN_PREDICATE = /^[我你您咱妳他她它][们們]?(?:[又也都还還就不没沒是很已刚剛把]|正?在(?![线線]))/;
+/** 受不了、没完没了、简单明了、一了百了、不甚了了：「了」是词的一部分，不是「事情发生了」（「受不了了」才是） */
+const LEXICAL_LE = /(?:[^不]不|[没沒明未]|一了百|[^不]了)了$/;
+
+/**
+ * 不超过 12 个字、一眼就能认出来的中文句子：她又回复了、快递到了、你好吗。
+ * 只收有把握的：漏掉的还有模型兜着，错收的（把成语当句子）没有第二道关。
+ */
+function isObviousHanSentence(text: string, han: number): boolean {
+  if (han < 3) return false;
+  if (/[吗嗎]$/.test(text) || PRONOUN_PREDICATE.test(text)) return true;
+  return han >= 4 && /了$/.test(text) && !LEXICAL_LE.test(text);
+}
+
 /** 一次提交走哪条路：`word` = 查词卡，`long` = 普通翻译（原文 / 译文两栏对照）。 */
 export type Route = "word" | "long";
 
@@ -106,6 +123,7 @@ export function isLongText(input: string): boolean {
     const interior = bare.replace(/[。！？!?]+$/, "");
     if (han >= 9 && CJK_CLAUSE.test(interior)) return true;
     if (han >= 8 && CJK_TERMINATOR_END.test(bare)) return true;
+    if (isObviousHanSentence(interior, han)) return true;
   }
 
   // 数「带英文字母或数字的词」：中英混排时，汉字那部分不算英文词

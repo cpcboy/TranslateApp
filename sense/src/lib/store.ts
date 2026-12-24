@@ -4,7 +4,7 @@ import { parsePair } from "./languages";
 import { isLongText, routeOf, type Route } from "./route";
 import { detectLang, parseWordEntry, type WordEntry } from "./schema";
 import { parseFinal, tryParsePartial, type PartialEntry } from "./stream";
-import { asEnglishEntry, translationProblem } from "./translated";
+import { asEnglishEntry, isSentenceReply, translationProblem } from "./translated";
 
 export type LookupStatus = "idle" | "loading" | "streaming" | "done" | "error";
 
@@ -243,6 +243,12 @@ export const useLookup = create<LookupState>((set, get) => ({
       const first = await api.lookup({ word, requestId, temperature: 0.3 });
       if (my !== epoch) return;
 
+      // 模型说这是一句话，不是词：从句子里挑一个词来解析是错的答案，改走整句翻译
+      if (isSentenceReply(word, parseFinal(first.raw)?.value)) {
+        await get().runLong(word);
+        return;
+      }
+
       let parsed = validate(first.raw, first, word);
 
       if (!parsed.ok) {
@@ -270,6 +276,11 @@ export const useLookup = create<LookupState>((set, get) => ({
           bypassCache: true,
         });
         if (my !== epoch) return;
+
+        if (isSentenceReply(word, parseFinal(second.raw)?.value)) {
+          await get().runLong(word);
+          return;
+        }
 
         parsed = validate(second.raw, second, word, true);
         if (!parsed.ok) {

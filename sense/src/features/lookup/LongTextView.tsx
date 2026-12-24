@@ -4,6 +4,7 @@ import { confirmedSourceCode, paneTitles } from "../../lib/languages";
 import { UiScaleContext } from "../../lib/uiScaleContext";
 import { glossPosition, isEcho, lastBlockIsOpen, markedCount, shouldCheckGrammar, sliceAround, splitMarked } from "./reading";
 import { createScrollSync } from "./scrollSync";
+import { SpeakButton } from "./SpeakButton";
 
 /** 复制到剪贴板：优先 Clipboard API，不行就退回 textarea + execCommand。 */
 async function copyText(value: string): Promise<boolean> {
@@ -271,6 +272,16 @@ export function LongTextView({
         hint={busy ? "生成中…" : text ? `${error || incomplete ? "不完整 · " : ""}${text.length} 字符` : ""}
         action={
           <div className="flex items-center gap-2">
+            {/* 不知道译成了什么语言就不给读：拿错嗓子念出来的是噪音 */}
+            {languages && (
+              <SpeakButton
+                text={text}
+                lang={languages.target.code}
+                label="朗读译文"
+                caption="朗读"
+                disabled={!text || busy}
+              />
+            )}
             <CopyButton
               label={copied === "target" ? "已复制" : "复制译文"}
               disabled={!text || busy}

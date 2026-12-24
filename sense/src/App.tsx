@@ -7,6 +7,7 @@ import { useUpdate } from "./features/update/useUpdate";
 import { ResizeHandles } from "./features/window/ResizeHandles";
 import { WindowControls } from "./features/window/WindowControls";
 import { api, onHotkeyChanged } from "./lib/ipc";
+import { useSpeech } from "./lib/speech";
 import { routeInput, useLookup } from "./lib/store";
 import { UiScaleContext } from "./lib/uiScaleContext";
 import { useUiScale } from "./lib/useUiScale";
@@ -71,6 +72,15 @@ export default function App() {
         /* 拿不到就正常空跑 */
       });
   }, [run, runLong]);
+
+  // 窗口收起来了就别再出声：藏着的窗口没地方点「停止」
+  useEffect(() => {
+    const onHide = () => {
+      if (document.hidden) useSpeech.getState().stop();
+    };
+    document.addEventListener("visibilitychange", onHide);
+    return () => document.removeEventListener("visibilitychange", onHide);
+  }, []);
 
   // 截屏失败（尤其没授权）必须让人看见，否则就是「按了没反应」
   useEffect(() => {

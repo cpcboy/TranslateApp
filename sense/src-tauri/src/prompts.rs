@@ -130,6 +130,8 @@ mod tests {
         let appended = &chinese[english.len()..];
         assert!(appended.contains("# 中文输入"), "追加的一节必须在");
         assert!(appended.contains("先翻译，再解析"), "要说清楚先翻译再解析");
+        // 整句不能硬挑一个词出来解析（「她又回复了」→ reply）；答复的写法前端按它认（translated.ts 的 isSentenceReply）
+        assert!(appended.contains(r#"只输出 {"kind":"sentence"}"#), "整句要交回去走翻译");
         assert!(appended.contains("\"en\""), "要要求词条 lang 填 en");
         assert!(appended.contains("recharge"), "选词的例子必须在（多义词要换成义项靠前的译词）");
         // 语种要求写成「哪些字段只写英文」的负面清单，没写成「中文只出现在…」的白名单：
