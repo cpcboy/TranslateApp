@@ -6,6 +6,13 @@
 
 ## [0.1.5] - 2026-12-24
 
+### 正式发布 · 2026-12-24 — GitHub Release `v0.1.5`
+
+- 经负责人当次明确授权（「push and publish」），把 `315a8b7..31bfebc` 快进推送到 `origin/main`（未用 `--force`），再用 `release.sh --notes-file dist-release/notes-v0.1.5.md --publish --yes` 发布 **`v0.1.5`（Latest）**：`https://github.com/cpcboy/TranslateApp/releases/tag/v0.1.5`（标签指向 `31bfebc`，发布时间 `2026-12-24T09:18:14Z`）。
+- **这次没有过 Codex 关口**：调用时 Codex 额度已用完（报错写明 2026-12-26 13:59 恢复），没有产生任何结论。停下汇报后，负责人明确豁免本次（「no wait for Codex, please push and publish now」）。只豁免 `v0.1.5`，规则没有改。
+- 发布脚本内 Vitest 710 用例、`tsc`、`cargo test --locked` 458 用例全过；两种芯片签名、验签通过；线上 `latest.json`（HTTP 200，版本 0.1.5）和两个安装包下载回来再验签通过。`SENSE_0.1.5_aarch64.app.tar.gz` 6,916,163 字节 / SHA-256 `f9cc927f...`；`SENSE_0.1.5_x64.app.tar.gz` 7,589,934 字节 / SHA-256 `5ffb818f...`。
+- 没验证：真机上从 0.1.4 自动升级到 0.1.5 的过程（本机装的是 0.1.4，等它自己发现更新）。
+
 ### 修复 · 2026-12-24 — 短句翻译与朗读：代码评审确认的 12 处问题
 
 **起因**：对下面那条改动跑了 `/code-review max`（6 个角度找、8 个核实员逐条反证、再补查一遍），负责人要求把确认的都修掉。
