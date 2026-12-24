@@ -6,6 +6,14 @@
 
 ## [0.1.6] - 2026-12-24
 
+### 正式发布 · 2026-12-24 — GitHub Release `v0.1.6`
+
+- 经负责人当次明确授权（「push and publish」），把 `4a8b0fa..8e8cacc` 快进推送到 `origin/main`（未用 `--force`），再用 `release.sh --notes-file dist-release/notes-v0.1.6.md --publish --yes` 发布 **`v0.1.6`（Latest）**：`https://github.com/cpcboy/TranslateApp/releases/tag/v0.1.6`（标签指向 `8e8cacc`，发布时间 `2026-12-24T10:46:21Z`）。
+- 发布前三道检查都过了，对象都是 `8e8cacc`：独立终检关口（`neon-gate-engine`，Gemini 4 Neon / Extra High）**PASS**，无阻断；初审（`code-reviewer`，同一引擎）**PASS**；`verifier` 只读核对 7 条声明全部属实。
+- 发布脚本内 Vitest 718 用例、`tsc`、`cargo test --locked` 458 用例全过；两种芯片签名、验签通过；线上 `latest.json`（HTTP 200，版本 0.1.6）和两个安装包下载回来再验签通过。`SENSE_0.1.6_aarch64.app.tar.gz` 6,913,622 字节 / SHA-256 `a51e0a46...`；`SENSE_0.1.6_x64.app.tar.gz` 7,589,195 字节 / SHA-256 `39b30475...`。
+- 已知但没改（关口提出，不阻断）：窗口宽度恰好卡在左栏标题栏一行 / 两行的临界处、原文滚到接近末尾而译文停在开头时，语法检查开始的那一下可能让译文动一次。
+- 没验证：真机从旧版自动升级到 0.1.6 的过程。
+
 ### 修复 · 2026-12-24 — 读长文时，原文和译文不再自己滚动
 
 **起因**：负责人反馈「Please do not let the original text and the answer scroll while I am reading long passages」。
