@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useEffect, useSyncExternalStore } from "react";
+import { useLookup } from "../../lib/store";
 import { fetchStudyNotes, type StudyNotes, type StudyRequest } from "../../lib/studyNotes";
 
 export type StudyState =
@@ -9,60 +10,96 @@ export type StudyState =
 const keyOf = (request: StudyRequest) => `${request.check ? "check" : "vocab"}\n${request.text}`;
 
 /**
- * 学习笔记的取用：`request` 为 null（还在翻译、没写完、不是英文）就什么也没有。
- * 结果记着它是哪一份的：换了一篇之后，上一篇的笔记（包括还在路上的）不会画到新的一篇上；
- * 同一份内容（重新翻译、原文没变）不再问第二次。
+ * 笔记按「哪一段文字」放在组件外面：打开设置页会卸载整个查词界面，译文还在 store 里，笔记也得在，
+ * 不然每去一趟设置就重新花一次请求。还在路上的也算在内：回来接着等，不再问一遍。
  */
-export function useStudyNotes(request: StudyRequest | null): { study: StudyState | null; retry: () => void } {
-  const [held, setHeld] = useState<{ key: string; state: StudyState } | null>(null);
-  // 最近一次发出去的是哪一份；序号管重试：同一份点了两次，只认后一次
-  const asked = useRef<string | null>(null);
-  const seq = useRef(0);
-  const pending = useRef(false);
-  const mounted = useRef(true);
+const cache = new Map<string, StudyState>();
+/** 出错的、不全的：先留着给人看，下次译到这段文字时重新问 */
+const redo = new Set<string>();
+const listeners = new Set<() => void>();
+let version = 0;
+const KEEP = 20;
 
-  const key = request ? keyOf(request) : null;
-  const text = request?.text ?? "";
-  const check = request?.check ?? false;
+const subscribe = (listener: () => void) => {
+  listeners.add(listener);
+  return () => void listeners.delete(listener);
+};
+const snapshot = () => version;
 
-  const load = useCallback(() => {
-    if (key === null) return;
-    asked.current = key;
-    const my = ++seq.current;
-    const isCurrent = () => mounted.current && my === seq.current;
-    const show = (state: StudyState) => {
-      if (!isCurrent()) return;
-      pending.current = state.status === "loading";
-      setHeld({ key, state });
-    };
-    show({ status: "loading" });
-    void fetchStudyNotes({ text, check }, isCurrent).then(
-      (notes) => show({ status: "done", notes }),
-      (err) => show({ status: "error", message: String(err).replace(/^Error:\s*/, "").replace(/[。.\s]+$/, "") }),
-    );
-  }, [key, text, check]);
+function put(key: string, state: StudyState | null) {
+  if (state) cache.set(key, state);
+  else cache.delete(key);
+  version += 1;
+  for (const listener of listeners) listener();
+}
 
-  /** 还在路上的那一份没人要了：它的回复不合格也不再重试（那是白花一次请求）；回到同一份时重新问 */
-  const abandon = useCallback(() => {
-    if (!pending.current) return;
-    seq.current += 1;
-    asked.current = null;
-    pending.current = false;
-  }, []);
+function markRedo(unfit: (state: StudyState) => boolean) {
+  for (const [key, state] of cache) if (unfit(state)) redo.add(key);
+}
+const failed = (state: StudyState) => state.status === "error";
+const incomplete = (state: StudyState) => state.status === "done" && (state.notes.truncated || state.notes.dropped > 0);
 
-  // 退出阅读视图之后同样不再重试。只记「还在不在」、不在清理里作废：
-  // 开发模式的 StrictMode 会把 effect 清理一遍再重跑，作废了就会对同一份多发一次请求
+function ask(request: StudyRequest, source: string) {
+  const key = keyOf(request);
+  redo.delete(key);
+  if (!cache.has(key) && cache.size >= KEEP) {
+    const oldest = [...cache].find(([, state]) => state.status !== "loading");
+    if (oldest) cache.delete(oldest[0]);
+  }
+  // 还有没有人要：看 store 里现在是不是这一篇，不看组件在不在（去设置页时组件不在，这一篇还在）。
+  // 换了一篇、退出了阅读视图，不合格的回复就不再重试
+  const wanted = () => {
+    const now = useLookup.getState();
+    return now.longSource === source && (request.check || now.longText === request.text);
+  };
+  put(key, { status: "loading" });
+  void fetchStudyNotes(request, wanted).then(
+    (notes) => put(key, { status: "done", notes }),
+    (err) =>
+      put(
+        key,
+        wanted()
+          ? { status: "error", message: String(err).replace(/^Error:\s*/, "").replace(/[。.\s]+$/, "") }
+          : null,
+      ),
+  );
+}
+
+/**
+ * 学习笔记的取用。`request` 为 null（还在翻译、没写完、两端都不是英文）时不问；
+ * 但原文没变，之前从原文里挑出来的笔记仍然是对的，照旧给出来（重新翻译、点了停止、断网时都不收走）。
+ * `check` 说的是给出来的这一份有没有挑错。
+ */
+export function useStudyNotes(
+  request: StudyRequest | null,
+  source: string,
+  busy: boolean,
+): { study: StudyState | null; check: boolean; retry: () => void } {
+  useSyncExternalStore(subscribe, snapshot, snapshot);
+
+  let wantedNow = request;
+  const first = request ? cache.get(keyOf(request)) : undefined;
+  if (request?.translation && first?.status === "done" && !first.notes.english) {
+    wantedNow = { text: request.translation, check: false }; // 原文不是英文：改从英文译文里挑词
+  }
+  const askKey = wantedNow ? keyOf(wantedNow) : null;
+
+  // 出过错的，回到这个界面就重新问（多半是刚去设置页填了 Key）
+  useEffect(() => markRedo(failed), []);
+  // 新开始一次翻译：出错的、不全的都不作数了
   useEffect(() => {
-    mounted.current = true;
-    return () => {
-      mounted.current = false;
-    };
-  }, []);
-
+    if (busy) markRedo((state) => failed(state) || incomplete(state));
+  }, [busy, source]);
   useEffect(() => {
-    if (key === null) abandon(); // 开始译另一篇、重新翻译：译完之前没有要问的
-    else if (key !== asked.current) load();
-  }, [key, load, abandon]);
+    if (wantedNow && askKey !== null && (!cache.has(askKey) || redo.has(askKey))) ask(wantedNow, source);
+  }, [askKey, source]);
 
-  return { study: held && held.key === key ? held.state : null, retry: load };
+  const shown = wantedNow ?? { text: source, check: true };
+  const state = cache.get(keyOf(shown)) ?? null;
+  return {
+    // 上一次的报错说的是上一次的事，正在重新翻译时不留着
+    study: !request && state?.status === "error" ? null : state,
+    check: shown.check,
+    retry: () => ask(shown, source),
+  };
 }

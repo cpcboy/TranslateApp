@@ -58,6 +58,9 @@ export type DeltaEvent = { request_id: string; text: string };
 /** active 为 false：配置里写了这个键，但没注册上（多半被别的 App 占了），它并不生效 */
 export type HotkeyView = { kind: "lookup" | "capture"; display: string; active: boolean };
 
+/** 学习笔记的原始回复。`finish_reason` / `done` 说的是模型有没有正常写完 */
+export type StudyReply = { text: string; finish_reason: string | null; done: boolean };
+
 export type WordGloss = { term: string; gloss: string; pos: string; note: string };
 
 export type OverlayRect = { x: number; y: number; w: number; h: number };
@@ -212,7 +215,7 @@ export const api = {
   planTranslation: (text: string) => invoke<TranslationPlan>("plan_translation", { text }),
   /** 学习笔记（挑错 + 重点词汇）：返回模型原文，校验和重试在 studyNotes.ts */
   studyNotes: (text: string, check: boolean, temperature: number) =>
-    invoke<string>("study_notes", { text, check, temperature }),
+    invoke<StudyReply>("study_notes", { text, check, temperature }),
   explainWord: (term: string, context: string) =>
     invoke<WordGloss>("explain_word", { term, context }),
   invalidateLookup: (word: string, lang: string, context?: string) =>

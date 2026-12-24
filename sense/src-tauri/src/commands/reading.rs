@@ -40,7 +40,7 @@ async fn ask(
     user: &str,
     temperature: f64,
     max_tokens: u32,
-) -> Result<String, String> {
+) -> Result<openai_compat::ChatOutcome, String> {
     let provider = provider_registry::active(app)?;
     let key = secrets::key_for(&provider)?;
     let reasoning = provider_registry::reasoning_fields(&provider.id);
@@ -53,7 +53,7 @@ async fn ask(
         max_tokens,
     );
 
-    let outcome = openai_compat::stream_chat_adaptive(
+    openai_compat::stream_chat_adaptive(
         crate::client_for(&provider.base_url),
         &provider,
         key.as_deref(),
@@ -63,9 +63,15 @@ async fn ask(
         None,
     )
     .await
-    .map_err(|err| err.message())?;
+    .map_err(|err| err.message())
+}
 
-    Ok(outcome.text)
+/// 学习笔记的原始回复，连同模型怎么停下的：前端据此分清「没写完」和「写完了、JSON 有个小毛病」。
+#[derive(Serialize)]
+pub struct StudyReply {
+    pub text: String,
+    pub finish_reason: Option<String>,
+    pub done: bool,
 }
 
 /// 学习笔记：一段英文里写错的地方（`check` 为 true 时），加上重点词汇和近义词。
@@ -77,18 +83,23 @@ pub async fn study_notes(
     text: String,
     check: bool,
     temperature: Option<f64>,
-) -> Result<String, String> {
+) -> Result<StudyReply, String> {
     if text.trim().is_empty() {
         return Err("还没有内容".to_string());
     }
-    ask(
+    let outcome = ask(
         &app,
         prompts::study_system(),
         &prompts::study_message(&text, check),
         temperature.unwrap_or(0.3),
         openai_compat::MAX_TOKENS,
     )
-    .await
+    .await?;
+    Ok(StudyReply {
+        text: outcome.text,
+        finish_reason: outcome.finish_reason,
+        done: outcome.done,
+    })
 }
 
 /// 划词解析：这个词在**这句话里**是什么意思。
@@ -108,7 +119,7 @@ pub async fn explain_word(
         不要输出其它文字。";
     let user = serde_json::json!({ "term": term, "context": context }).to_string();
 
-    let raw = ask(&app, system, &user, 0.1, 600).await?;
+    let raw = ask(&app, system, &user, 0.1, 600).await?.text;
     let json = extract_json(&raw)?;
     let mut gloss: WordGloss =
         serde_json::from_str(&json).map_err(|err| format!("解析失败：{err}"))?;
@@ -126,6 +137,14 @@ mod tests {
     fn json_survives_code_fence_and_chatter() {
         let raw = "好的，结果如下：\n```json\n[{\"fragment\":\"a b\"}]\n```\n以上。";
         assert_eq!(extract_json(raw).unwrap(), "[{\"fragment\":\"a b\"}]");
+    }
+
+    #[test]
+    fn study_reply_tells_the_frontend_how_the_model_stopped() {
+        // 字段名是前端 ipc.ts 的 StudyReply 认的那几个
+        let reply = StudyReply { text: "{}".into(), finish_reason: Some("stop".into()), done: true };
+        let value = serde_json::to_value(&reply).expect("序列化");
+        assert_eq!(value, serde_json::json!({ "text": "{}", "finish_reason": "stop", "done": true }));
     }
 
     #[test]

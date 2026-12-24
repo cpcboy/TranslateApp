@@ -1,4 +1,4 @@
-import type { StudyIssue, StudyNotes, StudyWord } from "../../lib/studyNotes";
+import { MAX_ISSUES, type StudyIssue, type StudyNotes } from "../../lib/studyNotes";
 import { issueLabel, posLabel } from "./labels";
 import type { StudyState } from "./useStudyNotes";
 
@@ -8,7 +8,7 @@ export function studySummary(study: StudyState, check: boolean): string {
   if (study.status === "error") return "没有生成";
   const { issues, vocab } = study.notes;
   const parts: string[] = [];
-  if (issues.length > 0) parts.push(`${issues.length} 处要改`);
+  if (issues.length > 0) parts.push(`${study.notes.capped ? "至少 " : ""}${issues.length} 处要改`);
   else if (check && isClean(study.notes)) parts.push("没发现错误");
   if (vocab.length > 0) parts.push(`${vocab.length} 个重点词`);
   // 收起时下面的说明看不见，降级在这里也要说
@@ -17,8 +17,8 @@ export function studySummary(study: StudyState, check: boolean): string {
   return parts.join(" · ") || "没有要记的词";
 }
 
-/** 有略过的、没写完的，都不能说「没发现错误」 */
-const isClean = (notes: StudyNotes) => notes.issues.length === 0 && notes.dropped === 0 && !notes.truncated;
+/** 有错误被略过、没写完，都不能说「没发现错误」；只是略过了重点词，不影响这句话 */
+const isClean = (notes: StudyNotes) => notes.issues.length === 0 && notes.droppedIssues === 0 && !notes.truncated;
 
 /**
  * 学习笔记：写错的地方（改法 + 为什么）、重点词汇（词义 + 近义词）。
@@ -61,7 +61,7 @@ export function StudyPanel({
       </header>
 
       {study.status === "error" && (
-        <div role="alert" className="border-t border-line px-4 py-3">
+        <div role="alert" className="min-h-0 overflow-y-auto border-t border-line px-4 py-3">
           <p className="text-[13.5px] leading-relaxed text-[#f0b45e]">
             学习笔记没有生成：{study.message}。译文不受影响。
           </p>
@@ -79,9 +79,9 @@ export function StudyPanel({
         <div className="@container min-h-0 overflow-y-auto border-t border-line px-4 py-3">
           <div className={check ? "grid gap-x-7 gap-y-4 @xl:grid-cols-2" : ""}>
             {check && <Issues notes={study.notes} />}
-            <Words words={study.notes.vocab} wide={!check} />
+            <Words notes={study.notes} wide={!check} />
           </div>
-          <Caveat notes={study.notes} />
+          <Caveat notes={study.notes} onRetry={onRetry} />
         </div>
       )}
     </section>
@@ -94,8 +94,8 @@ function Issues({ notes }: { notes: StudyNotes }) {
       <h2 className="text-[13px] text-subtle">写错的地方</h2>
       {notes.issues.length > 0 ? (
         <ol className="mt-2 space-y-3">
-          {notes.issues.map((issue) => (
-            <Issue key={`${issue.fragment}\u0000${issue.replacement}`} issue={issue} />
+          {notes.issues.map((issue, index) => (
+            <Issue key={`${index}\u0000${issue.fragment}\u0000${issue.replacement}`} issue={issue} />
           ))}
         </ol>
       ) : (
@@ -131,7 +131,10 @@ function Issue({ issue }: { issue: StudyIssue }) {
   );
 }
 
-function Words({ words, wide }: { words: StudyWord[]; wide: boolean }) {
+function Words({ notes, wide }: { notes: StudyNotes; wide: boolean }) {
+  const words = notes.vocab;
+  // 词被略过了、还没轮到就断了：是没拿到，不是没有
+  const lost = notes.truncated || notes.dropped > notes.droppedIssues;
   return (
     <div>
       <h2 className="text-[13px] text-subtle">重点词汇</h2>
@@ -154,17 +157,33 @@ function Words({ words, wide }: { words: StudyWord[]; wide: boolean }) {
           ))}
         </ul>
       ) : (
-        <p className="mt-2 text-[14px] leading-relaxed text-muted">这段话里没有要单独记的词。</p>
+        <p className="mt-2 text-[14px] leading-relaxed text-muted">
+          {lost ? "这次没能列出重点词汇。" : "这段话里没有要单独记的词。"}
+        </p>
       )}
     </div>
   );
 }
 
-/** 降级要明说 */
-function Caveat({ notes }: { notes: StudyNotes }) {
+/** 降级要明说；不全的可以再要一次，列满上限的再要也一样，不给按钮 */
+function Caveat({ notes, onRetry }: { notes: StudyNotes; onRetry: () => void }) {
   const parts: string[] = [];
+  if (notes.capped) parts.push(`最多列 ${MAX_ISSUES} 处，后面可能还有没列出来的错误`);
   if (notes.dropped > 0) parts.push(`有 ${notes.dropped} 条格式不对或在原文里找不到，已略过`);
   if (notes.truncated) parts.push("模型没有写完，内容可能不全");
   if (parts.length === 0) return null;
-  return <p className="mt-3 text-[13px] leading-relaxed text-[#f0b45e]">{parts.join("；")}。</p>;
+  return (
+    <p className="mt-3 text-[13px] leading-relaxed text-[#f0b45e]">
+      {parts.join("；")}。
+      {(notes.dropped > 0 || notes.truncated) && (
+        <button
+          type="button"
+          onClick={onRetry}
+          className="ml-2 rounded-md border border-line-strong px-2.5 py-0.5 text-[12.5px] text-paper hover:bg-[rgba(248,246,241,0.06)]"
+        >
+          重试
+        </button>
+      )}
+    </p>
+  );
 }

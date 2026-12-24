@@ -102,7 +102,7 @@ export function LongTextView({
 
   // 学习笔记放在译文之后（先出译文，笔记后到）：要不要、拿哪一段去要，规则见 studyRequest
   const request = studyRequest({ busy, text, source, error, incomplete, languages });
-  const { study: found, retry: retryStudy } = useStudyNotes(request);
+  const { study: found, check: studyChecks, retry: retryStudy } = useStudyNotes(request, source, busy);
   // 模型说这段不是英文：当没有这回事
   const study = found?.status === "done" && !found.notes.english ? null : found;
   const issues = study?.status === "done" ? study.notes.issues : NO_ISSUES;
@@ -117,6 +117,8 @@ export function LongTextView({
 
   const leftRef = useRef<HTMLDivElement>(null);
   const rightRef = useRef<HTMLDivElement>(null);
+  // 两栏按比例同步滚动；写对方 scrollTop 引出的回响事件怎么挡住的，见 scrollSync.ts
+  const [scrollSync] = useState(() => createScrollSync());
 
   // 两栏的滚动位置只归用户：译文边出边长、写完、中断，都不许替他滚（以前右栏自动跟到底，还带着左栏一起跑，没法读）。
   // 唯一的例外是新开始一次翻译（译文还是空的）：两栏回到开头，不留着上一篇的位置
@@ -125,7 +127,8 @@ export function LongTextView({
     if (!fresh) return;
     if (leftRef.current) leftRef.current.scrollTop = 0;
     if (rightRef.current) rightRef.current.scrollTop = 0;
-  }, [fresh, source]);
+    scrollSync.reset();
+  }, [fresh, source, scrollSync]);
 
   // 划词请求的序号：连续选词时，先发的请求后返回，不能盖掉后选的那个词的浮层
   const glossSeq = useRef(0);
@@ -215,8 +218,6 @@ export function LongTextView({
     return () => window.removeEventListener("mousedown", close);
   }, []);
 
-  // 两栏按比例同步滚动；写对方 scrollTop 引出的回响事件怎么挡住的，见 scrollSync.ts
-  const [scrollSync] = useState(() => createScrollSync());
   const syncScroll = (from: "left" | "right") => () => {
     // 译文还在长：按「只出了一部分的译文」算比例，右栏动一下左栏就会窜出老远。写完再同步
     if (busy) return;
@@ -230,12 +231,11 @@ export function LongTextView({
     if (!busy && rightRef.current) scrollSync.hold(rightRef.current);
   }, [busy, text, scrollSync]);
   // 学习笔记出现、展开、收起会改变两栏的高度：变高时浏览器可能把停在底部的那一栏往回夹。
-  // 同样不是用户滚的，两栏的位置都认下来，不许互相带动
+  // 同样不是用户滚的，两栏的位置都认下来，不许互相带动；高度变了比例也跟着变，所以还要以这两个位置为准接着同步
   const studyShape = `${study?.status ?? "none"}-${studyOpen}`;
   useLayoutEffect(() => {
     if (busy) return;
-    if (leftRef.current) scrollSync.hold(leftRef.current);
-    if (rightRef.current) scrollSync.hold(rightRef.current);
+    if (leftRef.current && rightRef.current) scrollSync.hold(leftRef.current, rightRef.current);
   }, [busy, studyShape, scrollSync]);
 
   const copy = async (which: "source" | "target", value: string) => {
@@ -372,10 +372,10 @@ export function LongTextView({
         </Pane>
       </div>
 
-      {study && request && (
+      {study && (
         <StudyPanel
           study={study}
-          check={request.check}
+          check={studyChecks}
           open={studyOpen}
           onToggle={() => setToggled({ source, open: !studyOpen })}
           onRetry={retryStudy}

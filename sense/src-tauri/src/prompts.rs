@@ -172,6 +172,7 @@ mod tests {
         assert!(system.contains(r#"只输出 {"english":false}"#), "不是英文时要能说出来，不许硬挑错");
         assert!(system.contains("check 为 false 时，issues 一律是 []"), "模型自己的译文不挑错");
         assert!(system.contains("逐字连续"), "fragment 要能在原文里原样搜到");
+        assert!(system.contains("只能出现一次"), "前面有同样的字、又是对的，波浪线就会标到对的那句上");
         assert!(system.contains("误报比漏报更糟"));
         assert!(system.contains("synonyms 给 1–3 个"), "重点词汇要带近义词");
         // 示例必须是合法 JSON，而且自己守规矩：fragment 在原文里搜得到

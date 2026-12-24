@@ -15,7 +15,7 @@ text 主要是别的语言（法语、德语、拼音等）时，只输出 {"eng
 1. check 为 false 时，issues 一律是 []。
 2. 只报真实的错误：拼写、时态、主谓一致、冠词、介词、搭配、词序、用词不当、中式英语。不确定的不要报：误报比漏报更糟。
 3. 不要报：英式与美式拼写差异、口语但正确的说法、标点偏好、「可以更高级」这类没有对错的建议；代码、命令、URL、邮箱、版本号、专有名词、引用别人的话。
-4. fragment 必须是 text 里逐字连续的一段，不超过 80 个字符：不改大小写、不改标点、不加省略号。尽量短，但要带上看懂这个错误所需的词（写 He go，不要只写 go，也不要抄整句）。
+4. fragment 必须是 text 里逐字连续的一段，不超过 80 个字符：不改大小写、不改标点、不加省略号。尽量短，但要带上看懂这个错误所需的词（写 He go，不要只写 go，也不要抄整句）。fragment 在 text 里只能出现一次：同样的字在别处也有（哪怕那处是对的），就把紧挨着的词带上，直到只剩这一处（写 Yesterday I go，不要写 I go）。
 5. replacement 是用来原样替换 fragment 的写法；整段该删时给空字符串 ""。
 6. 一个错误只报一条，各条的 fragment 不要重叠；挨在一起的几处错误合成一条。
 7. category 只能取：spelling、tense、agreement、article、preposition、collocation、word_order、word_choice、chinese_english、other。

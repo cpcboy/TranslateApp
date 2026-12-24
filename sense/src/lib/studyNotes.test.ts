@@ -41,7 +41,7 @@ describe("学习笔记的校验", () => {
   });
 
   it("模型说不是英文：什么都没有，也不算出错", () => {
-    expect(parse('{"english":false}')).toEqual({ english: false, issues: [], vocab: [], dropped: 0, truncated: false });
+    expect(parse('{"english":false}')).toEqual({ english: false, issues: [], vocab: [], dropped: 0, droppedIssues: 0, capped: false, truncated: false });
   });
 
   it("不是 JSON、缺字段：不合格，交给重试", () => {
@@ -57,6 +57,7 @@ describe("学习笔记的校验", () => {
     expect(notes.issues).toHaveLength(1);
     expect(notes.vocab).toHaveLength(1);
     expect(notes.dropped).toBe(3);
+    expect(notes.droppedIssues).toBe(2); // 剩下那条是词汇：不影响「有没有错」
   });
 
   it("原文是弯引号、中间换行，模型抄成普通写法：认得出来，片段换回原文的写法（波浪线要逐字对得上）", () => {
@@ -70,6 +71,29 @@ describe("学习笔记的校验", () => {
     const notes = parse(reply({ issues: [issue({ replacement: "He go" }), issue(), issue()] }));
     expect(notes.issues).toHaveLength(1);
     expect(notes.dropped).toBe(0);
+  });
+
+  it("同一个错在几段里各报一次：原文有几处就留几条（后面几段才标得上），多出来的才算重复", () => {
+    const text = "On Monday he go to the office.\n\nOn Friday he go to the gym.";
+    const again = issue({ fragment: "he go", replacement: "he goes" });
+    expect(parse(reply({ issues: [again, again, again] }), text).issues).toHaveLength(2);
+  });
+
+  it("列满 20 处：标出来，后面可能还有；不满就不标", () => {
+    const words = Array.from({ length: 27 }, (_, index) => `wrong${index}x`);
+    const many = words.map((fragment) => issue({ fragment }));
+    const full = parse(reply({ issues: many }), words.join(" "));
+    expect(full.issues).toHaveLength(20);
+    expect(full.capped).toBe(true);
+    expect(parse(reply({ issues: many.slice(0, 19) }), words.join(" ")).capped).toBe(false);
+  });
+
+  it("模型正常写完了、只是末尾少个括号：内容是全的，不算没写完", () => {
+    const slip = reply({ issues: [] }).replace(/\}\]\}$/, "]}"); // 最后一个词少一个 }
+    const parsed = parseStudyNotes(slip, { text: TEXT, check: true }, true);
+    expect(parsed.ok && parsed.notes).toMatchObject({ issues: [], truncated: false, vocab: [{ term: "discuss" }] });
+    const cut = parseStudyNotes(slip, { text: TEXT, check: true }, false);
+    expect(cut.ok && cut.notes.truncated).toBe(true);
   });
 
   it("整段该删：replacement 是空字符串，保留", () => {
@@ -109,33 +133,67 @@ describe("学习笔记的校验", () => {
 
 describe("取学习笔记：重试与降级", () => {
   const request = { text: TEXT, check: true };
+  /** Rust 回来的样子；默认是正常写完 */
+  const sent = (text: string, over: object = {}) => ({ text, finish_reason: "stop", done: true, ...over });
 
   it("一次合格：只发一次，温度 0.3", async () => {
-    ipc.studyNotes.mockResolvedValue(reply());
+    ipc.studyNotes.mockResolvedValue(sent(reply()));
     await fetchStudyNotes(request);
     expect(ipc.studyNotes.mock.calls).toEqual([[TEXT, true, 0.3]]);
   });
 
   it("不合格：温度降到 0.2 重试一次；还不合格就报错，不假装没有错误", async () => {
-    ipc.studyNotes.mockResolvedValueOnce("抱歉").mockResolvedValueOnce(reply());
+    ipc.studyNotes.mockResolvedValueOnce(sent("抱歉")).mockResolvedValueOnce(sent(reply()));
     expect((await fetchStudyNotes(request)).issues).toHaveLength(1);
     expect(ipc.studyNotes.mock.calls.map((call) => call[2])).toEqual([0.3, 0.2]);
 
-    ipc.studyNotes.mockReset().mockResolvedValue("抱歉");
+    ipc.studyNotes.mockReset().mockResolvedValue(sent("抱歉"));
     await expect(fetchStudyNotes(request)).rejects.toThrow("不符合格式");
     expect(ipc.studyNotes).toHaveBeenCalledTimes(2);
   });
 
-  it("说有错、却一条都对不上原文：再问一次；第二次失败就退回第一次的词汇，带着略过的条数", async () => {
-    const lost = reply({ issues: [issue({ fragment: "She goed" })] });
-    ipc.studyNotes.mockResolvedValueOnce(lost).mockResolvedValueOnce(reply());
-    expect((await fetchStudyNotes(request)).issues).toHaveLength(1);
+  const lost = reply({ issues: [issue({ fragment: "She goed" })] });
 
-    for (const second of [() => Promise.resolve("抱歉"), () => Promise.reject("断网")]) {
-      ipc.studyNotes.mockReset().mockResolvedValueOnce(lost).mockImplementationOnce(second);
+  it("说有错、却一条都对不上原文：再问一次；第二次找出错来就用第二次", async () => {
+    ipc.studyNotes.mockResolvedValueOnce(sent(lost)).mockResolvedValueOnce(sent(reply()));
+    expect((await fetchStudyNotes(request)).issues).toHaveLength(1);
+  });
+
+  it("第二次没找出错、说不是英文、不合格、断网：都留着第一次的，词汇还在，也不会变成「没有错误」", async () => {
+    const seconds = [
+      () => Promise.resolve(sent(reply({ issues: [], vocab: [] }))),
+      () => Promise.resolve(sent('{"english":false}')),
+      () => Promise.resolve(sent("抱歉")),
+      () => Promise.reject("断网"),
+    ];
+    for (const second of seconds) {
+      ipc.studyNotes.mockReset().mockResolvedValueOnce(sent(lost)).mockImplementationOnce(second);
       const notes = await fetchStudyNotes(request);
+      expect(ipc.studyNotes).toHaveBeenCalledTimes(2);
+      expect(notes).toMatchObject({ english: true, dropped: 1, droppedIssues: 1 });
       expect(notes.vocab).toHaveLength(1);
-      expect(notes.dropped).toBe(1);
+    }
+  });
+
+  it("只是一个重点词格式不对：不为它再花一次请求，挑不挑错都一样", async () => {
+    const bad = reply({ issues: [], vocab: [word(), { term: "plan", pos: "n" }] });
+    for (const check of [true, false]) {
+      ipc.studyNotes.mockReset().mockResolvedValue(sent(bad));
+      expect(await fetchStudyNotes({ text: TEXT, check })).toMatchObject({ dropped: 1, droppedIssues: 0 });
+      expect(ipc.studyNotes).toHaveBeenCalledTimes(1);
+    }
+  });
+
+  it("有没有写完听模型服务的：stop、或只有 [DONE] 算写完；撞上限、连接提前断了不算", async () => {
+    const slip = reply({ issues: [] }).replace(/\}\]\}$/, "]}");
+    for (const [over, truncated] of [
+      [{}, false],
+      [{ finish_reason: null }, false],
+      [{ finish_reason: "length" }, true],
+      [{ finish_reason: null, done: false }, true],
+    ] as const) {
+      ipc.studyNotes.mockReset().mockResolvedValue(sent(slip, over));
+      expect((await fetchStudyNotes(request)).truncated, JSON.stringify(over)).toBe(truncated);
     }
   });
 
@@ -146,7 +204,7 @@ describe("取学习笔记：重试与降级", () => {
   });
 
   it("等第一次回复时用户换了一篇：不再花第二次请求", async () => {
-    ipc.studyNotes.mockResolvedValue("抱歉");
+    ipc.studyNotes.mockResolvedValue(sent("抱歉"));
     await fetchStudyNotes(request, () => false).catch(() => {});
     expect(ipc.studyNotes).toHaveBeenCalledTimes(1);
   });

@@ -60,6 +60,25 @@ export function splitMarked(text: string, issues: StudyIssue[], used: Set<number
 /** 英文单词数：don't、well-known 各算一个 */
 const englishWords = (text: string) => text.match(/[A-Za-z]+(?:['’-][A-Za-z]+)*/g)?.length ?? 0;
 
+const WORD_TOKEN = /^[("'“‘«¿¡]*(\p{L}+(?:['’-]\p{L}+)*)[.,!?;:…"'”’»)]*$/u;
+
+/**
+ * 像不像一段话：按空白切开，八成以上是单词才算，挡掉网址、代码、日志。
+ * 纯数字不计；有小写字母的文字里，3 个字母以上的全大写（SELECT、ERESOLVE）不当单词。
+ */
+export function looksLikeProse(text: string): boolean {
+  const tokens = text.split(/\s+/).filter((token) => token && !/^[\d.,:%$¥€£-]+$/.test(token));
+  const mixedCase = /\p{Ll}/u.test(text);
+  const words = tokens.filter((token) => {
+    const word = WORD_TOKEN.exec(token)?.[1];
+    return word !== undefined && !(mixedCase && word.length >= 3 && word === word.toUpperCase());
+  });
+  return words.length >= 2 && words.length >= tokens.length * 0.8;
+}
+
+/** 没把握是英文的原文，超过这么长就不拿去问：照顾的是写错的短句，不是认不出语种的长文 */
+const UNSURE_MAX_CHARS = 400;
+
 /**
  * 译文写完之后要不要学习笔记、拿哪一段去要。
  *
@@ -69,7 +88,9 @@ const englishWords = (text: string) => text.match(/[A-Za-z]+(?:['’-][A-Za-z]+)
  * - 原文是英文：拿原文去，挑错 + 重点词汇。
  *   **没把握的也要**（Rust 把认不准的拉丁字母按英文处理）：写错的短句正好缺「有把握」需要的证据词，
  *   「I recieve your letter.」「He suggested me to go.」都是没把握，只认确认的就恰好漏掉最该挑错的。
- *   其中混进来的法语、德语短句由模型自己认（提示词第一步：不是英文只回 `{"english":false}`），不会被硬套英语语法。
+ *   其中混进来的法语、德语短句由模型自己认（提示词第一步：不是英文只回 `{"english":false}`），不会被硬套英语语法；
+ *   目标是英文时把译文一起带上，模型说不是英文就改从译文里挑词。
+ *   没把握的只照顾短句：网址、代码、日志、认不出语种的长文不拿去问。
  * - 原文是别的语言、译成了英文：拿译文去，只要重点词汇（模型自己写的英文，不挑错）。
  * - 两端都不是英文：没有笔记。
  */
@@ -87,7 +108,13 @@ export function studyRequest(state: {
     const latin = (source.match(/[a-zA-Z]/g) ?? []).length;
     const cjk = (source.match(/[一-鿿]/g) ?? []).length;
     // 只有一个词没有语法可言；中文为主的原文不查
-    return englishWords(source) >= 2 && cjk * 2 < latin ? { text: source, check: true } : null;
+    const passage = englishWords(source) >= 2 && cjk * 2 < latin;
+    if (languages.source_confident) return passage ? { text: source, check: true } : null;
+    const translation = languages.target.code === "en" && looksLikeProse(text) ? text : undefined;
+    if (passage && source.length <= UNSURE_MAX_CHARS && looksLikeProse(source)) {
+      return { text: source, check: true, translation };
+    }
+    return translation ? { text: translation, check: false } : null;
   }
   return languages.target.code === "en" && englishWords(text) >= 2 ? { text, check: false } : null;
 }

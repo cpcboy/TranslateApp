@@ -224,6 +224,66 @@ describe("两栏同步滚动", () => {
     expect(settle(rig)).toBe(0);
   });
 
+  describe("栏高变了（学习笔记展开、收起）", () => {
+    const pane = (scrollHeight: number, clientHeight: number) => ({ scrollTop: 0, scrollHeight, clientHeight });
+    /** 对齐到 left = 1000 之后，两栏一起变矮 318px */
+    const expanded = () => {
+      let now = 0;
+      const left = pane(2700, 560);
+      const right = pane(1520, 560);
+      const sync = createScrollSync(() => (now += 2000));
+      left.scrollTop = 1000;
+      sync(left, right);
+      const before = right.scrollTop;
+      left.clientHeight = right.clientHeight = 242;
+      sync.hold(left, right);
+      return { left, right, sync, before };
+    };
+
+    it("再滚 2px，对方只跟着动一点点，不跳", () => {
+      const { left, right, sync, before } = expanded();
+      left.scrollTop = 1002;
+      sync(left, right);
+      expect(Math.abs(right.scrollTop - before)).toBeLessThan(3);
+      right.scrollTop = before;
+      sync(right, left);
+      expect(Math.abs(left.scrollTop - 1000)).toBeLessThan(3);
+    });
+
+    it("滚到头、滚到底，两栏仍然同时到；拖过了头也不会算出 NaN", () => {
+      const { left, right, sync } = expanded();
+      left.scrollTop = 2700 - 242;
+      sync(left, right);
+      expect(right.scrollTop).toBeCloseTo(1520 - 242);
+      left.scrollTop = 0;
+      sync(left, right);
+      expect(right.scrollTop).toBe(0);
+      left.scrollTop = 2458;
+      right.scrollTop = 1278;
+      sync.hold(left, right);
+      left.scrollTop = 2470; // 橡皮筋
+      sync(left, right);
+      expect(Number.isFinite(right.scrollTop)).toBe(true);
+    });
+
+    it("还没同步过、内容重排过、新开始一次翻译：仍按整篇的比例", () => {
+      const ratio = (left: ReturnType<typeof pane>, right: ReturnType<typeof pane>) =>
+        (left.scrollTop / (left.scrollHeight - left.clientHeight)) * (right.scrollHeight - right.clientHeight);
+      const never = { left: pane(2700, 242), right: pane(1520, 242), sync: createScrollSync(() => 0) };
+      never.left.scrollTop = 1000;
+      never.sync.hold(never.left, never.right);
+      const reflowed = expanded();
+      reflowed.right.scrollHeight = 1700;
+      const restarted = expanded();
+      restarted.sync.reset();
+      for (const { left, right, sync } of [never, reflowed, restarted]) {
+        left.scrollTop = 1100;
+        sync(left, right);
+        expect(right.scrollTop).toBeCloseTo(ratio(left, right));
+      }
+    });
+  });
+
   it("内容变矮、浏览器把位置往回夹（hold）：不带动对方；用户接着滚，照常同步", () => {
     let now = 0;
     const left = new FakePane(8000, 600);

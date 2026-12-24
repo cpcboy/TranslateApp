@@ -78,6 +78,54 @@ describe("学习笔记什么时候要、拿哪一段去要", () => {
     expect(studyRequest({ ...base, languages: pair("en", "zh", false) })).toEqual({ text: base.source, check: true });
   });
 
+  it("没把握、目标又是英文：带上译文，模型说原文不是英文时好改从译文里挑词；确认是英文的不带", () => {
+    const state = { ...base, source: "Joyeux anniversaire", text: "Happy birthday" };
+    expect(studyRequest({ ...state, languages: pair("en", "en", false) })).toEqual({
+      text: "Joyeux anniversaire",
+      check: true,
+      translation: "Happy birthday",
+    });
+    expect(studyRequest({ ...state, languages: pair("en", "zh", false) })?.translation).toBeUndefined();
+    expect(studyRequest({ ...base, languages: pair("en", "en") })?.translation).toBeUndefined();
+  });
+
+  it("没把握的只照顾像句子的短文字：网址、代码、日志、认不出语种的长文都不拿去问", () => {
+    const junk = {
+      网址: "https://shop.example.com/category/dresses/item-8841?utm_source=newsletter&utm_campaign=winter",
+      CSS: ".card {\n  display: flex;\n  padding: 12px 16px;\n  border-radius: 8px;\n  background: #16161b;\n}",
+      JS: "const total = items.reduce((sum, item) => sum + item.price * item.qty, 0);\nconsole.log(total.toFixed(2));",
+      SQL: "SELECT id, name, price FROM products WHERE price > 100 AND stock > 0 ORDER BY price DESC;",
+      日志: "npm ERR! code ERESOLVE\nnpm ERR! ERESOLVE unable to resolve dependency tree\nnpm ERR! Found: react@19.0.0",
+      长文: "Helsingin kaupunki avasi maanantaina uuden kirjaston keskustassa. ".repeat(8),
+    };
+    for (const [name, source] of Object.entries(junk)) {
+      expect(studyRequest({ ...base, source, languages: pair("en", "zh", false) }), name).toBeNull();
+      // 译成英文也不拿原样返回的代码去挑词
+      if (name !== "长文") expect(studyRequest({ ...base, source, text: source, languages: pair("en", "en", false) }), name).toBeNull();
+    }
+    // 认不出语种的长文译成了英文：从译文里挑词
+    expect(studyRequest({ ...base, source: junk.长文, text: "Helsinki opened a new library.", languages: pair("en", "en", false) })).toEqual({
+      text: "Helsinki opened a new library.",
+      check: false,
+    });
+    // 确认是英文的不受这条限制
+    expect(studyRequest({ ...base, source: junk.JS })).toEqual({ text: junk.JS, check: true });
+  });
+
+  it("写错的短句都还在（Rust 对它们没把握的那些）", () => {
+    for (const source of [
+      "She don't likes apples.",
+      "I recieve your letter.",
+      "He suggested me to go.",
+      "Today weather nice.",
+      "I buyed 3 apple and 2 book.",
+      "My e-mail is broke, please help me!",
+      "“Thanks god,” he say.",
+    ]) {
+      expect(studyRequest({ ...base, source, languages: pair("en", "zh", false) }), source).toEqual({ text: source, check: true });
+    }
+  });
+
   it("译成英文：拿译文去，只要词汇，不挑模型自己的错", () => {
     const state = { ...base, source: "她又回复了", text: "She replied again.", languages: pair("zh", "en") };
     expect(studyRequest(state)).toEqual({ text: "She replied again.", check: false });
