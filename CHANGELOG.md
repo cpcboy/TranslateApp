@@ -4,6 +4,8 @@
 
 ## [Unreleased]
 
+## [0.1.6] - 2026-12-24
+
 ### 修复 · 2026-12-24 — 读长文时，原文和译文不再自己滚动
 
 **起因**：负责人反馈「Please do not let the original text and the answer scroll while I am reading long passages」。
