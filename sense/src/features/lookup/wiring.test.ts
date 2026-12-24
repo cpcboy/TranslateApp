@@ -97,10 +97,19 @@ describe("LongTextView 的接线", () => {
     expect(longTextView).toContain("if (!busy && rightRef.current) scrollSync.hold(rightRef.current);");
   });
 
-  it("语法检查的语种来自 Rust 确认的原文语言，不写死", () => {
-    expect(longTextView).toContain("const sourceLang = confirmedSourceCode(languages);");
-    expect(longTextView).toMatch(/shouldCheckGrammar\(\{[^}]*\bsourceLang\b[^}]*\}\)/);
-    expect(longTextView).not.toMatch(/sourceLang\s*[:=]\s*["']en["']/);
+  it("学习笔记：要不要由 studyRequest 按 Rust 认的语言定；模型说不是英文就当没有；波浪线用同一份结果", () => {
+    expect(longTextView).toContain("const request = studyRequest({ busy, text, source, error, incomplete, languages });");
+    expect(longTextView).toContain("useStudyNotes(request)");
+    expect(longTextView).toContain('found?.status === "done" && !found.notes.english ? null : found');
+    expect(longTextView).toContain('study?.status === "done" ? study.notes.issues : NO_ISSUES');
+    expect(longTextView).toContain("check={request.check}");
+    // 展开还是收起只对这一篇有效：上一篇长文收起过，不能让下一段短句的错误也藏着
+    expect(longTextView).toContain("toggled?.source === source ? toggled.open : source.length <= STUDY_OPEN_CHARS");
+  });
+
+  it("学习笔记出现、展开、收起时认下两栏的位置：浏览器的回夹不带动另一栏", () => {
+    expect(longTextView).toContain("if (leftRef.current) scrollSync.hold(leftRef.current); if (rightRef.current) scrollSync.hold(rightRef.current); }, [busy, studyShape, scrollSync]);");
+    expect(longTextView).toContain("const studyShape = `${study?.status ?? \"none\"}-${studyOpen}`;");
   });
 
   it("两栏标题标语种", () => {

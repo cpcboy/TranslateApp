@@ -1,4 +1,4 @@
-//! 阅读视图的两个辅助能力：语法标注、划词解析。
+//! 阅读视图的两个辅助能力：学习笔记（挑错 + 重点词汇）、划词解析。
 //!
 //! 都走同一个 provider，但用独立的小提示词：要的是短 JSON，
 //! 不套 WordEntry 契约（那是查词卡片用的，太重）。
@@ -8,17 +8,7 @@ use tauri::AppHandle;
 
 use crate::providers as provider_registry;
 use crate::providers::openai_compat;
-use crate::secrets;
-
-#[derive(Clone, Serialize, Deserialize)]
-pub struct GrammarIssue {
-    /// 原文里逐字复制的片段。前端靠字符串匹配定位，比让模型给偏移可靠。
-    pub fragment: String,
-    #[serde(default)]
-    pub replacement: String,
-    #[serde(default)]
-    pub explanation: String,
-}
+use crate::{prompts, secrets};
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct WordGloss {
@@ -44,7 +34,13 @@ fn extract_json(raw: &str) -> Result<String, String> {
     Ok(text[start..=end].to_string())
 }
 
-async fn ask(app: &AppHandle, system: &str, user: &str, max_tokens: u32) -> Result<String, String> {
+async fn ask(
+    app: &AppHandle,
+    system: &str,
+    user: &str,
+    temperature: f64,
+    max_tokens: u32,
+) -> Result<String, String> {
     let provider = provider_registry::active(app)?;
     let key = secrets::key_for(&provider)?;
     let reasoning = provider_registry::reasoning_fields(&provider.id);
@@ -52,7 +48,7 @@ async fn ask(app: &AppHandle, system: &str, user: &str, max_tokens: u32) -> Resu
         &provider.model,
         system,
         user,
-        0.1,
+        temperature,
         reasoning.as_ref(),
         max_tokens,
     );
@@ -72,27 +68,27 @@ async fn ask(app: &AppHandle, system: &str, user: &str, max_tokens: u32) -> Resu
     Ok(outcome.text)
 }
 
-/// 语法/用词检查。返回的每个 fragment 都是原文片段，前端据此画波浪线。
+/// 学习笔记：一段英文里写错的地方（`check` 为 true 时），加上重点词汇和近义词。
+///
+/// 返回模型的原文，不在这里解释：和查词一样，校验、逐条救援、重试都是前端 zod 的活（studyNotes.ts）。
 #[tauri::command]
-pub async fn check_grammar(app: AppHandle, text: String) -> Result<Vec<GrammarIssue>, String> {
-    if text.trim().chars().count() < 20 {
-        return Ok(Vec::new());
+pub async fn study_notes(
+    app: AppHandle,
+    text: String,
+    check: bool,
+    temperature: Option<f64>,
+) -> Result<String, String> {
+    if text.trim().is_empty() {
+        return Err("还没有内容".to_string());
     }
-
-    let system = "你是英语语法检查器。找出 user 文本中的语法、用词、拼写错误。\n\
-        只输出 JSON 数组，元素形如 {\"fragment\":\"...\",\"replacement\":\"...\",\"explanation\":\"...\"}。\n\
-        规则：\n\
-        1. fragment 必须是原文里**逐字连续**的一段（不超过 80 字符），便于程序定位；\n\
-        2. 忽略代码、命令、URL、邮箱、版本号、专有名词、引用块；\n\
-        3. explanation 用中文，一句话说清错在哪、为什么；\n\
-        4. 没有错误就输出 []。不要输出任何解释性文字。";
-
-    let raw = ask(&app, system, &text, 2000).await?;
-    let json = extract_json(&raw)?;
-    let mut issues: Vec<GrammarIssue> =
-        serde_json::from_str(&json).map_err(|err| format!("解析语法结果失败：{err}"))?;
-    issues.retain(|issue| !issue.fragment.trim().is_empty() && text.contains(&issue.fragment));
-    Ok(issues)
+    ask(
+        &app,
+        prompts::study_system(),
+        &prompts::study_message(&text, check),
+        temperature.unwrap_or(0.3),
+        openai_compat::MAX_TOKENS,
+    )
+    .await
 }
 
 /// 划词解析：这个词在**这句话里**是什么意思。
@@ -112,7 +108,7 @@ pub async fn explain_word(
         不要输出其它文字。";
     let user = serde_json::json!({ "term": term, "context": context }).to_string();
 
-    let raw = ask(&app, system, &user, 600).await?;
+    let raw = ask(&app, system, &user, 0.1, 600).await?;
     let json = extract_json(&raw)?;
     let mut gloss: WordGloss =
         serde_json::from_str(&json).map_err(|err| format!("解析失败：{err}"))?;

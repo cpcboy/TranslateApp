@@ -1,8 +1,9 @@
 import { describe, expect, it } from "vitest";
-import type { GrammarIssue } from "../../lib/ipc";
-import { findWhole, isEcho, lastBlockIsOpen, markableSegments, markedCount, shouldCheckGrammar, sliceAround, splitMarked, GLOSS_WIDTH, glossPosition } from "./reading";
+import type { LanguagePair } from "../../lib/ipc";
+import type { StudyIssue } from "../../lib/studyNotes";
+import { findWhole, isEcho, lastBlockIsOpen, markableSegments, markedCount, sliceAround, splitMarked, studyRequest, GLOSS_WIDTH, glossPosition } from "./reading";
 
-const issue = (fragment: string): GrammarIssue => ({ fragment, replacement: "", explanation: "" });
+const issue = (fragment: string): StudyIssue => ({ fragment, replacement: "", category: "other", explanation: "x" });
 const marked = (pieces: ReturnType<typeof splitMarked>) =>
   pieces.filter((piece) => typeof piece !== "string").map((piece) => (piece as { text: string }).text);
 
@@ -52,45 +53,54 @@ describe("语法标注：只标整词、每条问题只标一处", () => {
   });
 });
 
-describe("语法检查什么时候该发", () => {
+describe("学习笔记什么时候要、拿哪一段去要", () => {
+  const language = (code: string) => ({ code, name: code, native: code });
+  const pair = (source: string | null, target: string, confident = true): LanguagePair => ({
+    source: source === null ? null : language(source),
+    source_confident: confident,
+    target: language(target),
+  });
   const base = {
     busy: false,
     text: "译文",
-    source: "This is a fairly long English paragraph that clearly has more than forty letters in it.",
-    error: null,
-    incomplete: null,
-    checkedFor: "",
-    sourceLang: "en" as string | null,
+    source: "He go to school yesterday.",
+    error: null as string | null,
+    incomplete: null as string | null,
+    languages: pair("en", "zh") as LanguagePair | null,
   };
 
-  it("译文完整写完才查", () => {
-    expect(shouldCheckGrammar(base)).toBe(true);
+  it("原文是英文：拿原文去，要挑错；短句也要（以前不满 40 个字母就不查）", () => {
+    expect(studyRequest(base)).toEqual({ text: base.source, check: true });
+    expect(studyRequest({ ...base, source: "He go" })).toEqual({ text: "He go", check: true });
   });
 
-  it("点了停止（译文不完整）不查：别在放弃的译文上再花一次请求", () => {
-    expect(shouldCheckGrammar({ ...base, incomplete: "你点了停止" })).toBe(false);
+  it("英文没把握也要：写错的短句大多认不准，只认确认的就恰好漏掉最该挑错的", () => {
+    expect(studyRequest({ ...base, languages: pair("en", "zh", false) })).toEqual({ text: base.source, check: true });
   });
 
-  it("出错、还在生成、没有译文、同一份原文已经查过都不查", () => {
-    expect(shouldCheckGrammar({ ...base, error: "断了" })).toBe(false);
-    expect(shouldCheckGrammar({ ...base, busy: true })).toBe(false);
-    expect(shouldCheckGrammar({ ...base, text: "" })).toBe(false);
-    expect(shouldCheckGrammar({ ...base, checkedFor: base.source })).toBe(false);
+  it("译成英文：拿译文去，只要词汇，不挑模型自己的错", () => {
+    const state = { ...base, source: "她又回复了", text: "She replied again.", languages: pair("zh", "en") };
+    expect(studyRequest(state)).toEqual({ text: "She replied again.", check: false });
   });
 
-  it("中文原文和太短的原文不查", () => {
-    expect(shouldCheckGrammar({ ...base, source: "这是一段很长的中文原文，".repeat(10) })).toBe(false);
-    expect(shouldCheckGrammar({ ...base, source: "short text" })).toBe(false);
-  });
-
-  it("语法检查是英语的：只有 Rust 确认是英文的原文才发，别的语言、没把握的都不发", () => {
-    // 同一段文字，换成确认的语言代码：法语 / 德语 / 日语拿英语语法规则去查只会标出莫须有的错
-    for (const sourceLang of ["fr", "de", "ja", "es", "zh", "ru"]) {
-      expect(shouldCheckGrammar({ ...base, sourceLang }), sourceLang).toBe(false);
+  it("两端都不是英文：没有", () => {
+    for (const source of ["fr", "de", "ja", null]) {
+      expect(studyRequest({ ...base, languages: pair(source, "zh") }), String(source)).toBeNull();
     }
-    // 没把握（null）：不声称是英文，就不查
-    expect(shouldCheckGrammar({ ...base, sourceLang: null })).toBe(false);
-    expect(shouldCheckGrammar({ ...base, sourceLang: "en" })).toBe(true);
+  });
+
+  it("还在生成、出错、点了停止、没有译文、语言还没到：不发，别在放弃的译文上再花一次请求", () => {
+    expect(studyRequest({ ...base, busy: true })).toBeNull();
+    expect(studyRequest({ ...base, error: "断了" })).toBeNull();
+    expect(studyRequest({ ...base, incomplete: "你点了停止" })).toBeNull();
+    expect(studyRequest({ ...base, text: "" })).toBeNull();
+    expect(studyRequest({ ...base, languages: null })).toBeNull();
+  });
+
+  it("只有一个词、中文为主的原文：没有语法可言，不查", () => {
+    expect(studyRequest({ ...base, source: "charge" })).toBeNull();
+    expect(studyRequest({ ...base, source: "这是一段很长的中文原文，提到了 the app 两个词" })).toBeNull();
+    expect(studyRequest({ ...base, source: "充电", text: "Recharge", languages: pair("zh", "en") })).toBeNull();
   });
 });
 

@@ -1,9 +1,10 @@
 /**
  * 阅读视图里的几条纯逻辑，单独放出来是为了能写单测（组件本身没法在 node 下跑）。
  */
-import type { GrammarIssue } from "../../lib/ipc";
+import type { LanguagePair } from "../../lib/ipc";
+import type { StudyIssue, StudyRequest } from "../../lib/studyNotes";
 
-export type Piece = string | { text: string; issue: GrammarIssue };
+export type Piece = string | { text: string; issue: StudyIssue };
 
 const WORD_CHAR = /[A-Za-z0-9_]/;
 
@@ -34,8 +35,8 @@ export function findWhole(text: string, fragment: string): number {
  * - 每条问题只标第一处整词命中；`used` 在各段之间共用，前面的段落标过的，后面的不再重复标。
  * - 两条问题的命中位置重叠时，先到先得。
  */
-export function splitMarked(text: string, issues: GrammarIssue[], used: Set<number> = new Set()): Piece[] {
-  const hits: { at: number; end: number; issue: GrammarIssue; index: number }[] = [];
+export function splitMarked(text: string, issues: StudyIssue[], used: Set<number> = new Set()): Piece[] {
+  const hits: { at: number; end: number; issue: StudyIssue; index: number }[] = [];
   issues.forEach((issue, index) => {
     if (used.has(index)) return;
     const at = findWhole(text, issue.fragment);
@@ -56,32 +57,43 @@ export function splitMarked(text: string, issues: GrammarIssue[], used: Set<numb
   return pieces.length > 0 ? pieces : [text];
 }
 
+/** 英文单词数：don't、well-known 各算一个 */
+const englishWords = (text: string) => text.match(/[A-Za-z]+(?:['’-][A-Za-z]+)*/g)?.length ?? 0;
+
 /**
- * 译文写完之后要不要对原文做语法检查。
+ * 译文写完之后要不要学习笔记、拿哪一段去要。
  *
- * 没写完（出错、被停止、服务端提前收工）就不查：那是在白白花一次请求，
+ * 没写完（出错、被停止、服务端提前收工）就不要：那是在白白花一次请求，
  * 而且用户马上会点「重新翻译」；译文完整了自然会再走到这里。
  *
- * 语法检查的提示词是英语的：`sourceLang` 是 Rust **确认**的原文语言代码，只有 `en` 才查。
- * 法语、德语、日语……拿英语语法规则去检查，只会标出一堆莫须有的错；没把握（null）也不查。
+ * - 原文是英文：拿原文去，挑错 + 重点词汇。
+ *   **没把握的也要**（Rust 把认不准的拉丁字母按英文处理）：写错的短句正好缺「有把握」需要的证据词，
+ *   「I recieve your letter.」「He suggested me to go.」都是没把握，只认确认的就恰好漏掉最该挑错的。
+ *   其中混进来的法语、德语短句由模型自己认（提示词第一步：不是英文只回 `{"english":false}`），不会被硬套英语语法。
+ * - 原文是别的语言、译成了英文：拿译文去，只要重点词汇（模型自己写的英文，不挑错）。
+ * - 两端都不是英文：没有笔记。
  */
-export function shouldCheckGrammar(state: {
+export function studyRequest(state: {
   busy: boolean;
   text: string;
   source: string;
   error: string | null;
   incomplete: string | null;
-  checkedFor: string;
-  sourceLang: string | null;
-}): boolean {
-  const { busy, text, source, error, incomplete, checkedFor, sourceLang } = state;
-  if (busy || !text || !source || error || incomplete) return false;
-  if (checkedFor === source) return false;
-  if (sourceLang !== "en") return false;
-  const latin = (source.match(/[a-zA-Z]/g) ?? []).length;
-  const cjk = (source.match(/[一-鿿]/g) ?? []).length;
-  return latin >= 40 && cjk * 2 < latin; // 中文为主的原文不查语法
+  languages: LanguagePair | null;
+}): StudyRequest | null {
+  const { busy, text, source, error, incomplete, languages } = state;
+  if (busy || !text || !source || error || incomplete || !languages) return null;
+  if (languages.source?.code === "en") {
+    const latin = (source.match(/[a-zA-Z]/g) ?? []).length;
+    const cjk = (source.match(/[一-鿿]/g) ?? []).length;
+    // 只有一个词没有语法可言；中文为主的原文不查
+    return englishWords(source) >= 2 && cjk * 2 < latin ? { text: source, check: true } : null;
+  }
+  return languages.target.code === "en" && englishWords(text) >= 2 ? { text, check: false } : null;
 }
+
+/** 原文不超过这么多字符，学习笔记直接展开；更长的先收成一行，不抢正在读的长文的地方 */
+export const STUDY_OPEN_CHARS = 400;
 
 /**
  * 译文和原文一样（只差空白）：模型原样返回了，或者原文本来就是目标语言、是代码 / 专有名词这类不用翻译的东西。
@@ -132,7 +144,7 @@ export function markableSegments(text: string): string[] {
  * 真正画出了几处标记。标题栏的「N 处标记」要数这个，不能数模型给了几条问题：
  * 整词匹配之后，有的问题在原文里根本找不到位置，数问题条数会说多了。
  */
-export function markedCount(text: string, issues: GrammarIssue[]): number {
+export function markedCount(text: string, issues: StudyIssue[]): number {
   const used = new Set<number>();
   for (const segment of markableSegments(text)) splitMarked(segment, issues, used);
   return used.size;

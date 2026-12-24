@@ -1,4 +1,5 @@
 import { create } from "zustand";
+import { parseCorrection, type Correction } from "./correction";
 import { api, onDelta, type LanguagePair, type LookupError } from "./ipc";
 import { parsePair } from "./languages";
 import { isLongText, routeOf, type Route } from "./route";
@@ -28,6 +29,8 @@ type LookupState = {
   warnings: string[];
   /** 中文输入没能译成英文，卡片是降级展示的中文词条（界面在卡片上方明说） */
   untranslated: boolean;
+  /** 英文输入写错了：改正后的写法和原因（卡片解析的是改正后的词）；没写错为 null */
+  correction: Correction | null;
   error: LookupError | null;
   meta: LookupMeta | null;
   /** 长文模式：原文、流式译文、是否还在生成 */
@@ -53,6 +56,7 @@ const empty = {
   entry: null,
   warnings: [] as string[],
   untranslated: false,
+  correction: null as Correction | null,
   error: null,
   meta: null,
   longSource: null,
@@ -177,11 +181,11 @@ export const useLookup = create<LookupState>((set, get) => ({
 
   cancelLong: async () => {
     // 已经结束了（「停止」按钮还没来得及消失就点中）：没什么可停的。
-    // 照常往下走会把一篇完整的译文标成「不完整」，还跳过语法检查
+    // 照常往下走会把一篇完整的译文标成「不完整」，还跳过学习笔记
     if (!get().longBusy) return;
     // 先把「不完整」记上再通知后端：translate_text 要等后端看到取消位才返回，
     // 这段空档里 longBusy 已经是 false。「不完整」没记上的话，界面会以为译文是完整的，
-    // 语法检查就会对着被放弃的译文白白发一次请求。后端返回的结果会覆盖它（同样是「你点了停止」）
+    // 学习笔记就会对着被放弃的译文白白发一次请求。后端返回的结果会覆盖它（同样是「你点了停止」）
     set({ longBusy: false, longIncomplete: "你点了停止" });
     await api.cancelTranslate().catch(() => {});
   },
@@ -306,6 +310,7 @@ export const useLookup = create<LookupState>((set, get) => ({
         entry: parsed.entry,
         warnings: parsed.warnings,
         untranslated: parsed.untranslated,
+        correction: parsed.correction,
         error: null,
         buffer: "",
         partial: null,
@@ -339,7 +344,14 @@ export async function routeInput(raw: string): Promise<Route | null> {
 
 type Validated =
   /** untranslated：中文输入没能译成英文，这张卡是降级展示的中文词条（界面据此在卡片上方明说） */
-  | { ok: true; entry: WordEntry; warnings: string[]; meta: LookupMeta; untranslated: boolean }
+  | {
+      ok: true;
+      entry: WordEntry;
+      warnings: string[];
+      meta: LookupMeta;
+      untranslated: boolean;
+      correction: Correction | null;
+    }
   /** reason 是具体哪一处不合格，会原样进错误提示 */
   | { ok: false; reason: string };
 
@@ -379,6 +391,7 @@ function validate(
     entry: asEnglishEntry(query, parsed.entry),
     warnings,
     untranslated,
+    correction: parseCorrection(query, final.value),
     meta: {
       source: result.source === "cache" ? "cache" : "network",
       model: result.model,

@@ -58,11 +58,13 @@ export function untranslatedNotice(query: string): string {
 }
 
 /**
- * 模型认出输入是一句话、不是词时的答复：提示词（system-word-zh.txt 第零步）让它先写 `kind`，是整句就只回 `{"kind":"sentence"}`。
- * 只有中文输入的提示词里有这个约定，所以别的输入一概不认。这不是校验失败：调用方改走整句翻译。
+ * 模型认出输入是一句话、不是词时的答复：提示词（system-word-zh.txt、system-word-en.txt 的第零步）让它先写 `kind`，
+ * 是整句就只回 `{"kind":"sentence"}`。英文至少要有两个词才认：一个单词不可能是一句话，那是模型答错了，照格式不对处理。
+ * 这不是校验失败：调用方改走整句翻译。
  * `kind` 只是模型和这里之间的暗号，不进契约：词条带着的 `"kind":"term"` 会被 zod 丢掉。
  */
 export function isSentenceReply(query: string, value: unknown): boolean {
-  if (detectLang(query) !== "zh" || !value || typeof value !== "object") return false;
+  if (!value || typeof value !== "object") return false;
+  if (detectLang(query) !== "zh" && !/\s/.test(query.trim())) return false;
   return (value as Record<string, unknown>).kind === "sentence";
 }

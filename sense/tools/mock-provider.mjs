@@ -5,7 +5,7 @@
  * 它说的是真协议：GET /v1/models、POST /v1/chat/completions（SSE 分片）。
  * 应用走的代码路径与连真实模型时完全一致，区别只是数据是固定的。
  *
- * 按 system 提示词里的标记认请求类型（见 MARKERS）：查词 / 截屏翻译 / 长文翻译 / 语法检查 / 划词解析。
+ * 按 system 提示词里的标记认请求类型（见 MARKERS）：查词 / 截屏翻译 / 长文翻译 / 学习笔记 / 划词解析。
  * 提示词一改、标记对不上，`npm test` 里的 mockProvider.test.ts 会红——
  * 以前截屏提示词改成「你是一位翻译」后这里悄悄认不出了，无 Key 端到端验证对两条链路已经失效却没人发现。
  *
@@ -13,6 +13,7 @@
  *   node tools/mock-provider.mjs            # 监听 11434，对应 Ollama 预设
  *   BAD=1 node tools/mock-provider.mjs      # 故意返回残缺包，测降级
  *   UNTRANSLATED=1 node tools/mock-provider.mjs  # 中文输入仍回中文词条（模拟不听话的模型），测中译英的降级
+ *   BAD_STUDY=1 node tools/mock-provider.mjs     # 学习笔记的回复不是 JSON，测「学习笔记没有生成」和重试
  *   DROP=3,8 node tools/mock-provider.mjs   # 截屏翻译的回复里故意漏掉编号 3 和 8（重发也漏），测「一部分没译成」的降级
  *   UNCLOSED_LAST=1 node tools/mock-provider.mjs  # 截屏翻译的每个回复（补问也是）里最后一项都少一个 }（译文完整、换行接 ]），测宽松解析收下它、不补问
  *   DELAY=120 PORT=11434 node tools/mock-provider.mjs
@@ -27,7 +28,7 @@ import { fileURLToPath } from "node:url";
 export const MARKERS = {
   capture: "你是一位翻译，正在翻译屏幕上一段连续的文字", // capture.rs
   longText: "你是翻译引擎。把 user 给的整篇文本翻译成", // commands/longtext.rs
-  grammar: "你是英语语法检查器", // commands/reading.rs
+  study: "你是英语学习助手", // prompts/system-study.txt
   explain: "你是词典。根据上下文解释", // commands/reading.rs
 };
 
@@ -39,7 +40,7 @@ export function describeRequest(body) {
   const system = body?.messages?.[0]?.content ?? "";
   if (system.includes(MARKERS.capture)) return { task: "capture", target: /逐条翻译成(.+?)；/.exec(system)?.[1] ?? null };
   if (system.includes(MARKERS.longText)) return { task: "longText", target: /翻译成(.+?)。/.exec(system)?.[1] ?? null };
-  if (system.includes(MARKERS.grammar)) return { task: "grammar", target: null };
+  if (system.includes(MARKERS.study)) return { task: "study", target: null };
   if (system.includes(MARKERS.explain)) return { task: "explain", target: null };
   return { task: "word", target: null };
 }
@@ -50,6 +51,8 @@ export function describeRequest(body) {
  * 看不到就按老办法回中文词条。这样 Rust 一侧要是忘了给中文输入发这一节，无 Key 的端到端会变红，而不是悄悄「成功」。
  */
 export const ZH_SECTION = "# 中文输入";
+/** 英文输入那一节的标题（system-word-en.txt 的第一行）：有它，mock 才会判断整句、改正拼写 */
+export const EN_SECTION = "# 英文输入";
 
 const CHUNK = 150;
 
@@ -120,6 +123,37 @@ const ZH_TO_EN = {
 /** 模型认得出、前端的规则认不出的短句：提示词要求这时只回 {"kind":"sentence"}，应用改走整句翻译 */
 const ZH_SENTENCES = new Set(["老板不在", "明天下午开会"]);
 
+/** 英文输入：没有标点、前端认不出的句子，和写错了的词 */
+const EN_SENTENCES = new Set(["he go home", "i very like this song"]);
+const EN_CORRECTIONS = {
+  recieve: { corrected: "receive", explanation: "字母顺序错了：c 后面多半写 ei，receive、deceive、ceiling 都是。" },
+  "discuss about": { corrected: "discuss", explanation: "discuss 是及物动词，直接跟宾语，不加 about：discuss the plan。" },
+};
+
+/** 学习笔记：原文里出现左边的写法，就报右边的错；词汇按出现的词给 */
+const STUDY_ISSUES = [
+  { fragment: "He go", replacement: "He goes", category: "agreement", explanation: "主语是第三人称单数，一般现在时的动词要加 -s 或 -es。" },
+  { fragment: "discuss about", replacement: "discuss", category: "collocation", explanation: "discuss 是及物动词，直接跟宾语，不加 about；talk 才说 talk about。" },
+  { fragment: "recieve", replacement: "receive", category: "spelling", explanation: "字母顺序错了：c 后面多半写 ei，receive、deceive、ceiling 都是。" },
+];
+const STUDY_WORDS = [
+  { term: "discuss", pos: "v", meaning: "讨论；商量", synonyms: ["talk about", "go over"] },
+  { term: "receive", pos: "v", meaning: "收到", synonyms: ["get", "be given"] },
+  { term: "budget", pos: "n", meaning: "预算", synonyms: ["funds", "allowance"] },
+  { term: "postpone", pos: "v", meaning: "推迟", synonyms: ["put off", "delay"] },
+  { term: "reply", pos: "v", meaning: "回复；答复", synonyms: ["respond", "answer"] },
+];
+function studyAnswer(user) {
+  const { text = "", check = false } = parseJson(user, {});
+  if (/\b(je|ich|buon)\b/i.test(text)) return JSON.stringify({ english: false });
+  const words = STUDY_WORDS.filter((word) => text.toLowerCase().includes(word.term.slice(0, 5)));
+  return JSON.stringify({
+    english: true,
+    issues: check ? STUDY_ISSUES.filter((issue) => text.includes(issue.fragment)) : [],
+    vocab: words.length > 0 ? words : STUDY_WORDS.slice(0, 2),
+  });
+}
+
 /** 一个没按提示词来的模型：中文输入仍然给中文词条（以前的行为），用来验证降级路径 */
 const chineseEntry = (word, bad) => ({
   ...makeEntry(word, bad),
@@ -132,7 +166,7 @@ const chineseEntry = (word, bad) => ({
  * `unclosedLast`：截屏翻译的回复里最后一项少一个 `}`、换行接 `]`——真实模型偶尔这样写，译文本身是完整的。
  * 这里**每个**回复（补问也一样）都这样写，比真实模型狠得多：它是用来看最坏情形的。
  */
-function answerFor(body, bad, untranslated = false, drop = [], unclosedLast = false) {
+function answerFor(body, bad, untranslated = false, drop = [], unclosedLast = false, badStudy = false) {
   const system = body.messages?.[0]?.content ?? "";
   const user = body.messages?.[1]?.content ?? "";
 
@@ -153,13 +187,7 @@ function answerFor(body, bad, untranslated = false, drop = [], unclosedLast = fa
       .map((line) => (line.trim() ? `【译】${line}` : line))
       .join("\n");
   }
-  if (system.includes(MARKERS.grammar)) {
-    return JSON.stringify(
-      String(user).includes("He go ")
-        ? [{ fragment: "He go", replacement: "He goes", explanation: "主语是第三人称单数，动词要加 -es" }]
-        : [],
-    );
-  }
+  if (system.includes(MARKERS.study)) return badStudy ? "抱歉，我不能回答。" : studyAnswer(user);
   if (system.includes(MARKERS.explain)) {
     const { term = "" } = parseJson(user, {});
     return JSON.stringify({ gloss: `（mock）「${term}」在这句话里的意思`, pos: "n.", note: "mock 数据，不是真实讲解" });
@@ -172,7 +200,10 @@ function answerFor(body, bad, untranslated = false, drop = [], unclosedLast = fa
     const english = ZH_TO_EN[word] ?? { word: "charge", notes: null };
     return JSON.stringify({ kind: "term", ...makeEntry(english.word, bad, english.notes) });
   }
-  return JSON.stringify(makeEntry(word, bad));
+  if (!system.includes(EN_SECTION)) return JSON.stringify(makeEntry(word, bad));
+  if (EN_SENTENCES.has(word.toLowerCase())) return JSON.stringify({ kind: "sentence" });
+  const correction = EN_CORRECTIONS[word.toLowerCase()] ?? null;
+  return JSON.stringify({ kind: "term", correction, ...makeEntry(correction?.corrected ?? word, bad) });
 }
 
 /** `DROP=3,8` → [3, 8]；空、没设、混进不是整数的东西都当没有（不是整数的丢掉）。 */
@@ -192,6 +223,7 @@ export function createMock({
   untranslated = false,
   drop = [],
   unclosedLast = false,
+  badStudy = false,
   log: logFile = "/tmp/sense-mock-requests.log",
 } = {}) {
   const log = (line) => {
@@ -228,7 +260,7 @@ export function createMock({
         );
         const { task, target } = describeRequest(body);
         log(`  > task=${task} target=${target ?? "-"}`);
-        source = answerFor(body, bad, untranslated, drop, unclosedLast);
+        source = answerFor(body, bad, untranslated, drop, unclosedLast, badStudy);
       } else {
         log("  > body 解析失败");
         source = answerFor({}, bad, untranslated, drop, unclosedLast);
@@ -279,7 +311,8 @@ if (isMain) {
   const untranslated = process.env.UNTRANSLATED === "1";
   const drop = parseDrop(process.env.DROP);
   const unclosedLast = process.env.UNCLOSED_LAST === "1";
-  createMock({ delay, bad, untranslated, drop, unclosedLast, log: process.env.LOG ?? "/tmp/sense-mock-requests.log" }).listen(port, "127.0.0.1", () => {
+  const badStudy = process.env.BAD_STUDY === "1";
+  createMock({ delay, bad, untranslated, drop, unclosedLast, badStudy, log: process.env.LOG ?? "/tmp/sense-mock-requests.log" }).listen(port, "127.0.0.1", () => {
     console.log(
       `[mock] listening on http://127.0.0.1:${port}/v1  (bad=${bad}, untranslated=${untranslated}, drop=[${drop}], unclosedLast=${unclosedLast}, delay=${delay}ms)`,
     );

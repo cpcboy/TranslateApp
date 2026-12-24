@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { KNOWN_POS, KNOWN_REGISTER, parseWordEntry } from "../../lib/schema";
-import { posLabel, REGISTER_LABEL, registerLabel, sceneLine, WARN_REGISTER } from "./labels";
+import { ISSUE_LABEL, issueLabel, posLabel, REGISTER_LABEL, registerLabel, sceneLine, WARN_REGISTER } from "./labels";
+import studyPrompt from "../../../src-tauri/resources/prompts/system-study.txt?raw";
 
 const ENTRY = {
   schema_version: 1,
@@ -29,6 +30,12 @@ const ENTRY = {
 };
 
 describe("标签", () => {
+  it("学习笔记的错误类别：和提示词里的名单一字不差；名单外的写「语法」", () => {
+    const listed = /category 只能取：(.+?)。/.exec(studyPrompt)?.[1].split("、");
+    expect(listed).toEqual(Object.keys(ISSUE_LABEL));
+    for (const name of ["style", "constructor", ""]) expect(issueLabel(name)).toBe("语法");
+  });
+
   it("名单里的词性、语域都有标签（新增一个值忘了配标签，这里会红）", () => {
     for (const pos of KNOWN_POS) expect(posLabel(pos), pos).not.toBe(pos);
     for (const register of KNOWN_REGISTER) expect(REGISTER_LABEL, register).toHaveProperty(register);

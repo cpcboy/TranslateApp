@@ -43,6 +43,17 @@ describe("查词卡的朗读按钮", () => {
   });
 });
 
+describe("近义词", () => {
+  it("不用点开义项就看得见，展开后也不重复；没有近义词就没有这一行", () => {
+    const sense = { ...makeEntry("recharge").senses[0], synonyms: ["power up", "refill"] };
+    for (const open of [false, true]) {
+      const html = renderToStaticMarkup(<SenseRow sense={sense} lang="en" index={0} open={open} onToggle={() => {}} />);
+      expect(html.match(/power up \/ refill/g)).toHaveLength(1);
+    }
+    expect(renderToStaticMarkup(<SenseCard entry={makeEntry("recharge")} />)).not.toContain("近义");
+  });
+});
+
 describe("义项行", () => {
   const row = (text: string, onToggle = () => {}) => {
     const sense = { ...makeEntry("recharge").senses[0] };

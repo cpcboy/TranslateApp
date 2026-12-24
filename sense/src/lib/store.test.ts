@@ -77,7 +77,7 @@ describe("长文：失败与不完整必须明说", () => {
     expect(useLookup.getState().longIncomplete).toContain("内容策略");
   });
 
-  it("点停止：后端还没返回时就已经是「不完整」，语法检查据此不发", async () => {
+  it("点停止：后端还没返回时就已经是「不完整」，学习笔记据此不发", async () => {
     let finish: (value: { text: string; truncated: boolean; incomplete: string | null }) => void = () => {};
     mocks.translateText.mockImplementation(
       () => new Promise((resolve) => (finish = resolve)),
@@ -233,11 +233,48 @@ describe("查词：模型说输入是一句话，不是词", () => {
     expect(mocks.translateText).not.toHaveBeenCalled();
   });
 
-  it("英文输入没有这个约定：照旧当格式不对处理", async () => {
+  it("英文输入同样有这个约定：没有标点、写错了的句子改走翻译（那边会挑错）", async () => {
+    mocks.lookup.mockResolvedValue(reply('{"kind":"sentence"}'));
+    mocks.translateText.mockResolvedValue({ text: "他回家。", truncated: false, incomplete: null });
+    await useLookup.getState().run("he go home");
+    expect(mocks.lookup).toHaveBeenCalledTimes(1);
+    expect(mocks.translateText.mock.calls[0][0]).toBe("he go home");
+    expect(useLookup.getState().longText).toBe("他回家。");
+  });
+
+  it("一个英文单词不可能是一句话：当格式不对处理", async () => {
     mocks.lookup.mockResolvedValue(reply('{"kind":"sentence"}'));
     await useLookup.getState().run("refuse");
     expect(mocks.translateText).not.toHaveBeenCalled();
     expect(useLookup.getState().status).toBe("error");
+  });
+});
+
+describe("查词：英文写错了", () => {
+  const wrong = (word: string) =>
+    reply(JSON.stringify({ kind: "term", correction: { corrected: "receive", explanation: "c 后面写 ei。" }, ...makeEntry(word) }));
+
+  it("改正和原因单独留着，卡片解析改正后的词；附加字段不进词条", async () => {
+    mocks.lookup.mockResolvedValue(wrong("receive"));
+    await useLookup.getState().run("recieve");
+    const state = useLookup.getState();
+    expect(mocks.lookup).toHaveBeenCalledTimes(1);
+    expect(state.correction).toEqual({ corrected: "receive", explanation: "c 后面写 ei。" });
+    expect(state.entry?.word).toBe("receive");
+    expect(state.entry).not.toHaveProperty("correction");
+    expect(state.warnings).toEqual([]);
+  });
+
+  it("再查别的词、重置：改正不残留", async () => {
+    mocks.lookup.mockResolvedValue(wrong("receive"));
+    await useLookup.getState().run("recieve");
+    mocks.lookup.mockResolvedValue(reply(rawEntry("charge")));
+    await useLookup.getState().run("charge");
+    expect(useLookup.getState().correction).toBeNull();
+    mocks.lookup.mockResolvedValue(wrong("receive"));
+    await useLookup.getState().run("recieve");
+    useLookup.getState().reset();
+    expect(useLookup.getState().correction).toBeNull();
   });
 });
 

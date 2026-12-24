@@ -45,6 +45,23 @@ export const registerLabel = (register: string): string => own(REGISTER_LABEL, r
 /** 学习者最容易踩雷的语域：不能淹没在灰色小字里 */
 export const WARN_REGISTER: ReadonlySet<string> = new Set(["vulgar"]);
 
+/** 学习笔记里一处错误的类别，与 system-study.txt 的名单一致 */
+export const ISSUE_LABEL: Record<string, string> = {
+  spelling: "拼写",
+  tense: "时态",
+  agreement: "主谓一致",
+  article: "冠词",
+  preposition: "介词",
+  collocation: "搭配",
+  word_order: "词序",
+  word_choice: "用词",
+  chinese_english: "中式英语",
+  other: "语法",
+};
+
+/** 名单外的类别只影响这个小标签，不值得丢掉整条，统一写「语法」 */
+export const issueLabel = (category: string): string => own(ISSUE_LABEL, category) ?? ISSUE_LABEL.other;
+
 /** 例句下面的小标签：场景和领域常常同名（「法律 · 法律」），只在不同时才补领域 */
 export function sceneLine(scene: string, domain: string | undefined): string {
   return domain && domain !== scene ? `${scene} · ${domain}` : scene;

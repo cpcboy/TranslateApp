@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { AUTO, useTarget } from "../../lib/languages";
+import { parseCorrection, type Correction } from "../../lib/correction";
 import { buildPreview } from "../../lib/schema";
 import { routeInput, useLookup } from "../../lib/store";
 import type { WordEntry } from "../../lib/schema";
@@ -23,6 +24,7 @@ export function LookupView({ onOpenSettings }: { onOpenSettings: () => void }) {
     partial,
     warnings,
     untranslated,
+    correction,
     error,
     meta,
     longSource,
@@ -194,6 +196,8 @@ export function LookupView({ onOpenSettings }: { onOpenSettings: () => void }) {
             preview={preview}
             warnings={warnings}
             untranslated={untranslated}
+            // 改正写在词条前面，义项还没到齐时就已经有了：预览阶段就说，免得最后才把卡片往下推
+            correction={entry ? correction : parseCorrection(query, partial)}
             onTranslateWhole={() => void runLong(query)}
           />
         ) : busy ? (
@@ -234,6 +238,7 @@ export function ResultCard({
   preview,
   warnings,
   untranslated,
+  correction = null,
   onTranslateWhole,
 }: {
   query: string;
@@ -241,6 +246,8 @@ export function ResultCard({
   preview: WordEntry | null;
   warnings: string[];
   untranslated: boolean;
+  /** 英文输入写错了：改正后的写法和原因 */
+  correction?: Correction | null;
   onTranslateWhole?: () => void;
 }) {
   const card = entry ?? preview;
@@ -250,15 +257,18 @@ export function ResultCard({
   const maybeSentence = entry !== null && from !== null && [...from].length >= 3;
   return (
     <>
-      {/* 中文输入没能译成英文：这张卡不是译好的结果，不能让人当成译好的，所以说在卡片上方 */}
-      {entry && untranslated && (
+      {/* 卡片上方只有一个横幅位（树形要稳定）。两种情况不会同时有：一种是中文输入，一种是英文输入 */}
+      {entry && untranslated ? (
+        // 中文输入没能译成英文：这张卡不是译好的结果，不能让人当成译好的，所以说在卡片上方
         <p
           role="status"
           className="mb-2.5 rounded-lg border border-[rgba(209,163,93,0.45)] bg-[rgba(240,180,94,0.08)] px-4 py-3 text-[14.5px] leading-relaxed text-[#f0b45e]"
         >
           {untranslatedNotice(query)}
         </p>
-      )}
+      ) : correction ? (
+        <CorrectionNotice query={query} correction={correction} />
+      ) : null}
       <SenseCard
         entry={card}
         warnings={entry ? warnings : PREVIEW_WARNINGS}
@@ -266,6 +276,26 @@ export function ResultCard({
         onTranslateWhole={maybeSentence ? onTranslateWhole : undefined}
       />
     </>
+  );
+}
+
+/** 查的英文写错了：错的划掉、对的加粗，再说为什么；下面的卡片解析的是改正后的写法 */
+export function CorrectionNotice({ query, correction }: { query: string; correction: Correction }) {
+  return (
+    <div role="status" className="mb-2.5 rounded-lg border border-[rgba(255,107,74,0.4)] bg-[rgba(255,82,48,0.07)] px-4 py-3">
+      <p className="text-[16px] leading-relaxed">
+        <span className="mr-2.5 text-[13.5px] text-subtle">写法有误</span>
+        <del className="text-[#f6b09b] decoration-[#ff6b4a]">{query.trim()}</del>
+        <span aria-hidden="true" className="px-2 font-mono text-subtle">
+          →
+        </span>
+        <span className="sr-only">应为</span>
+        <ins className="font-semibold text-[#a9cf92] no-underline">{correction.corrected}</ins>
+      </p>
+      {correction.explanation && (
+        <p className="mt-1 text-[14.5px] leading-relaxed text-muted">{correction.explanation}</p>
+      )}
+    </div>
   );
 }
 
@@ -284,6 +314,8 @@ function Empty({ onPick }: { onPick: (word: string) => void }) {
         粘贴句子、长文或其它语言的文字，会自动识别原文语言再翻译：
         <br />
         默认译成中文，原文是中文则译成英文；输入框右边可以改成别的语言。
+        <br />
+        英文写错的地方会标出来、讲清为什么，再列出重点词汇和近义词。
       </p>
       <div className="mt-5 flex flex-wrap justify-center gap-2">
         {EXAMPLES.map((word) => (
