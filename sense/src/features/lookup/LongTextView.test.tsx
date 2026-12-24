@@ -30,7 +30,7 @@ describe("阅读视图的段落：文字方向", () => {
 
 describe("译文和原文一样时的说明", () => {
   it("原文语言没把握：原文可能本来就是目标语言，或者是不用翻译的内容；想查词典改回「自动」", () => {
-    const html = renderToStaticMarkup(<EchoNotice target="英文" sourceKnown={false} />);
+    const html = renderToStaticMarkup(<EchoNotice target="英文" sourceKnown={false} auto={false} />);
     expect(html).toContain("译文和原文一样");
     expect(html).toContain("原文可能本来就是英文");
     expect(html).toContain("代码、专有名词");
@@ -38,14 +38,21 @@ describe("译文和原文一样时的说明", () => {
     expect(html).toContain('role="status"');
   });
 
+  it("目标语言本来就是「自动」：不叫人改回「自动」，改说可以换目标语言", () => {
+    const html = renderToStaticMarkup(<EchoNotice target="中文" sourceKnown={false} auto />);
+    expect(html).toContain("译文和原文一样");
+    expect(html).not.toContain("改回「自动」");
+    expect(html).toContain("想译成别的语言");
+  });
+
   it("不知道目标语言时（事件没到）也能说：不写成 undefined / null", () => {
-    const html = renderToStaticMarkup(<EchoNotice target={null} sourceKnown={false} />);
+    const html = renderToStaticMarkup(<EchoNotice target={null} sourceKnown={false} auto={false} />);
     expect(html).toContain("原文可能本来就是目标语言");
     expect(html).not.toMatch(/null|undefined/);
   });
 
   it("原文语言已经确认、和目标不同：不能说原文可能本来就是目标语言（标题上写着「原文 · 英文」），也不叫人去查词典", () => {
-    const html = renderToStaticMarkup(<EchoNotice target="中文" sourceKnown />);
+    const html = renderToStaticMarkup(<EchoNotice target="中文" sourceKnown auto={false} />);
     expect(html).toContain("译文和原文一样");
     expect(html).toContain("代码、专有名词");
     expect(html).not.toContain("本来就是");

@@ -90,7 +90,7 @@ pub struct TranslationPlan {
 /// 这段输入会怎么译：前端据此在"查词卡"和"普通翻译"之间分流。
 #[tauri::command]
 pub fn plan_translation(app: AppHandle, text: String) -> TranslationPlan {
-    let plan = lang::plan(&text, load_pref(&app));
+    let plan = lang::plan_typed(&text, load_pref(&app));
     TranslationPlan {
         languages: Languages::of(&plan),
         dictionary: plan.dictionary(),

@@ -106,6 +106,22 @@ describe("不许假装成功：没译成英文时，页面上看得见", () => {
   });
 });
 
+describe("「按整句翻译」：模型把一句话误当成词时，用户自己能改过来", () => {
+  const LINK = "按整句翻译";
+
+  it("三个字以上的中文输入、最终结果：有", () => {
+    expect(render({ status: "done", query: "会议取消", entry: makeEntry("cancel") })).toContain(LINK);
+  });
+
+  it("两个字的词、英文输入、还在加载、没译成英文的降级卡：没有", () => {
+    const { senses } = makeEntry("cancel");
+    expect(render({ status: "done", query: "充电", entry: makeEntry("recharge") })).not.toContain(LINK);
+    expect(render({ status: "done", query: "charge", entry: makeEntry("charge") })).not.toContain(LINK);
+    expect(render({ status: "streaming", query: "会议取消", partial: { word: "cancel", lang: "en", senses } })).not.toContain(LINK);
+    expect(render({ status: "done", query: "会议取消", entry: makeEntry("会议取消", "zh"), untranslated: true })).not.toContain(LINK);
+  });
+});
+
 describe("流式过程中画什么", () => {
   const senses = makeEntry("recharge").senses;
 

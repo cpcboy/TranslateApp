@@ -46,11 +46,7 @@ fn extract_json(raw: &str) -> Result<String, String> {
 
 async fn ask(app: &AppHandle, system: &str, user: &str, max_tokens: u32) -> Result<String, String> {
     let provider = provider_registry::active(app)?;
-    let key = if provider.requires_key {
-        secrets::get_key(&provider.id)?
-    } else {
-        None
-    };
+    let key = secrets::key_for(&provider)?;
     let reasoning = provider_registry::reasoning_fields(&provider.id);
     let body = openai_compat::build_body(
         &provider.model,

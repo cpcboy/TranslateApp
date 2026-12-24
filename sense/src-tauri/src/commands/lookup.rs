@@ -215,15 +215,14 @@ pub async fn lookup(
         outcome.finish_reason
     );
 
-    // 只缓存「结构完整」的输出：半截 JSON 进了库，下次查询会拿着坏数据反复失败。
-    if is_sentence_reply(&outcome.text) {
-        // 模型说这是一句话，不是词：前端会改走整句翻译。不缓存，偶尔判错的话下次再查还有机会判对；也不算「输出不完整」
-    } else if looks_complete(&outcome.text) {
+    let reply = classify(&outcome.text);
+    if reply == Reply::Entry {
         if let Err(err) = cache.put(&key, &word, &lang, &provider.model, &outcome.text) {
             // 缓存写失败不该让用户拿不到结果，只记日志。
             eprintln!("[sense] {err}");
         }
-    } else {
+    }
+    if reply == Reply::Broken {
         // 记下长度与结束原因：判断是「模型被中止」还是「解析丢了尾巴」。
         // 词和输出结尾是用户内容，只有 debug 构建才写进去；发布版只留这些不含内容的数字
         let line = incomplete_log_line(
@@ -300,9 +299,33 @@ fn looks_complete(raw: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// 模型认出输入是一句话、不是词时的答复（system-word-zh.txt 第零步）。前端按同一个写法认：translated.ts 的 `isSentenceReply`。
-fn is_sentence_reply(raw: &str) -> bool {
-    serde_json::from_str::<serde_json::Value>(raw).is_ok_and(|value| value["kind"] == "sentence")
+/// 模型这次的答复该怎么处置。
+#[derive(Debug, PartialEq, Eq)]
+enum Reply {
+    /// 模型说输入是一句话、不是词（system-word-zh.txt 第零步），前端会改走整句翻译（translated.ts 的 `isSentenceReply`）。
+    /// 不缓存，偶尔判错的话下次再查还有机会判对；也不算「输出不完整」，不进 lookup.log。
+    Sentence,
+    /// 结构完整的词条，进缓存。
+    Entry,
+    /// 半截或不合格式：不缓存（下次会拿着坏数据反复失败），记一行日志。
+    Broken,
+}
+
+fn classify(raw: &str) -> Reply {
+    // 和前端（stream.ts 的 `extractJson`）一样容忍 ```json 围栏和前后废话：取第一个 { 到最后一个 }
+    let is_sentence = raw
+        .find('{')
+        .zip(raw.rfind('}'))
+        .and_then(|(start, end)| raw.get(start..=end))
+        .and_then(|json| serde_json::from_str::<serde_json::Value>(json).ok())
+        .is_some_and(|value| value["kind"] == "sentence");
+    if is_sentence {
+        Reply::Sentence
+    } else if looks_complete(raw) {
+        Reply::Entry
+    } else {
+        Reply::Broken
+    }
 }
 
 /// 前端校验失败时调用：把这条缓存标成过期，避免下次又读到坏数据。
@@ -425,12 +448,28 @@ mod tests {
     }
 
     #[test]
-    fn a_sentence_verdict_is_neither_cached_nor_logged_as_broken() {
-        for raw in [r#"{"kind":"sentence"}"#, " {\"kind\": \"sentence\"}\n"] {
-            assert!(is_sentence_reply(raw), "{raw}");
+    fn only_a_complete_entry_is_cached_and_a_sentence_verdict_is_not_broken() {
+        let entry = |kind: &str| {
+            format!(
+                r#"{{{kind}"schema_version":1,"word":"a","lang":"en","pronunciation":{{}},"pos":[],"frequency":{{}},"senses":[{{"rank":1}}],"confusables":[],"notes":null}}"#
+            )
+        };
+        for raw in [
+            r#"{"kind":"sentence"}"#.to_string(),
+            " {\"kind\": \"sentence\"}\n".to_string(),
+            "```json\n{\"kind\":\"sentence\"}\n```".to_string(),
+            "判断结果：{\"kind\":\"sentence\"} 以上。".to_string(),
+            "[判断] {\"kind\":\"sentence\"} [完]".to_string(),
+            // 说了是整句又接着写词条：听判断的，不能把那张错卡存进缓存
+            entry(r#""kind":"sentence","#),
+        ] {
+            assert_eq!(classify(&raw), Reply::Sentence, "{raw}");
         }
-        for raw in ["", "{\"kind\":\"sent", r#"{"kind":"term"}"#, r#"{"sentence":true}"#, "[true]", "null"] {
-            assert!(!is_sentence_reply(raw), "{raw}");
+        for raw in [entry(""), entry(r#""kind":"term","#)] {
+            assert_eq!(classify(&raw), Reply::Entry, "{raw}");
+        }
+        for raw in ["", "{\"kind\":\"sent", r#"{"kind":"term"}"#, r#"{"sentence":true}"#, "[true]", "null", "} 反了 {"] {
+            assert_eq!(classify(raw), Reply::Broken, "{raw}");
         }
     }
 

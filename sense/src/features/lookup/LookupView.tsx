@@ -1,13 +1,13 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { useTarget } from "../../lib/languages";
+import { AUTO, useTarget } from "../../lib/languages";
 import { buildPreview } from "../../lib/schema";
 import { routeInput, useLookup } from "../../lib/store";
 import type { WordEntry } from "../../lib/schema";
 import { previewForDisplay, translatedFrom, untranslatedNotice } from "../../lib/translated";
 import { cn } from "../../lib/cn";
 import { ErrorState } from "./ErrorState";
-import { pickerEscHandler, pickTarget, submitInput } from "./inputFlow";
+import { draftAfterTranslate, pickerEscHandler, pickTarget, submitInput } from "./inputFlow";
 import { LongTextView } from "./LongTextView";
 import { SenseCard } from "./SenseCard";
 import { Skeleton } from "./Skeleton";
@@ -61,6 +61,11 @@ export function LookupView({ onOpenSettings }: { onOpenSettings: () => void }) {
     inputRef.current?.focus();
   }, []);
 
+  // 模型认出是整句、改走翻译时，原文也进了左栏：输入框同样腾出来，不然下一次粘贴会接在它后面
+  useEffect(() => {
+    if (longSource) setText((draft) => draftAfterTranslate(draft, longSource));
+  }, [longSource]);
+
   // 输入框跟着内容长高：粘贴长文时不能只露出一行
   useEffect(() => {
     const node = inputRef.current;
@@ -99,7 +104,7 @@ export function LookupView({ onOpenSettings }: { onOpenSettings: () => void }) {
     closePicker,
   };
   const submit = (raw: string = text) => submitInput(raw, inputActions);
-  // 重试不碰输入框：失败之后用户可能已经在里面打了新的内容，不能替他清掉
+  // 重试不碰输入框里的新草稿：失败之后用户可能已经在里面打了别的内容，不能替他清掉
   const retry = (value: string) => submitInput(value, { ...inputActions, clearInput: () => {} });
 
   const busy = status === "loading" || status === "streaming";
@@ -171,6 +176,7 @@ export function LookupView({ onOpenSettings }: { onOpenSettings: () => void }) {
             incomplete={longIncomplete}
             error={error ? error.message : null}
             languages={longLang}
+            autoTarget={pref === AUTO}
             onStop={() => void cancelLong()}
             onRetry={() => void runLong(longSource)}
             onBack={() => reset()}
@@ -188,6 +194,7 @@ export function LookupView({ onOpenSettings }: { onOpenSettings: () => void }) {
             preview={preview}
             warnings={warnings}
             untranslated={untranslated}
+            onTranslateWhole={() => void runLong(query)}
           />
         ) : busy ? (
           // 还没有能画的卡（正在连接、第一个义项还没到、中文输入的预览被挡住）：骨架屏。
@@ -227,15 +234,20 @@ export function ResultCard({
   preview,
   warnings,
   untranslated,
+  onTranslateWhole,
 }: {
   query: string;
   entry: WordEntry | null;
   preview: WordEntry | null;
   warnings: string[];
   untranslated: boolean;
+  onTranslateWhole?: () => void;
 }) {
   const card = entry ?? preview;
   if (!card) return null;
+  const from = translatedFrom(query, card);
+  // 三个字以上才可能是一句话；还在加载时不给，免得刚要出结果就被点掉
+  const maybeSentence = entry !== null && from !== null && [...from].length >= 3;
   return (
     <>
       {/* 中文输入没能译成英文：这张卡不是译好的结果，不能让人当成译好的，所以说在卡片上方 */}
@@ -250,7 +262,8 @@ export function ResultCard({
       <SenseCard
         entry={card}
         warnings={entry ? warnings : PREVIEW_WARNINGS}
-        from={translatedFrom(query, card)}
+        from={from}
+        onTranslateWhole={maybeSentence ? onTranslateWhole : undefined}
       />
     </>
   );

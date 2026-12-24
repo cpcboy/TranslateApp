@@ -998,6 +998,28 @@ pub fn plan(text: &str, pref: &str) -> Plan {
     Plan { source, target: resolve_target(source, pref) }
 }
 
+/// 输入框里打的短句：汉字里夹着英文名字的，按中文算。
+///
+/// `detect` 比的是字母数，「Photoshop 打不开了」（9 个字母对 4 个字）会算成英文、再译成中文，等于把原话还给用户。
+/// 截屏翻译也用 `detect`，整页混排按字母比是对的，所以不改它，只在这里另作判断：不超过 64 个字符、只有汉字和拉丁字母、
+/// 没有把握认定是英文，而且汉字至少 2 个、不少于英文单词数。「How do you say 你好吗」英文单词多，仍按英文。
+pub fn plan_typed(text: &str, pref: &str) -> Plan {
+    let plan = plan(text, pref);
+    if plan.source.confident || plan.source.lang.is_none_or(|lang| lang.code != "en") || text.chars().count() > 64 {
+        return plan;
+    }
+    let counts = Counts::of(text);
+    let words = text
+        .split(|ch: char| !ch.is_ascii_alphanumeric())
+        .filter(|word| word.chars().any(|ch| ch.is_ascii_alphabetic()))
+        .count();
+    if counts.han < 2 || counts.han < words || counts.letters() != counts.han + counts.latin {
+        return plan;
+    }
+    let source = Detected { lang: Some(known("zh")), confident: true, letters: true };
+    Plan { source, target: resolve_target(source, pref) }
+}
+
 /// 目标语言。偏好见模块说明的第 1、2 条。
 pub fn resolve_target(source: Detected, pref: &str) -> &'static Lang {
     let default = || {
@@ -1808,6 +1830,53 @@ mod tests {
         // 没有字母：沿用老办法（当英文输入），译成中文才走
         assert!(plan("12345", AUTO).dictionary());
         assert!(!plan("12345", "ja").dictionary());
+    }
+
+    #[test]
+    fn a_typed_chinese_sentence_with_an_english_name_is_chinese() {
+        let typed = |text: &str, pref: &str| plan_typed(text, pref).target.code;
+        for text in [
+            "Photoshop 打不开了",
+            "photoshop打不开了",
+            "你用过Photoshop吗",
+            "我在用ChatGPT",
+            "你有Instagram吗",
+            "Visual Studio Code 打不开了",
+            "MacBook没电",
+            "iPhone坏了",
+        ] {
+            assert_eq!(typed(text, AUTO), "en", "{text}");
+            assert_eq!(typed(text, "zh"), "en", "手选中文、原文就是中文：退回英文。{text}");
+            assert_eq!(typed(text, "ja"), "ja", "{text}");
+            assert!(plan_typed(text, AUTO).dictionary(), "短输入照旧先走查词卡那条路：{text}");
+        }
+        // 截屏翻译用的 plan 不变
+        assert_eq!(plan("Photoshop 打不开了", AUTO).target.code, "zh");
+    }
+
+    #[test]
+    fn typed_text_that_is_not_a_chinese_sentence_keeps_the_old_direction() {
+        let long = format!("{} 打不开了", "Photoshop ".repeat(7));
+        for text in [
+            "charge",
+            "take it for granted",
+            "How do you say 你好吗",
+            "请翻译下面这句话：“Where is the station?”",
+            "Rust 的所有权模型 the ownership model in Rust",
+            "This is an English sentence about 天气.",
+            "Bonjour",
+            "Привет",
+            "こんにちは",
+            "東京タワー",
+            "12345",
+            "这是一段中文",
+            long.as_str(),
+        ] {
+            for pref in [AUTO, "zh", "en", "ja"] {
+                assert_eq!(plan_typed(text, pref).target.code, plan(text, pref).target.code, "{text} / {pref}");
+                assert_eq!(plan_typed(text, pref).source, plan(text, pref).source, "{text} / {pref}");
+            }
+        }
     }
 
     #[test]

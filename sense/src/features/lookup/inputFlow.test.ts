@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import type { Route } from "../../lib/route";
-import { pickerEscHandler, pickTarget, submitInput, type EscEvent, type InputActions } from "./inputFlow";
+import { draftAfterTranslate, pickerEscHandler, pickTarget, submitInput, type EscEvent, type InputActions } from "./inputFlow";
 
 /** 一组假的动作，按调用顺序记在 calls 里 */
 function actions(route: Route | null | Promise<Route | null>) {
@@ -17,6 +17,16 @@ function actions(route: Route | null | Promise<Route | null>) {
   };
   return { calls, fake };
 }
+
+describe("draftAfterTranslate：阅读视图打开后输入框里留什么", () => {
+  it("还是刚提交的那句：清空；等的时候打了别的：留着", () => {
+    expect(draftAfterTranslate("老板不在", "老板不在")).toBe("");
+    expect(draftAfterTranslate(" 老板不在 \n", "老板不在")).toBe("");
+    expect(draftAfterTranslate("明天下午开会", "老板不在")).toBe("明天下午开会");
+    expect(draftAfterTranslate("老板不在，明天再说", "老板不在")).toBe("老板不在，明天再说");
+    expect(draftAfterTranslate("", "老板不在")).toBe("");
+  });
+});
 
 describe("submitInput：输入框的提交流程", () => {
   it("空输入、只有空白：什么也不做（不问路由，也不收选择器）", async () => {

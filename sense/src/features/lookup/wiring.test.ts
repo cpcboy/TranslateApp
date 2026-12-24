@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import appSource from "../../App.tsx?raw";
 import longTextViewSource from "./LongTextView.tsx?raw";
 import lookupViewSource from "./LookupView.tsx?raw";
+import senseCardSource from "./SenseCard.tsx?raw";
 import speakButtonSource from "./SpeakButton.tsx?raw";
 
 /**
@@ -66,6 +67,16 @@ describe("LookupView 的接线", () => {
     );
   });
 
+  it("模型认出是整句、改走翻译时也腾出输入框", () => {
+    expect(lookupView).toContain("if (longSource) setText((draft) => draftAfterTranslate(draft, longSource)); }, [longSource]);");
+  });
+
+  it("「按整句翻译」拿这次查的原文去翻译；提示知道目标语言是不是「自动」", () => {
+    expect(lookupView).toContain("onTranslateWhole={() => void runLong(query)}");
+    expect(lookupView).toContain("autoTarget={pref === AUTO}");
+    expect(longTextView).toContain("auto={autoTarget}");
+  });
+
   it("选择器按钮能开也能关", () => {
     expect(lookupView).toContain("setPickerOpen(!pickerOpen);");
   });
@@ -104,10 +115,16 @@ describe("朗读的接线", () => {
   it("内容换了或按钮没了就停；点喇叭不会连带展开义项", () => {
     expect(flat(speakButtonSource)).toContain("useEffect(() => () => stop(id), [stop, id, text]);");
     expect(flat(speakButtonSource)).toContain("event.stopPropagation();");
+    expect(flat(speakButtonSource)).toContain("toggle(id, text, lang);");
   });
 
   it("窗口藏起来就停", () => {
     expect(app).toContain("if (document.hidden) useSpeech.getState().stop();");
+    expect(app).toContain('document.addEventListener("visibilitychange", onHide);');
+  });
+
+  it("词条按文字本身选声：没译成的卡片上词是中文、lang 可能写着 en", () => {
+    expect(flat(senseCardSource)).toContain("<SpeakButton text={entry.word} lang={detectLang(entry.word)}");
   });
 });
 

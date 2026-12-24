@@ -114,7 +114,7 @@ pub async fn translate_text(
 
     // 目标语言 = 偏好 + 原文语言。在读钥匙串、发请求之前就告诉前端：
     // 不管后面成功还是失败，两栏的标题都标得出"日语 → 中文"
-    let plan = lang::plan(&source, load_pref(&app));
+    let plan = lang::plan_typed(&source, load_pref(&app));
     let languages = Languages::of(&plan);
     let _ = app.emit(
         "sense://longtext-lang",
@@ -125,11 +125,7 @@ pub async fn translate_text(
     );
 
     let provider = provider_registry::active(&app)?;
-    let key = if provider.requires_key {
-        secrets::get_key(&provider.id)?
-    } else {
-        None
-    };
+    let key = secrets::key_for(&provider)?;
 
     let system = system_prompt(plan.target);
 
@@ -203,7 +199,7 @@ mod tests {
     }
 
     fn target_of(source: &str, pref: &str) -> &'static str {
-        lang::plan(source, pref).target.code
+        lang::plan_typed(source, pref).target.code
     }
 
     #[test]

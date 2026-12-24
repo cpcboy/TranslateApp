@@ -33,6 +33,14 @@ export async function submitInput(raw: string, actions: InputActions): Promise<v
 }
 
 /**
+ * 阅读视图打开之后，输入框里该留什么：还是刚提交的那句就清空，已经打了别的就留着。
+ * `submitInput` 只清得到一开始就定了走翻译的；先查词、由模型认出是整句再改走翻译的（store.ts），要靠这里补上。
+ */
+export function draftAfterTranslate(draft: string, source: string): string {
+  return draft.trim() === source ? "" : draft;
+}
+
+/**
  * 选了一种语言之后：存成功才收起选择器、把焦点还给输入框（接着就是打字）；
  * 存失败了面板留着，原因写在里面——选择已经退回去了，不能悄悄退。
  */

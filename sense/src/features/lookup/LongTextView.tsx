@@ -61,6 +61,7 @@ export function LongTextView({
   incomplete,
   error,
   languages,
+  autoTarget,
   onStop,
   onRetry,
   onBack,
@@ -74,6 +75,8 @@ export function LongTextView({
   error: string | null;
   /** 原文语言与目标语言（Rust 翻译一开始就发来）；还没到为 null */
   languages: LanguagePair | null;
+  /** 目标语言现在就是「自动」：提示里不能再叫人改回「自动」 */
+  autoTarget: boolean;
   onStop: () => void;
   onRetry: () => void;
   onBack: () => void;
@@ -356,6 +359,7 @@ export function LongTextView({
           <EchoNotice
             target={languages?.target.name ?? null}
             sourceKnown={sourceLang !== null && sourceLang !== languages?.target.code}
+            auto={autoTarget}
           />
         )}
 
@@ -397,7 +401,16 @@ export function LongTextView({
 }
 
 /** 译文和原文一样时的说明（琥珀色，和别的"不是坏了、但你该知道"的提示同一个样式） */
-export function EchoNotice({ target, sourceKnown }: { target: string | null; sourceKnown: boolean }) {
+export function EchoNotice({
+  target,
+  sourceKnown,
+  auto,
+}: {
+  target: string | null;
+  sourceKnown: boolean;
+  /** 目标语言已经是「自动」 */
+  auto: boolean;
+}) {
   return (
     <p
       role="status"
@@ -406,7 +419,9 @@ export function EchoNotice({ target, sourceKnown }: { target: string | null; sou
       {sourceKnown
         ? // 原文的语言已经确认、和目标语言不同（标题上写着「原文 · 英文」）：不能再说原文可能本来就是目标语言
           "译文和原文一样：模型没有翻它。多半是代码、专有名词这类不用翻译的内容；也可以换一种目标语言再试。"
-        : `译文和原文一样：原文可能本来就是${target ?? "目标语言"}，或者是代码、专有名词这类不用翻译的内容。想查词典，请把输入框旁的目标语言改回「自动」。`}
+        : `译文和原文一样：原文可能本来就是${target ?? "目标语言"}，或者是代码、专有名词这类不用翻译的内容。${
+            auto ? "想译成别的语言，请在输入框旁改目标语言。" : "想查词典，请把输入框旁的目标语言改回「自动」。"
+          }`}
     </p>
   );
 }

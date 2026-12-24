@@ -1,5 +1,5 @@
 import { useMemo, useState } from "react";
-import type { Sense, WordEntry } from "../../lib/schema";
+import { detectLang, type Sense, type WordEntry } from "../../lib/schema";
 import { cn } from "../../lib/cn";
 import { posLabel, registerLabel, sceneLine, WARN_REGISTER } from "./labels";
 import { SpeakButton } from "./SpeakButton";
@@ -14,11 +14,14 @@ export function SenseCard({
   entry,
   warnings = [],
   from = null,
+  onTranslateWhole,
 }: {
   entry: WordEntry;
   warnings?: string[];
   /** 中文输入先译成英文时，用户输入的那个中文词；卡片是译出来的英文词的解析，标题上方说明来由 */
   from?: string | null;
+  /** 给了就在来由那一行放「按整句翻译」：模型把一句话误当成词时，用户能自己改过来（词条会缓存，再查也还是它） */
+  onTranslateWhole?: () => void;
 }) {
   const [expanded, setExpanded] = useState(false);
   const [openSense, setOpenSense] = useState<number | null>(null);
@@ -45,6 +48,15 @@ export function SenseCard({
               </span>
               <span className="sr-only">译成</span>
               <span>英文</span>
+              {onTranslateWhole && (
+                <button
+                  type="button"
+                  onClick={onTranslateWhole}
+                  className="ml-1 whitespace-nowrap rounded-md border border-line px-2 py-0.5 text-[12.5px] text-muted hover:border-line-strong hover:text-paper"
+                >
+                  按整句翻译
+                </button>
+              )}
             </p>
           )}
           <h1
@@ -58,7 +70,8 @@ export function SenseCard({
               {ipa || "—"}
               {posLine ? <span className="text-subtle"> · {posLine}</span> : null}
             </p>
-            <SpeakButton text={entry.word} lang={entry.lang} label={`朗读 ${entry.word}`} />
+            {/* 按文字本身选声：没译成的卡片上，词是中文、lang 却可能写着 en，英文嗓子念中文一声不出 */}
+            <SpeakButton text={entry.word} lang={detectLang(entry.word)} label={`朗读 ${entry.word}`} />
           </div>
         </div>
         <div className="shrink-0 pt-1 text-right">
@@ -139,7 +152,15 @@ export function SenseCard({
   );
 }
 
-function SenseRow({
+/**
+ * 点义项行算不算「展开 / 收起」。在例句上拖选文字，松手也会冒出一次 click，那次不算；
+ * 标题按钮里的字拖不出选区，点它永远算（WebKit 里点按钮不会清掉别处的选区，不能只看有没有选中）。
+ */
+export function isRowClick(target: Element, selection: Selection | null): boolean {
+  return target.closest("button") !== null || !selection || selection.isCollapsed;
+}
+
+export function SenseRow({
   sense,
   lang,
   index,
@@ -171,7 +192,12 @@ function SenseRow({
       />
 
       {/* 整块点一下都是展开 / 收起，但朗读按钮不能套在按钮里：真按钮只留标题这一行（键盘走它），点击冒泡到外层处理 */}
-      <div onClick={onToggle} className="cursor-default select-none">
+      <div
+        onClick={(event) => {
+          if (isRowClick(event.target as Element, window.getSelection())) onToggle();
+        }}
+        className="cursor-default"
+      >
         <button type="button" aria-expanded={open} className="flex w-full items-baseline gap-3 text-left">
           <span className="font-mono text-[14px] text-subtle">{String(index + 1).padStart(2, "0")}</span>
           <span className="text-[21px] font-semibold leading-[1.4] text-paper">{sense.gloss_zh}</span>
@@ -194,7 +220,12 @@ function SenseRow({
             {/* 拉丁斜体只给英文例句：中文没有斜体字面，合成斜体会把字糊掉 */}
             <p className="mt-2.5 text-[17px] leading-[1.55] text-[#e6e1d8]">
               <span className={cn(lang === "en" && "ex-en")}>{example.text}</span>{" "}
-              <SpeakButton text={example.text} lang={lang} label="朗读例句" className="mr-2 align-middle" />
+              <SpeakButton
+                text={example.text}
+                lang={detectLang(example.text)}
+                label="朗读例句"
+                className="mr-2 align-middle"
+              />
             </p>
             <p className="mt-2 flex flex-wrap items-center gap-2.5 text-[16px] leading-[1.6] text-muted">
               <span>{example.translation}</span>
