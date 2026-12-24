@@ -3,7 +3,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 const ipc = vi.hoisted(() => ({ studyNotes: vi.fn() }));
 vi.mock("./ipc", () => ({ api: ipc }));
 
-import { fetchStudyNotes, parseStudyNotes, type StudyNotes } from "./studyNotes";
+import { combine, fetchStudyNotes, parseStudyNotes, type StudyNotes } from "./studyNotes";
 
 const TEXT = "He go to school yesterday and discuss about the plan.";
 const issue = (over: Record<string, unknown> = {}) => ({
@@ -41,7 +41,7 @@ describe("学习笔记的校验", () => {
   });
 
   it("模型说不是英文：什么都没有，也不算出错", () => {
-    expect(parse('{"english":false}')).toEqual({ english: false, issues: [], vocab: [], dropped: 0, droppedIssues: 0, capped: false, truncated: false });
+    expect(parse('{"english":false}')).toEqual({ english: false, disputed: false, issues: [], vocab: [], dropped: 0, droppedIssues: 0, capped: false, truncated: false });
   });
 
   it("不是 JSON、缺字段：不合格，交给重试", () => {
@@ -73,27 +73,74 @@ describe("学习笔记的校验", () => {
     expect(notes.dropped).toBe(0);
   });
 
-  it("同一个错在几段里各报一次：原文有几处就留几条（后面几段才标得上），多出来的才算重复", () => {
-    const text = "On Monday he go to the office.\n\nOn Friday he go to the gym.";
-    const again = issue({ fragment: "he go", replacement: "he goes" });
-    expect(parse(reply({ issues: [again, again, again] }), text).issues).toHaveLength(2);
+  it("同样的写法报了几次：只列一条、写明次数。留几条的话，波浪线会标到后面对的那句上", () => {
+    const text = "Yesterday I go to the bank.\n\nEvery day I go to the gym.";
+    const again = issue({ fragment: "I go", replacement: "I went" });
+    const notes = parse(reply({ issues: [again, again] }), text);
+    expect(notes.issues).toEqual([{ ...again, times: 2 }]);
+    expect(notes.dropped).toBe(0);
+    expect(parse(reply()).issues[0]).not.toHaveProperty("times");
   });
 
-  it("列满 20 处：标出来，后面可能还有；不满就不标", () => {
+  it("模型列满 20 条：后面可能还有，哪怕其中有略过的、改了等于没改的、报重的；不满 20 条就不标", () => {
     const words = Array.from({ length: 27 }, (_, index) => `wrong${index}x`);
+    const text = words.join(" ");
     const many = words.map((fragment) => issue({ fragment }));
-    const full = parse(reply({ issues: many }), words.join(" "));
-    expect(full.issues).toHaveLength(20);
-    expect(full.capped).toBe(true);
-    expect(parse(reply({ issues: many.slice(0, 19) }), words.join(" ")).capped).toBe(false);
+    const twenty = (last: object) => parse(reply({ issues: [...many.slice(0, 19), last] }), text);
+    expect(parse(reply({ issues: many }), text).issues).toHaveLength(20);
+    expect(parse(reply({ issues: many }), text).capped).toBe(true);
+    for (const last of [many[19], issue({ fragment: "nowhere" }), issue({ fragment: "wrong20x", replacement: "wrong20x" }), many[0]]) {
+      expect(twenty(last).capped).toBe(true);
+    }
+    expect(parse(reply({ issues: many.slice(0, 19) }), text).capped).toBe(false);
+    // 不挑错的请求，模型多嘴给了 20 条也不算
+    expect(parse(reply({ issues: many }), text, false).capped).toBe(false);
   });
 
-  it("模型正常写完了、只是末尾少个括号：内容是全的，不算没写完", () => {
-    const slip = reply({ issues: [] }).replace(/\}\]\}$/, "]}"); // 最后一个词少一个 }
-    const parsed = parseStudyNotes(slip, { text: TEXT, check: true }, true);
-    expect(parsed.ok && parsed.notes).toMatchObject({ issues: [], truncated: false, vocab: [{ term: "discuss" }] });
-    const cut = parseStudyNotes(slip, { text: TEXT, check: true }, false);
-    expect(cut.ok && cut.notes.truncated).toBe(true);
+  describe("模型说正常写完了，JSON 却要修才读得出来", () => {
+    const full = { english: true, issues: [issue()], vocab: [word(), word({ term: "plan", synonyms: ["proposal", "scheme"] })] };
+    const finished = (raw: string) => {
+      const parsed = parseStudyNotes(raw, { text: TEXT, check: true }, true);
+      if (!parsed.ok) throw new Error(parsed.reason);
+      return parsed.notes;
+    };
+    const whole = finished(JSON.stringify(full));
+
+    it("只是末尾的括号写漏、写多：一个字都不少，算写完了", () => {
+      const raw = JSON.stringify(full); // …"scheme"]}]}
+      const body = raw.slice(0, -4);
+      for (const tail of ["]}]", "]}", "]", "", "]]}", "}]}", "]}]}}", "]}]]}", "]}]}\n```"]) {
+        expect(finished(body + tail), JSON.stringify(tail)).toEqual(whole);
+      }
+    });
+
+    it("短句没有值得记的词、又漏了最后一个括号：找出来的错还在，不用再问", () => {
+      const notes = finished('{"english":true,"issues":[' + JSON.stringify(issue()) + '],"vocab":[]');
+      expect(notes).toMatchObject({ issues: [issue()], vocab: [], truncated: false });
+      expect(finished('{"english":true,"vocab":[],"issues":[' + JSON.stringify(issue()) + "]")).toMatchObject({ issues: [issue()] });
+    });
+
+    it("漏的不只是括号：标上没写完，不当成全的；缺了整个字段也有多少给多少", () => {
+      const raw = JSON.stringify(full);
+      for (const cut of [raw.indexOf('"plan"') + 3, raw.indexOf('"scheme"') + 4, raw.indexOf(',"vocab"') + 9, raw.indexOf('"vocab":[') + 9]) {
+        const notes = finished(raw.slice(0, cut));
+        expect(notes.truncated, raw.slice(cut - 12, cut)).toBe(true);
+        expect(notes.issues).toHaveLength(1);
+      }
+      expect(finished('{"english":true,"issues":[' + JSON.stringify(issue()) + "]")).toMatchObject({ truncated: true, issues: [issue()] });
+    });
+
+    it("没写完的回复不套用：断在哪都标没写完", () => {
+      const parsed = parseStudyNotes(JSON.stringify(full).slice(0, -4), { text: TEXT, check: true }, false);
+      expect(parsed.ok && parsed.notes.truncated).toBe(true);
+    });
+  });
+
+  it("模型说不是英文：Rust 确认是英文的标上有争议；只要词汇的（自己译出来的英文）算答错，交给重试", () => {
+    const no = '{"english":false}';
+    expect(parseStudyNotes(no, { text: TEXT, check: true })).toMatchObject({ ok: true, notes: { english: false, disputed: false } });
+    expect(parseStudyNotes(no, { text: TEXT, check: true, confirmed: true })).toMatchObject({ ok: true, notes: { disputed: true } });
+    expect(parseStudyNotes(no, { text: TEXT, check: false }).ok).toBe(false);
   });
 
   it("整段该删：replacement 是空字符串，保留", () => {
@@ -184,8 +231,31 @@ describe("取学习笔记：重试与降级", () => {
     }
   });
 
+  it("两次各取所长：错误用找得出错的那次，词汇哪次有用哪次", async () => {
+    const noWords = reply({ issues: [issue({ fragment: "She goed" })], vocab: [] });
+    const clean = reply({ issues: [], vocab: [word(), word({ term: "plan" })] });
+    ipc.studyNotes.mockResolvedValueOnce(sent(noWords)).mockResolvedValueOnce(sent(clean));
+    const merged = await fetchStudyNotes(request);
+    expect(merged.vocab.map((item) => item.term)).toEqual(["discuss", "plan"]);
+    expect(merged).toMatchObject({ issues: [], droppedIssues: 1 }); // 仍然不能说「没有错误」
+
+    ipc.studyNotes.mockReset().mockResolvedValueOnce(sent(lost)).mockResolvedValueOnce(sent(reply({ vocab: [] })));
+    expect(await fetchStudyNotes(request)).toMatchObject({ issues: [issue()], vocab: [word()], dropped: 0 });
+  });
+
+  it("combine：前一份没说过有错，就用后一份的结论", () => {
+    const cut = { ...parse(reply({ issues: [] })), truncated: true };
+    expect(combine(cut, parse(reply({ issues: [] })))).toMatchObject({ issues: [], truncated: false });
+  });
+
+  it("只要词汇、模型却说不是英文：重试一次，还这么说就报错，不悄悄收起来", async () => {
+    ipc.studyNotes.mockResolvedValue(sent('{"english":false}'));
+    await expect(fetchStudyNotes({ text: "Mapo tofu.", check: false })).rejects.toThrow("不是英文");
+    expect(ipc.studyNotes).toHaveBeenCalledTimes(2);
+  });
+
   it("有没有写完听模型服务的：stop、或只有 [DONE] 算写完；撞上限、连接提前断了不算", async () => {
-    const slip = reply({ issues: [] }).replace(/\}\]\}$/, "]}");
+    const slip = reply({ issues: [] }).replace(/\}\]\}$/, "]}"); // 最后一个词少一个 }
     for (const [over, truncated] of [
       [{}, false],
       [{ finish_reason: null }, false],

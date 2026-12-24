@@ -35,7 +35,9 @@ export function createScrollSync(now: () => number = () => performance.now()) {
   /**
    * `from` 现在的位置，对应 `to` 的哪里。平时按整篇的比例；
    * 栏高变过（学习笔记展开、收起）时比例跟着变，再按整篇算，滚 2px 对方也会跳一大截，
-   * 所以改以变化那一刻的两个位置为准：往上、往下各按剩下的距离折算，两头仍然同时到。
+   * 所以改以变化那一刻的两个位置为准：往上、往下各按剩下的距离折算。
+   * 那一刻要是有一栏正停在头上（被浏览器夹住、或者短得不用滚），两个位置就对不上，折算出来两头到不齐；
+   * 所以一滚到头就把对方也带到头，对应关系作废，回到整篇的比例。
    */
   function counterpart(from: ScrollBox, to: ScrollBox): number {
     const fromMax = Math.max(0, from.scrollHeight - from.clientHeight);
@@ -45,6 +47,10 @@ export function createScrollSync(now: () => number = () => performance.now()) {
     if (!a || !b || a.height !== from.scrollHeight || b.height !== to.scrollHeight) {
       anchor = null;
       return (from.scrollTop / Math.max(1, fromMax)) * toMax;
+    }
+    if (from.scrollTop <= 0 || from.scrollTop >= fromMax - 1) {
+      anchor = null;
+      return from.scrollTop <= 0 ? 0 : toMax;
     }
     const fromTop = Math.min(a.top, fromMax);
     const toTop = Math.min(b.top, toMax);

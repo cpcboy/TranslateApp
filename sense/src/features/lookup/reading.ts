@@ -60,19 +60,31 @@ export function splitMarked(text: string, issues: StudyIssue[], used: Set<number
 /** 英文单词数：don't、well-known 各算一个 */
 const englishWords = (text: string) => text.match(/[A-Za-z]+(?:['’-][A-Za-z]+)*/g)?.length ?? 0;
 
-const WORD_TOKEN = /^[("'“‘«¿¡]*(\p{L}+(?:['’-]\p{L}+)*)[.,!?;:…"'”’»)]*$/u;
+const EMOJI = /[\p{Extended_Pictographic}\p{Emoji_Modifier}\u200d\ufe0f]/gu;
+/** 逗号、叹号后面没空格就接着写：`Sorry,I am late.` */
+const GLUED = /(\p{L}[,!?])(?=\p{L})/gu;
+/** 中文输入法打出来的标点也断开：`letter。` */
+const BREAK = /[\s，。！？；：、～…—]+/;
+/** 一个词：可以带数字（5km、1990s），撇号打成 ’ ‘ ` ´ 的都认 */
+const WORD_TOKEN = /^[("'“‘«¿¡]*((?:\d+[.:,])*[\p{L}\d]+(?:['’‘`´-][\p{L}\d]+)*)[.,!?;:…"'”’»)~]*$/u;
 
 /**
- * 像不像一段话：按空白切开，八成以上是单词才算，挡掉网址、代码、日志。
- * 纯数字不计；有小写字母的文字里，3 个字母以上的全大写（SELECT、ERESOLVE）不当单词。
+ * 像不像一段话：切成一个个词，八成以上是单词才算。多数网址、代码、日志过不了；
+ * 全由普通单词组成的（`npm install foo`）和写错的短句长得一样，分不出来，会放过去。
+ * 只有数字、表情、标点的不计。有小写字母的文字里，全大写的词最多认两个 3–4 个字母的缩写（USA、PPT），
+ * 再多、再长的（SELECT、ERESOLVE）不当单词。
  */
 export function looksLikeProse(text: string): boolean {
-  const tokens = text.split(/\s+/).filter((token) => token && !/^[\d.,:%$¥€£-]+$/.test(token));
+  const tokens = text
+    .replace(EMOJI, " ")
+    .replace(GLUED, "$1 ")
+    .split(BREAK)
+    .filter((token) => /\p{L}|[{}<>=|\\*]/u.test(token));
   const mixedCase = /\p{Ll}/u.test(text);
-  const words = tokens.filter((token) => {
-    const word = WORD_TOKEN.exec(token)?.[1];
-    return word !== undefined && !(mixedCase && word.length >= 3 && word === word.toUpperCase());
-  });
+  const isCaps = (word: string) => mixedCase && /^\p{Lu}{3,}$/u.test(word);
+  const shapes = tokens.flatMap((token) => WORD_TOKEN.exec(token)?.[1] ?? []);
+  const fewCaps = shapes.filter(isCaps).length <= 2;
+  const words = shapes.filter((word) => !isCaps(word) || (fewCaps && word.length <= 4));
   return words.length >= 2 && words.length >= tokens.length * 0.8;
 }
 
@@ -90,7 +102,7 @@ const UNSURE_MAX_CHARS = 400;
  *   「I recieve your letter.」「He suggested me to go.」都是没把握，只认确认的就恰好漏掉最该挑错的。
  *   其中混进来的法语、德语短句由模型自己认（提示词第一步：不是英文只回 `{"english":false}`），不会被硬套英语语法；
  *   目标是英文时把译文一起带上，模型说不是英文就改从译文里挑词。
- *   没把握的只照顾短句：网址、代码、日志、认不出语种的长文不拿去问。
+ *   没把握的只照顾像一段话的短文字（looksLikeProse）：多数网址、代码、日志，和认不出语种的长文，不拿去问。
  * - 原文是别的语言、译成了英文：拿译文去，只要重点词汇（模型自己写的英文，不挑错）。
  * - 两端都不是英文：没有笔记。
  */
@@ -109,7 +121,7 @@ export function studyRequest(state: {
     const cjk = (source.match(/[一-鿿]/g) ?? []).length;
     // 只有一个词没有语法可言；中文为主的原文不查
     const passage = englishWords(source) >= 2 && cjk * 2 < latin;
-    if (languages.source_confident) return passage ? { text: source, check: true } : null;
+    if (languages.source_confident) return passage ? { text: source, check: true, confirmed: true } : null;
     const translation = languages.target.code === "en" && looksLikeProse(text) ? text : undefined;
     if (passage && source.length <= UNSURE_MAX_CHARS && looksLikeProse(source)) {
       return { text: source, check: true, translation };

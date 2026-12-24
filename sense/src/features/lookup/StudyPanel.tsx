@@ -6,6 +6,7 @@ import type { StudyState } from "./useStudyNotes";
 export function studySummary(study: StudyState, check: boolean): string {
   if (study.status === "loading") return check ? "正在检查写法、挑重点词…" : "正在挑重点词…";
   if (study.status === "error") return "没有生成";
+  if (!study.notes.english) return study.again === "loading" ? "正在重新检查…" : "没有检查";
   const { issues, vocab } = study.notes;
   const parts: string[] = [];
   if (issues.length > 0) parts.push(`${study.notes.capped ? "至少 " : ""}${issues.length} 处要改`);
@@ -14,6 +15,8 @@ export function studySummary(study: StudyState, check: boolean): string {
   // 收起时下面的说明看不见，降级在这里也要说
   if (study.notes.dropped > 0) parts.push(`略过 ${study.notes.dropped} 条`);
   if (study.notes.truncated) parts.push("没写完");
+  if (study.again === "loading") parts.push("正在重新检查…");
+  else if (study.again) parts.push("重新检查没成，留着原来的");
   return parts.join(" · ") || "没有要记的词";
 }
 
@@ -22,7 +25,7 @@ const isClean = (notes: StudyNotes) => notes.issues.length === 0 && notes.droppe
 
 /**
  * 学习笔记：写错的地方（改法 + 为什么）、重点词汇（词义 + 近义词）。
- * 放在两栏下面、自己滚，不插进正文：正文的滚动位置和两栏同步都不受它影响。
+ * 放在两栏下面、自己滚，不插进正文。它展开、收起会改变两栏的高度，由 LongTextView 用 scrollSync.hold 接住。
  */
 export function StudyPanel({
   study,
@@ -49,14 +52,17 @@ export function StudyPanel({
           <span className="text-[13px] text-muted">{studySummary(study, check)}</span>
         </div>
         {done && (
-          <button
-            type="button"
-            aria-expanded={open}
-            onClick={onToggle}
-            className="whitespace-nowrap rounded-md border border-line px-2.5 py-1 text-[12.5px] text-muted hover:border-line-strong hover:text-paper"
-          >
-            {open ? "收起" : "展开"}
-          </button>
+          <div className="flex items-center gap-2">
+            {/* 全的也给：「没发现错误」可能是模型看漏了 */}
+            <button type="button" onClick={onRetry} disabled={study.again === "loading"} className={BUTTON}>
+              重试
+            </button>
+            {study.notes.english && (
+              <button type="button" aria-expanded={open} onClick={onToggle} className={BUTTON}>
+                {open ? "收起" : "展开"}
+              </button>
+            )}
+          </div>
         )}
       </header>
 
@@ -75,18 +81,27 @@ export function StudyPanel({
         </div>
       )}
 
-      {done && open && (
+      {done && !study.notes.english && (
+        <p className="min-h-0 overflow-y-auto border-t border-line px-4 py-3 text-[13.5px] leading-relaxed text-[#f0b45e]">
+          模型认为这段不是英文，没有检查写法。
+        </p>
+      )}
+
+      {done && study.notes.english && open && (
         <div className="@container min-h-0 overflow-y-auto border-t border-line px-4 py-3">
           <div className={check ? "grid gap-x-7 gap-y-4 @xl:grid-cols-2" : ""}>
             {check && <Issues notes={study.notes} />}
             <Words notes={study.notes} wide={!check} />
           </div>
-          <Caveat notes={study.notes} onRetry={onRetry} />
+          <Caveat notes={study.notes} again={study.again} />
         </div>
       )}
     </section>
   );
 }
+
+const BUTTON =
+  "whitespace-nowrap rounded-md border border-line px-2.5 py-1 text-[12.5px] text-muted hover:border-line-strong hover:text-paper disabled:opacity-50";
 
 function Issues({ notes }: { notes: StudyNotes }) {
   return (
@@ -126,7 +141,10 @@ function Issue({ issue }: { issue: StudyIssue }) {
           {issueLabel(issue.category)}
         </span>
       </p>
-      <p className="mt-1 text-[13.5px] leading-relaxed text-muted">{issue.explanation}</p>
+      <p className="mt-1 text-[13.5px] leading-relaxed text-muted">
+        {issue.explanation}
+        {issue.times && `（同样的写法报了 ${issue.times} 次，原文里只标出第一处）`}
+      </p>
     </li>
   );
 }
@@ -165,25 +183,13 @@ function Words({ notes, wide }: { notes: StudyNotes; wide: boolean }) {
   );
 }
 
-/** 降级要明说；不全的可以再要一次，列满上限的再要也一样，不给按钮 */
-function Caveat({ notes, onRetry }: { notes: StudyNotes; onRetry: () => void }) {
+/** 降级要明说 */
+function Caveat({ notes, again }: { notes: StudyNotes; again?: "loading" | { message: string } }) {
   const parts: string[] = [];
+  if (again && again !== "loading") parts.push(`重新检查没成：${again.message}，上面是原来的笔记`);
   if (notes.capped) parts.push(`最多列 ${MAX_ISSUES} 处，后面可能还有没列出来的错误`);
   if (notes.dropped > 0) parts.push(`有 ${notes.dropped} 条格式不对或在原文里找不到，已略过`);
   if (notes.truncated) parts.push("模型没有写完，内容可能不全");
   if (parts.length === 0) return null;
-  return (
-    <p className="mt-3 text-[13px] leading-relaxed text-[#f0b45e]">
-      {parts.join("；")}。
-      {(notes.dropped > 0 || notes.truncated) && (
-        <button
-          type="button"
-          onClick={onRetry}
-          className="ml-2 rounded-md border border-line-strong px-2.5 py-0.5 text-[12.5px] text-paper hover:bg-[rgba(248,246,241,0.06)]"
-        >
-          重试
-        </button>
-      )}
-    </p>
-  );
+  return <p className="mt-3 text-[13px] leading-relaxed text-[#f0b45e]">{parts.join("；")}。</p>;
 }

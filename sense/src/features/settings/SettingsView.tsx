@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api, type HotkeyView, type ProviderView } from "../../lib/ipc";
+import { forgetStudyNotes } from "../lookup/useStudyNotes";
 import { UpdateCard } from "../update/UpdateCard";
 import type { UpdateController } from "../update/useUpdate";
 import { isUnsavedForm } from "./form";
@@ -222,6 +223,8 @@ export function SettingsView({ onBack, update }: { onBack: () => void; update: U
             onClick={() =>
               guard("save", async () => {
                 await api.saveProvider(selected.id, baseUrl, model);
+                // 正在用的换了地址或模型：旧模型的学习笔记不作数。没换就留着，免得来一趟设置就重新花钱
+                if (selected.active && (baseUrl !== selected.base_url || model !== selected.model)) forgetStudyNotes();
                 await refresh();
                 setNotice({ ok: true, text: "配置已保存" });
               })
@@ -262,6 +265,7 @@ export function SettingsView({ onBack, update }: { onBack: () => void; update: U
               onClick={() =>
                 guard("active", async () => {
                   await api.setActiveProvider(selected.id);
+                  forgetStudyNotes();
                   await refresh();
                   setNotice({ ok: true, text: `已切换到 ${selected.label}` });
                 })

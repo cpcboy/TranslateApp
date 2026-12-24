@@ -103,8 +103,8 @@ export function LongTextView({
   // 学习笔记放在译文之后（先出译文，笔记后到）：要不要、拿哪一段去要，规则见 studyRequest
   const request = studyRequest({ busy, text, source, error, incomplete, languages });
   const { study: found, check: studyChecks, retry: retryStudy } = useStudyNotes(request, source, busy);
-  // 模型说这段不是英文：当没有这回事
-  const study = found?.status === "done" && !found.notes.english ? null : found;
+  // 模型说这段不是英文：当没有这回事。Rust 确认是英文的除外，那得说一声没检查
+  const study = found?.status === "done" && !found.notes.english && !found.notes.disputed ? null : found;
   const issues = study?.status === "done" ? study.notes.issues : NO_ISSUES;
   // 短的直接展开，长文先收成一行；用户点过之后听他的，换了一篇再按长短来
   const [toggled, setToggled] = useState<{ source: string; open: boolean } | null>(null);

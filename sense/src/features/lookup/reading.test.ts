@@ -70,8 +70,8 @@ describe("学习笔记什么时候要、拿哪一段去要", () => {
   };
 
   it("原文是英文：拿原文去，要挑错；短句也要（以前不满 40 个字母就不查）", () => {
-    expect(studyRequest(base)).toEqual({ text: base.source, check: true });
-    expect(studyRequest({ ...base, source: "He go" })).toEqual({ text: "He go", check: true });
+    expect(studyRequest(base)).toEqual({ text: base.source, check: true, confirmed: true });
+    expect(studyRequest({ ...base, source: "He go" })).toEqual({ text: "He go", check: true, confirmed: true });
   });
 
   it("英文没把握也要：写错的短句大多认不准，只认确认的就恰好漏掉最该挑错的", () => {
@@ -109,7 +109,7 @@ describe("学习笔记什么时候要、拿哪一段去要", () => {
       check: false,
     });
     // 确认是英文的不受这条限制
-    expect(studyRequest({ ...base, source: junk.JS })).toEqual({ text: junk.JS, check: true });
+    expect(studyRequest({ ...base, source: junk.JS })).toEqual({ text: junk.JS, check: true, confirmed: true });
   });
 
   it("写错的短句都还在（Rust 对它们没把握的那些）", () => {
@@ -121,6 +121,28 @@ describe("学习笔记什么时候要、拿哪一段去要", () => {
       "I buyed 3 apple and 2 book.",
       "My e-mail is broke, please help me!",
       "“Thanks god,” he say.",
+      // 中文输入法、手机上打出来的样子
+      "I recieve your letter。",
+      "Today weather nice！",
+      "I am agree，but he not.",
+      "Sorry,I am late yesterday.",
+      "Today,I buy a book.",
+      "He go home 😂",
+      "He go home😂",
+      "I eated it 👍🏽",
+      "I am agree :)",
+      "I don`t konw.",
+      "I don‘t konw.",
+      "I run 5km today.",
+      "I born in 1990s.",
+      "Meet me 10am tomorow.",
+      "Today weather nice !",
+      // 带缩写的
+      "He live in USA.",
+      "My PPT is broke.",
+      "He work in IBM.",
+      "He is CEO of IBM.",
+      "Please reply me ASAP.",
     ]) {
       expect(studyRequest({ ...base, source, languages: pair("en", "zh", false) }), source).toEqual({ text: source, check: true });
     }

@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 // 用 Vite 的 ?raw 读源码：不引入 DOM 测试库，也不装依赖
 import appSource from "../../App.tsx?raw";
 import longTextViewSource from "./LongTextView.tsx?raw";
+import settingsViewSource from "../settings/SettingsView.tsx?raw";
 import lookupViewSource from "./LookupView.tsx?raw";
 import senseCardSource from "./SenseCard.tsx?raw";
 import speakButtonSource from "./SpeakButton.tsx?raw";
@@ -100,7 +101,7 @@ describe("LongTextView 的接线", () => {
   it("学习笔记：要不要由 studyRequest 按 Rust 认的语言定；模型说不是英文就当没有；波浪线用同一份结果", () => {
     expect(longTextView).toContain("const request = studyRequest({ busy, text, source, error, incomplete, languages });");
     expect(longTextView).toContain("useStudyNotes(request, source, busy)");
-    expect(longTextView).toContain('found?.status === "done" && !found.notes.english ? null : found');
+    expect(longTextView).toContain('found?.status === "done" && !found.notes.english && !found.notes.disputed ? null : found');
     expect(longTextView).toContain('study?.status === "done" ? study.notes.issues : NO_ISSUES');
     expect(longTextView).toContain("check={studyChecks}");
     // 展开还是收起只对这一篇有效：上一篇长文收起过，不能让下一段短句的错误也藏着
@@ -125,6 +126,16 @@ describe("LongTextView 的接线", () => {
 
   it("译文和原文一样的说明知道原文语言是否已确认（确认了就不说「原文可能本来就是目标语言」）", () => {
     expect(longTextView).toContain("sourceKnown={sourceLang !== null && sourceLang !== languages?.target.code}");
+  });
+});
+
+describe("设置页换了模型，学习笔记作废", () => {
+  const settings = flat(settingsViewSource);
+
+  it("切换服务：作废；保存配置：只有正在用的、地址或模型真的变了才作废，来一趟设置不重新花钱", () => {
+    expect(settings).toContain("await api.setActiveProvider(selected.id); forgetStudyNotes();");
+    expect(settings).toContain("if (selected.active && (baseUrl !== selected.base_url || model !== selected.model)) forgetStudyNotes();");
+    expect(settings.match(/forgetStudyNotes\(\)/g)).toHaveLength(2);
   });
 });
 

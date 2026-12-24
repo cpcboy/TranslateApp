@@ -172,6 +172,9 @@ mod tests {
         assert!(system.contains(r#"只输出 {"english":false}"#), "不是英文时要能说出来，不许硬挑错");
         assert!(system.contains("check 为 false 时，issues 一律是 []"), "模型自己的译文不挑错");
         assert!(system.contains("逐字连续"), "fragment 要能在原文里原样搜到");
+        for kind in ["名词单复数", "代词", "动词形式", "缺词"] {
+            assert!(system.matches(kind).count() >= 2, "{kind}：既要算错误，也要说清归到 other");
+        }
         assert!(system.contains("只能出现一次"), "前面有同样的字、又是对的，波浪线就会标到对的那句上");
         assert!(system.contains("误报比漏报更糟"));
         assert!(system.contains("synonyms 给 1–3 个"), "重点词汇要带近义词");

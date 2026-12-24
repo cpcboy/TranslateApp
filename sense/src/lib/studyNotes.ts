@@ -12,6 +12,8 @@ import { parseFinal } from "./stream";
 export type StudyRequest = {
   text: string;
   check: boolean;
+  /** Rust 确认是英文：模型要是说不是，得告诉用户没检查，不能悄悄收起来 */
+  confirmed?: boolean;
   /** 原文没把握是英文、目标又是英文时带上译文：模型说原文不是英文，就改从这段英文译文里挑词 */
   translation?: string;
 };
@@ -30,15 +32,18 @@ const vocabSchema = z.object({
   synonyms: z.array(z.unknown()).catch([]),
 });
 
-export type StudyIssue = z.infer<typeof issueSchema>;
+/** `times`：同一个写法、同一个改法报了不止一次时的次数（只列一条，见 parseStudyNotes） */
+export type StudyIssue = z.infer<typeof issueSchema> & { times?: number };
 export type StudyWord = { term: string; pos: string; meaning: string; synonyms: string[] };
 
 export type StudyNotes = {
-  /** 模型认定这段不是英文（Rust 没把握、按英文处理的那些）：什么也不展示 */
+  /** 模型认定这段不是英文：Rust 没把握、按英文处理的那些，什么也不展示 */
   english: boolean;
+  /** 模型说不是英文、Rust 却确认是：界面要说一声没检查 */
+  disputed: boolean;
   issues: StudyIssue[];
   vocab: StudyWord[];
-  /** 格式不对、或者片段在原文里找不到而略过的条数：有略过的就不能说「没发现错误」 */
+  /** 格式不对、或者片段在原文里找不到而略过的条数，错误和重点词都算 */
   dropped: number;
   /** 其中丢的是「错误」的条数。能不能说「没发现错误」只看它：丢了一个重点词，不影响有没有错 */
   droppedIssues: number;
@@ -67,10 +72,9 @@ function quoteFrom(text: string, fragment: string): string | null {
   return at < 0 ? null : text.slice(at, at + fragment.length);
 }
 
-const occurrences = (text: string, fragment: string) => plain(text).split(plain(fragment)).length - 1;
-
 const EMPTY: StudyNotes = {
   english: true,
+  disputed: false,
   issues: [],
   vocab: [],
   dropped: 0,
@@ -80,24 +84,53 @@ const EMPTY: StudyNotes = {
 };
 
 /**
- * `finished`：模型服务说它正常写完了。JSON 靠补括号才读得出来，不等于没写完：
- * 写完了、只是末尾少个括号的，内容是全的。
+ * 只动末尾的括号能不能读：正文一个字不删，把结尾那串 `]` `}` 换成该有的。
+ * 能读就说明内容是全的，只是括号写漏、写多了。
+ * parseFinal 的修法会从最后一个 `}` 切断、丢掉最后一个成员，读得出来也可能少了东西。
  */
+function closeBrackets(raw: string): unknown {
+  const body = raw.slice(Math.max(0, raw.indexOf("{"))).replace(/\s*(?:```)?\s*$/, "");
+  const head = body.replace(/[\]}\s]+$/, "");
+  // 停在刚开的括号上：里面的还没写，不是漏了括号
+  if (head === body && /[[{]$/.test(head)) return undefined;
+  const open: string[] = [];
+  let quoted = false;
+  for (let at = 0; at < head.length; at += 1) {
+    const ch = head[at];
+    if (quoted) {
+      if (ch === "\\") at += 1;
+      else if (ch === '"') quoted = false;
+    } else if (ch === '"') quoted = true;
+    else if (ch === "{" || ch === "[") open.push(ch === "{" ? "}" : "]");
+    else if (ch === "}" || ch === "]") open.pop();
+  }
+  try {
+    return JSON.parse(head + open.reverse().join(""));
+  } catch {
+    return undefined;
+  }
+}
+
+/** `finished`：模型服务说它正常写完了。写完了、只是末尾的括号不对的，内容是全的；别的修补都算没写完 */
 export function parseStudyNotes(raw: string, request: StudyRequest, finished = false): StudyParse {
   const final = parseFinal(raw);
-  if (!final || !final.value || typeof final.value !== "object" || Array.isArray(final.value)) {
-    return { ok: false, reason: "不是合法的 JSON" };
-  }
-  const value = final.value as Record<string, unknown>;
-  const truncated = final.repaired && !finished;
+  const closed = finished && final?.repaired !== false ? closeBrackets(raw) : undefined;
+  const parsed = closed ?? final?.value;
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return { ok: false, reason: "不是合法的 JSON" };
+  const value = parsed as Record<string, unknown>;
   if (value.english === false) {
-    return { ok: true, notes: { ...EMPTY, english: false } };
+    // 只要词汇的那段是应用自己译出来的英文：说它不是英文，是答错了
+    if (!request.check) return { ok: false, reason: "把英文说成了不是英文" };
+    return { ok: true, notes: { ...EMPTY, english: false, disputed: request.confirmed === true } };
   }
 
-  // 没写完的回复可能还没轮到 vocab；写完了却缺字段，才是格式不对
+  const repaired = final?.repaired !== false;
   const rawIssues = Array.isArray(value.issues) ? value.issues : null;
   const rawVocab = Array.isArray(value.vocab) ? value.vocab : null;
-  if (!truncated && (!rawIssues || !rawVocab)) return { ok: false, reason: "缺少 issues 或 vocab" };
+  const missing = !rawIssues || !rawVocab;
+  // 好好的 JSON 却缺字段，是格式不对；靠修补才读出来的，有多少要多少，标上没写完
+  if (missing && !repaired) return { ok: false, reason: "缺少 issues 或 vocab" };
+  const truncated = missing || (repaired && closed === undefined);
 
   let droppedIssues = 0;
   let droppedWords = 0;
@@ -113,10 +146,11 @@ export function parseStudyNotes(raw: string, request: StudyRequest, finished = f
     }
     const issue = { ...parsed.data, fragment };
     if (plain(issue.replacement) === plain(fragment)) continue; // 改了等于没改：不是错误
-    // 同一个错在几处各报一次：原文里有几处就留几条，后面几段才标得上；多出来的才是重复
-    const seen = issues.filter((item) => item.fragment === fragment && item.replacement === issue.replacement).length;
-    if (seen >= occurrences(request.text, fragment)) continue;
-    issues.push(issue);
+    // 同样的写法报了几次：分不清是几处都错，还是同一处报重了（别处可能是对的）。
+    // 留几条就会把波浪线标到后面对的那句上，所以只列一条，写明报了几次
+    const seen = issues.find((item) => item.fragment === fragment && item.replacement === issue.replacement);
+    if (seen) seen.times = (seen.times ?? 1) + 1;
+    else issues.push(issue);
   }
 
   const vocab: StudyWord[] = [];
@@ -136,11 +170,13 @@ export function parseStudyNotes(raw: string, request: StudyRequest, finished = f
     ok: true,
     notes: {
       english: true,
+      disputed: false,
       issues: issues.slice(0, MAX_ISSUES),
       vocab: vocab.slice(0, MAX_WORDS),
       dropped: droppedIssues + droppedWords,
       droppedIssues,
-      capped: issues.length >= MAX_ISSUES,
+      // 看模型给了几条，不看留下几条：提示词只许它列 20 条，略过一条不等于后面就没有了
+      capped: request.check && (rawIssues?.length ?? 0) >= MAX_ISSUES,
       truncated,
     },
   };
@@ -160,6 +196,22 @@ function cleanSynonyms(items: unknown[], term: string): string[] {
 
 /** 说有错，但没有一条在原文里对得上：不能当成「没有错误」，值得再问一次 */
 const allIssuesLost = (notes: StudyNotes) => notes.issues.length === 0 && notes.droppedIssues > 0;
+
+/**
+ * 两次问来的合成一份，各取所长。前一份说过有错（哪怕对不上原文），后一份就得也找出错来才算数：
+ * 不能拿一句「没有错误」把它盖掉。词汇用后一份的，后一份没有就用前一份的。
+ */
+export function combine(first: StudyNotes, second: StudyNotes): StudyNotes {
+  const reported = first.issues.length > 0 || first.droppedIssues > 0;
+  const issues = second.issues.length > 0 || !reported ? second : first;
+  const words = second.vocab.length > 0 || first.vocab.length === 0 ? second : first;
+  return {
+    ...issues,
+    vocab: words.vocab,
+    dropped: issues.droppedIssues + (words.dropped - words.droppedIssues),
+    truncated: issues.truncated || words.truncated,
+  };
+}
 
 /** `stop`，或者没给原因但收到了 [DONE]：正常写完 */
 const isFinished = (reply: StudyReply) => (reply.finish_reason ? reply.finish_reason === "stop" : reply.done);
@@ -185,8 +237,8 @@ export async function fetchStudyNotes(
   try {
     const second = await ask(0.2);
     if (!second.ok) return fallback ?? giveUp(`模型的回复不符合格式（${second.reason}）`);
-    // 第一次说有错、只是对不上：第二次也得找出错来才算更好，不能拿一句「没有错误」把它盖掉
-    return fallback && second.notes.issues.length === 0 ? fallback : second.notes;
+    if (!fallback) return second.notes;
+    return second.notes.english ? combine(fallback, second.notes) : fallback;
   } catch (err) {
     if (fallback) return fallback;
     throw err;

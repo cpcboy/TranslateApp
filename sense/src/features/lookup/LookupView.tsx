@@ -301,7 +301,7 @@ export function CorrectionNotice({ query, correction }: { query: string; correct
 
 function Empty({ onPick }: { onPick: (word: string) => void }) {
   return (
-    <div className="flex h-full flex-col items-center justify-center px-6 text-center">
+    <div className="flex min-h-full flex-col items-center justify-center px-6 text-center">
       <p className="text-[19px] text-[#e6e1d8]">查一个词，给它一张完整的义项卡。</p>
       <p className="mt-3 text-[16px] leading-relaxed text-muted">
         音标、按常用度排序的义项、每个义项的例句和场景。

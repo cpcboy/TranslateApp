@@ -8,6 +8,7 @@ const notes = (over: Partial<StudyNotes> = {}): StudyState => ({
   status: "done",
   notes: {
     english: true,
+    disputed: false,
     issues: [{ fragment: "He go", replacement: "He went", category: "tense", explanation: "yesterday 要用过去式。" }],
     vocab: [{ term: "discuss", pos: "v", meaning: "讨论", synonyms: ["talk about", "go over"] }],
     dropped: 0,
@@ -59,17 +60,40 @@ describe("学习笔记面板", () => {
     expect(html).toContain("有 1 条");
   });
 
-  it("列满上限：说「至少」，说明后面可能还有；再要一次也一样，不给重试", () => {
+  it("列满上限：说「至少」，说明后面可能还有", () => {
     const html = render(notes({ capped: true }));
     expect(html).toContain("至少 1 处要改");
     expect(html).toContain("最多列 20 处");
-    expect(html).not.toContain("重试");
   });
 
-  it("不全的给「重试」，全的没有", () => {
-    expect(render(notes({ truncated: true }))).toContain("重试");
-    expect(render(notes({ dropped: 1 }))).toContain("重试");
-    expect(render(notes())).not.toContain("重试");
+  it("每份笔记都能重试，收起着也能：「没发现错误」可能是模型看漏了", () => {
+    for (const over of [{}, { issues: [] }, { truncated: true }, { capped: true }]) {
+      for (const open of [true, false]) expect(render(notes(over), { open }).match(/重试/g), JSON.stringify(over)).toHaveLength(1);
+    }
+  });
+
+  it("正在重问：原来的笔记还在，按钮先不能点；没问成：笔记也在，说清为什么", () => {
+    const asking = render({ ...notes(), again: "loading" } as StudyState);
+    expect(asking).toContain("He went");
+    expect(asking).toContain("正在重新检查");
+    expect(asking).toMatch(/<button[^>]*disabled=""[^>]*>重试/);
+    const failed = { ...notes(), again: { message: "断网" } } as StudyState;
+    expect(render(failed)).toContain("He went");
+    expect(render(failed)).toContain("重新检查没成：断网，上面是原来的笔记");
+    expect(render(failed, { open: false })).toContain("重新检查没成"); // 收起时也看得见
+  });
+
+  it("模型说不是英文、其实确认是：说一声没检查，给重试，不说「没发现错误」", () => {
+    const html = render(notes({ english: false, disputed: true, issues: [], vocab: [] }));
+    expect(html).toContain("模型认为这段不是英文，没有检查写法");
+    expect(html).toContain("重试");
+    expect(html).not.toMatch(/没发现|没有要/);
+  });
+
+  it("同样的写法报了几次：写明只标出第一处", () => {
+    const [first] = (notes() as { notes: StudyNotes }).notes.issues;
+    expect(render(notes({ issues: [{ ...first, times: 2 }] }))).toContain("报了 2 次");
+    expect(render(notes())).not.toContain("报了");
   });
 
   it("词没拿到（断在前面、全被略过）不说成「没有要记的词」；真没有才这么说", () => {
@@ -79,13 +103,6 @@ describe("学习笔记面板", () => {
       expect(html).not.toContain("没有要单独记的词");
     }
     expect(render(notes({ vocab: [], dropped: 1, droppedIssues: 1 }))).toContain("没有要单独记的词");
-  });
-
-  it("同一个错在两处：两条都列出来", () => {
-    const twice = { fragment: "he go", replacement: "he goes", category: "agreement", explanation: "单三。" };
-    const html = render(notes({ issues: [twice, twice] }));
-    expect(html.match(/<del/g)).toHaveLength(2);
-    expect(html).toContain("2 处要改");
   });
 
   it("译成英文的那种：只有词汇，不提写错", () => {

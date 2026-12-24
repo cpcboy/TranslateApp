@@ -19,10 +19,10 @@ vi.mock("react", async (importOriginal) => ({
 }));
 
 const lib = vi.hoisted(() => ({ fetchStudyNotes: vi.fn() }));
-vi.mock("../../lib/studyNotes", () => lib);
+vi.mock("../../lib/studyNotes", async (original) => ({ ...(await original<object>()), ...lib }));
 
 import { useLookup } from "../../lib/store";
-import { useStudyNotes } from "./useStudyNotes";
+import { forgetStudyNotes, useStudyNotes } from "./useStudyNotes";
 
 /** 渲染一次并跑完依赖变了的 effect，返回再渲染一次看到的结果 */
 const render = (request: StudyRequest | null, source: string, busy: boolean) => {
@@ -55,6 +55,7 @@ const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
 
 const notes = (term: string, over: Partial<StudyNotes> = {}): StudyNotes => ({
   english: true,
+  disputed: false,
   issues: [],
   vocab: [{ term, pos: "v", meaning: "x", synonyms: [] }],
   dropped: 0,
@@ -153,8 +154,8 @@ describe("useStudyNotes", () => {
     expect(calls).toHaveLength(2);
   });
 
-  it("出错的、没写完的、有略过的：再译这一段就重新问；中间夹着一篇没有笔记的也一样", async () => {
-    for (const bad of [null, { truncated: true }, { dropped: 1 }]) {
+  it("出错的、没写完的、有略过的、说不是英文的：再译这一段就重新问；中间夹着一篇没有笔记的也一样", async () => {
+    for (const bad of [null, { truncated: true }, { dropped: 1 }, { english: false }]) {
       const text = `${A} ${JSON.stringify(bad)}`;
       const before = calls.length;
       translating(text);
@@ -162,16 +163,117 @@ describe("useStudyNotes", () => {
       if (bad) calls[before].ok(notes("bad", bad));
       else calls[before].fail(new Error("断网"));
       await settle();
-      expect(translated(text).study).not.toEqual({ status: "loading" }); // 自己不会反复重试
-      expect(calls).toHaveLength(before + 1);
+      translated(text);
+      expect(calls).toHaveLength(before + 1); // 自己不会反复重试
       translating(B);
       stopped(B);
       translating(text);
-      expect(translated(text).study).toEqual({ status: "loading" });
+      translated(text);
       expect(calls).toHaveLength(before + 2);
       calls[before + 1].ok(notes("good"));
       await settle();
+      expect(translated(text).study).toMatchObject({ status: "done", notes: { vocab: [{ term: "good" }] } });
     }
+  });
+
+  describe("手上已经有笔记，又问了一次", () => {
+    const wrong = (count: number) =>
+      Array.from({ length: count }, (_, index) => ({ fragment: `f${index}`, replacement: "r", category: "other", explanation: "x" }));
+    /** 先拿到一份，再按「重试」，还没回来 */
+    const again = async (over: Partial<StudyNotes>) => {
+      translated(A);
+      calls[0].ok(notes("old", over));
+      await settle();
+      translated(A).retry();
+    };
+    const partial = { issues: wrong(3), dropped: 1 };
+    const now = async () => {
+      await settle();
+      return translated(A).study;
+    };
+
+    it("问的时候、断网时：原来的一直在，说明没成", async () => {
+      await again(partial);
+      expect(translated(A).study).toEqual({ status: "done", notes: notes("old", partial), again: "loading" });
+      calls[1].fail(new Error("断网"));
+      expect(await now()).toEqual({ status: "done", notes: notes("old", partial), again: { message: "断网" } });
+    });
+
+    it("不全的：找出来的更少、没找出错、说不是英文，都不换；一样多或更多才换，没给词就留着原来的词", async () => {
+      for (const poorer of [{ issues: wrong(1) }, { issues: [] }, { english: false, issues: [], vocab: [] }]) {
+        A = `${A}+`;
+        calls = [];
+        await again(partial);
+        calls[1].ok(notes("new", poorer));
+        expect(await now()).toMatchObject({ notes: notes("old", partial), again: { message: expect.any(String) } });
+      }
+      A = `${A}+`;
+      calls = [];
+      await again(partial);
+      calls[1].ok(notes("new", { issues: wrong(4), vocab: [] }));
+      expect(await now()).toEqual({ status: "done", notes: notes("old", { issues: wrong(4), dropped: 1 }) }); // 词是原来那份的，略过的条数也跟着它
+    });
+
+    it("全的：用户要的是重新看一遍，整份换掉，哪怕错误变少了", async () => {
+      await again({ issues: wrong(2) });
+      calls[1].ok(notes("new"));
+      expect(await now()).toEqual({ status: "done", notes: notes("new") });
+    });
+
+    it("全的也不会被一句「不是英文」换掉：那样面板就整个没了", async () => {
+      await again({ issues: wrong(2) });
+      calls[1].ok(notes("new", { english: false, issues: [], vocab: [] }));
+      expect(await now()).toMatchObject({ notes: notes("old", { issues: wrong(2) }), again: { message: expect.any(String) } });
+    });
+
+    it("同一段再译一遍引起的重问也一样留着；还在重问时又译一遍，不多问", async () => {
+      translated(A);
+      calls[0].ok(notes("old", partial));
+      await settle();
+      translating(A);
+      expect(translated(A).study).toMatchObject({ notes: { issues: wrong(3) }, again: "loading" });
+      translating(A);
+      translated(A);
+      expect(calls).toHaveLength(2);
+      calls[1].fail(new Error("断网"));
+      expect(await now()).toMatchObject({ notes: { issues: wrong(3) }, again: { message: "断网" } });
+    });
+
+    it("停了翻译之后按重试、又没成：笔记和原因都在，不会悄悄没了", async () => {
+      translated(A);
+      calls[0].ok(notes("old", partial));
+      await settle();
+      translating(A);
+      stopped(A).retry();
+      calls[1].fail(new Error("断网"));
+      await settle();
+      expect(stopped(A).study).toMatchObject({ notes: { issues: wrong(3) }, again: { message: "断网" } });
+    });
+  });
+
+  it("停了翻译之后，没拿到过笔记的报错也说出来，不收走", async () => {
+    translated(A);
+    calls[0].fail(new Error("断网"));
+    await settle();
+    expect(translating(A).study).toBeNull();
+    expect(stopped(A).study).toEqual({ status: "error", message: "断网" });
+  });
+
+  it("换了模型：旧笔记作废，重新问；旧模型还在路上的回复来了也不要", async () => {
+    translated(A);
+    calls[0].ok(notes("old"));
+    await settle();
+    translated(B);
+    unmount();
+    forgetStudyNotes();
+    expect(translated(B).study).toEqual({ status: "loading" });
+    calls[1].ok(notes("old model"));
+    await settle();
+    expect(translated(B).study).toEqual({ status: "loading" });
+    calls[2].ok(notes("new model"));
+    await settle();
+    expect(translated(B).study).toMatchObject({ notes: { vocab: [{ term: "new model" }] } });
+    expect(translated(A).study).toEqual({ status: "loading" });
   });
 
   it("正在重新翻译时不留着上一次的报错", async () => {
@@ -215,6 +317,14 @@ describe("useStudyNotes", () => {
     await settle();
     expect(translated(A, request, request.translation).study).toEqual({ status: "done", notes: notes("birthday") });
     expect(calls).toHaveLength(2);
+    // 再译一遍：「不是英文」重新问一眼，译文没变，词汇不用再问
+    translating(A);
+    translated(A, request, request.translation);
+    expect(calls).toHaveLength(3);
+    calls[2].ok(notes("x", { english: false, vocab: [] }));
+    await settle();
+    expect(translated(A, request, request.translation).study).toEqual({ status: "done", notes: notes("birthday") });
+    expect(calls).toHaveLength(3);
   });
 
   it("StrictMode 把 effect 清理再重跑：同一份仍然只问一次", () => {

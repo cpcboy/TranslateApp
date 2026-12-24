@@ -266,6 +266,47 @@ describe("两栏同步滚动", () => {
       expect(Number.isFinite(right.scrollTop)).toBe(true);
     });
 
+    it("变高时有一栏被夹到底：滚到头两栏一起到头，从头上再滚 2px 对方不会窜出去", () => {
+      let now = 0;
+      const left = pane(4400, 315);
+      const right = pane(2243, 315);
+      const sync = createScrollSync(() => (now += 2000));
+      left.scrollTop = 3600;
+      sync(left, right);
+      left.clientHeight = right.clientHeight = 586; // 收起
+      right.scrollTop = Math.min(right.scrollTop, 2243 - 586); // 浏览器把短的那栏夹到底，长的还在中间
+      expect(right.scrollTop).toBe(1657);
+      sync.hold(left, right);
+      left.scrollTop = 4400 - 586;
+      sync(left, right);
+      expect(right.scrollTop).toBe(1657);
+      right.scrollTop = 1655;
+      sync(right, left);
+      expect(3814 - left.scrollTop).toBeLessThan(6);
+      right.scrollTop = 1657;
+      sync(right, left);
+      expect(left.scrollTop).toBe(3814);
+    });
+
+    it("展开前短的那栏不用滚：之后两栏仍然能一起回到开头", () => {
+      let now = 0;
+      const left = pane(1000, 586);
+      const right = pane(550, 586);
+      const sync = createScrollSync(() => (now += 2000));
+      left.scrollTop = 414;
+      sync(left, right);
+      left.clientHeight = right.clientHeight = 315; // 展开
+      sync.hold(left, right);
+      right.scrollTop = 120;
+      sync(right, left);
+      right.scrollTop = 0;
+      sync(right, left);
+      expect(left.scrollTop).toBe(0);
+      right.scrollTop = 2;
+      sync(right, left);
+      expect(left.scrollTop).toBeLessThan(10);
+    });
+
     it("还没同步过、内容重排过、新开始一次翻译：仍按整篇的比例", () => {
       const ratio = (left: ReturnType<typeof pane>, right: ReturnType<typeof pane>) =>
         (left.scrollTop / (left.scrollHeight - left.clientHeight)) * (right.scrollHeight - right.clientHeight);
