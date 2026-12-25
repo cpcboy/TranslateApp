@@ -14,6 +14,7 @@ export function SpeakButton({
   lang,
   label,
   caption,
+  captionClassName,
   disabled = false,
   className,
   speakId,
@@ -24,6 +25,8 @@ export function SpeakButton({
   lang: string;
   label: string;
   caption?: string;
+  /** 地方窄时用它把字藏起来，只留图标 */
+  captionClassName?: string;
   disabled?: boolean;
   className?: string;
   speakId?: string;
@@ -63,7 +66,7 @@ export function SpeakButton({
       )}
     >
       <SpeakerIcon active={active} />
-      {caption && <span>{active ? "停止" : caption}</span>}
+      {caption && <span className={captionClassName}>{active ? "停止" : caption}</span>}
     </button>
   );
 }
@@ -82,6 +85,11 @@ export function SpeakProblem({ id }: { id: string }) {
 
 export function useSpeakProblem(id: string): string | null {
   return useSpeech((state) => (state.problem?.id === id ? state.problem.message : null));
+}
+
+/** 现在挂着的说明是哪颗按钮的；没有为 null */
+export function useSpeakProblemId(): string | null {
+  return useSpeech((state) => state.problem?.id ?? null);
 }
 
 function SpeakerIcon({ active }: { active: boolean }) {

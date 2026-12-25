@@ -1,5 +1,6 @@
 import { MAX_ISSUES, type StudyIssue, type StudyNotes } from "../../lib/studyNotes";
 import { issueLabel, posLabel } from "./labels";
+import { SpeakButton } from "./SpeakButton";
 import type { StudyState } from "./useStudyNotes";
 
 /** 标题栏上的一句话：收起时也看得到有没有写错 */
@@ -88,7 +89,8 @@ export function StudyPanel({
       )}
 
       {done && study.notes.english && open && (
-        <div className="@container min-h-0 overflow-y-auto border-t border-line px-4 py-3">
+        // data-notes：LongTextView 靠它认出「选中的是笔记里的字」
+        <div data-notes className="@container min-h-0 overflow-y-auto border-t border-line px-4 py-3">
           <div className={check ? "grid gap-x-7 gap-y-4 @xl:grid-cols-2" : ""}>
             {check && <Issues notes={study.notes} />}
             <Words notes={study.notes} wide={!check} />
@@ -162,6 +164,7 @@ function Words({ notes, wide }: { notes: StudyNotes; wide: boolean }) {
             <li key={word.term}>
               <p className="text-[15px] leading-relaxed text-muted">
                 <b className="font-semibold text-paper">{word.term}</b>
+                <SpeakButton text={word.term} lang="en" label={`朗读 ${word.term}`} className="ml-1.5 align-middle" />
                 <span className="px-1.5 text-[12.5px] text-subtle">{posLabel(word.pos)}</span>
                 {word.meaning}
               </p>

@@ -154,8 +154,11 @@ describe("朗读的接线", () => {
   });
 
   it("读着的时候冒出来的说明，不把正文往下推、不挪动「停止」：词卡和阅读视图钉在底部，设置里另起一行", () => {
-    expect(longTextView).toMatch(/caption="朗读" disabled=\{!text \|\| busy\} speakId=\{speakId\}/);
-    expect(longTextView).toMatch(/footer=\{ text && \(notices \|\| speakProblem\) \?/);
+    // 阅读视图：原文的在左栏底部，选中文字的在浮层里，其余（译文、学习笔记里的词）在右栏底部
+    expect(longTextView).toContain("footer={problemId === sourceSpeakId && <SpeakProblem id={sourceSpeakId} />}");
+    expect(longTextView).toContain("const rightProblem = problemId === sourceSpeakId || problemId === glossSpeakId ? null : problemId;");
+    expect(longTextView).toMatch(/footer=\{ \(pinned \|\| rightProblem\) && \(/);
+    expect(longTextView).toContain("{problemId === glossSpeakId && (");
     expect(speakButtonSource).not.toContain("<SpeakProblem");
     // 词卡：在滚动区外面、页脚上面
     expect(lookupView).toMatch(/<\/div> \{\/\*[^*]*\*\/\} \{!longSource && speechProblem && \( <p role="alert" className="shrink-0 [^>]*> \{speechProblem\} <\/p> \)\} \{meta && \( <footer/);

@@ -191,6 +191,31 @@ export function markedCount(text: string, issues: StudyIssue[]): number {
 }
 
 
+/** 选中的超过这么长就不查词（释义是给词和词组的），只给朗读 */
+export const LOOKUP_MAX_CHARS = 60;
+
+/** 不用拉丁字母书写的语言（代码见 lang.rs 的语言表） */
+const OTHER_SCRIPTS = new Set(["zh", "zh-Hant", "ja", "ko", "ru", "uk", "ar", "he", "th", "hi", "el"]);
+/** 会写汉字的语言 */
+const HAN_LANGS = new Set(["zh", "zh-Hant", "ja", "ko"]);
+
+/**
+ * 选中的这段用哪种语言念。多半就是那一栏的语言；可中文里会夹英文词，英文里也会夹中文，
+ * 还照那一栏的语言念，系统语音就用中文嗓子念英文，或者对着中文一声不出。
+ * `pane` 为 null（学习笔记里的、没认出语种的）：有汉字按中文，拉丁字母按英文；别的文字不知道是哪种语言，
+ * 返回 null，不给读——和「朗读原文」同一条规矩。
+ */
+export function spokenLang(text: string, pane: string | null): string | null {
+  const count = (script: RegExp) => text.match(script)?.length ?? 0;
+  const letters = count(/\p{L}/gu);
+  const latin = count(/\p{Script=Latin}/gu);
+  const han = count(/\p{Script=Han}/gu);
+  if (pane === null) return han > 0 ? "zh" : latin === letters ? "en" : null;
+  if (letters > 0 && latin === letters) return OTHER_SCRIPTS.has(pane) ? "en" : pane;
+  // 英文句子里夹一两个汉字仍按英文；以汉字为主的才换（和 lang.rs 认中文同一个比法）
+  return han > 0 && han * 2 >= latin && !HAN_LANGS.has(pane) ? "zh" : pane;
+}
+
 /** 划词浮层的尺寸（CSS px）：宽与 LongTextView 里的 `w-[300px]` 一致，高是估计值；边距是浮层到窗口边缘的留白（设备像素） */
 export const GLOSS_WIDTH = 300;
 const GLOSS_HEIGHT = 150;

@@ -38,6 +38,13 @@ describe("学习笔记面板", () => {
     expect(html).toContain("talk about / go over");
   });
 
+  it("每个重点词旁边一颗朗读，读的是词本身；收起时没有", () => {
+    const vocab = ["discuss", "put off"].map((term) => ({ term, pos: "v", meaning: "x", synonyms: ["y"] }));
+    const labels = (html: string) => [...html.matchAll(/aria-label="朗读 ([^"]+)"/g)].map((match) => match[1]);
+    expect(labels(render(notes({ vocab })))).toEqual(["discuss", "put off"]);
+    expect(labels(render(notes({ vocab }), { open: false }))).toEqual([]);
+  });
+
   it("整段该删：写「删掉」，不留一个空的改法", () => {
     const html = render(notes({ issues: [{ fragment: "about", replacement: "", category: "x", explanation: "多余。" }] }));
     expect(html).toContain("删掉");

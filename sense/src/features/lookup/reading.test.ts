@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { LanguagePair } from "../../lib/ipc";
 import type { StudyIssue } from "../../lib/studyNotes";
-import { findWhole, isEcho, lastBlockIsOpen, markableSegments, markedCount, sliceAround, splitMarked, studyRequest, GLOSS_WIDTH, glossPosition } from "./reading";
+import { findWhole, GLOSS_WIDTH, glossPosition, isEcho, lastBlockIsOpen, markableSegments, markedCount, sliceAround, splitMarked, spokenLang, studyRequest } from "./reading";
 
 const issue = (fragment: string): StudyIssue => ({ fragment, replacement: "", category: "other", explanation: "x" });
 const marked = (pieces: ReturnType<typeof splitMarked>) =>
@@ -283,6 +283,32 @@ describe("标题栏的「N 处标记」数画出来的，不数模型给的条�
       "another item",
       "Plain paragraph.",
     ]);
+  });
+});
+
+describe("选中的文字用哪种语言念", () => {
+  it("多半就是那一栏的语言", () => {
+    expect(spokenLang("go home", "en")).toBe("en");
+    expect(spokenLang("rentrer à la maison", "fr")).toBe("fr");
+    expect(spokenLang("回家", "zh-Hant")).toBe("zh-Hant");
+    expect(spokenLang("会議", "ja")).toBe("ja"); // 日语里也有只写汉字的词
+    expect(spokenLang("домой", "ru")).toBe("ru");
+    expect(spokenLang("2026", "ko")).toBe("ko");
+  });
+
+  it("夹在里面的另一种语言：中文、日语、俄语里的英文词按英文，英文、法语里以汉字为主的按中文", () => {
+    for (const pane of ["zh", "zh-Hant", "ja", "ko", "ru", "ar"]) expect(spokenLang("iPhone 15 Pro", pane), pane).toBe("en");
+    for (const pane of ["en", "fr", "ru"]) expect(spokenLang("红烧肉", pane), pane).toBe("zh");
+    expect(spokenLang("AI 时代来了", "zh")).toBe("zh");
+    expect(spokenLang("I like 红烧肉 very much.", "en")).toBe("en");
+  });
+
+  it("学习笔记里的、没认出语种的：有汉字按中文，拉丁字母按英文，别的文字不给读", () => {
+    expect(spokenLang("put off", null)).toBe("en");
+    expect(spokenLang("推迟，延期", null)).toBe("zh");
+    expect(spokenLang("put off 推迟", null)).toBe("zh");
+    expect(spokenLang("2026", null)).toBe("en");
+    expect(spokenLang("বাংলা", null)).toBeNull();
   });
 });
 

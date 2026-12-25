@@ -7,14 +7,16 @@ import {
   glossPosition,
   isEcho,
   lastBlockIsOpen,
+  LOOKUP_MAX_CHARS,
   markedCount,
   sliceAround,
   splitMarked,
+  spokenLang,
   STUDY_OPEN_CHARS,
   studyRequest,
 } from "./reading";
 import { createScrollSync } from "./scrollSync";
-import { SpeakButton, SpeakProblem, useSpeakProblem } from "./SpeakButton";
+import { SpeakButton, SpeakProblem, useSpeakProblemId } from "./SpeakButton";
 import { StudyPanel } from "./StudyPanel";
 import { useStudyNotes } from "./useStudyNotes";
 
@@ -63,9 +65,49 @@ function selectionContext(selection: Selection | null): string {
   return sliceAround(block.textContent ?? "", before.toString().length, range.toString().length);
 }
 
+/** 一块能选、能读的正文：`box` 是滚动的那一层，`body` 是里面的文字 */
+type Block = { place: "source" | "target" | "notes"; box: Element; body: Element };
+
+/** 选区的两头，用来比较选区变没变 */
+const selectionEnds = () => {
+  const selection = window.getSelection();
+  return [selection?.anchorNode, selection?.anchorOffset, selection?.focusNode, selection?.focusOffset];
+};
+
+/**
+ * 拖到一栏外面才松手，浏览器会一路选进另一栏，连按钮上的字都带上。收回到开始的那一栏：
+ * 停在这一栏里离松手处（`point`）最近的地方；不知道松手处、或者那里没有字，就到这一栏的头或尾。
+ */
+function keepSelectionIn({ box, body }: Block, selection: Selection, point: { x: number; y: number } | null): void {
+  const { anchorNode, anchorOffset, focusNode } = selection;
+  if (!anchorNode || !focusNode || body.contains(focusNode)) return;
+  if (point) {
+    const [seen, text] = [box.getBoundingClientRect(), body.getBoundingClientRect()];
+    const x = Math.max(text.left + 1, Math.min(point.x, text.right - 1));
+    const y = Math.max(seen.top, text.top) + 1;
+    const near = document.caretRangeFromPoint?.(x, Math.max(y, Math.min(point.y, Math.min(seen.bottom, text.bottom) - 1)));
+    if (near && body.contains(near.startContainer)) {
+      selection.setBaseAndExtent(anchorNode, anchorOffset, near.startContainer, near.startOffset);
+      return;
+    }
+  }
+  const forward = Boolean(anchorNode.compareDocumentPosition(focusNode) & Node.DOCUMENT_POSITION_FOLLOWING);
+  selection.setBaseAndExtent(anchorNode, anchorOffset, body, forward ? body.childNodes.length : 0);
+}
+
 const NO_ISSUES: StudyIssue[] = [];
 
-type GlossState = { data: WordGloss | null; error: string | null; x: number; y: number } | null;
+/** 选中文字后弹出的浮层：能朗读；`lookup` 为真时还查它的意思 */
+type GlossState = {
+  text: string;
+  /** 用哪种语言念；null 是不知道，不给朗读 */
+  lang: string | null;
+  lookup: boolean;
+  data: WordGloss | null;
+  error: string | null;
+  x: number;
+  y: number;
+} | null;
 
 export function LongTextView({
   source,
@@ -127,6 +169,8 @@ export function LongTextView({
     if (!fresh) return;
     if (leftRef.current) leftRef.current.scrollTop = 0;
     if (rightRef.current) rightRef.current.scrollTop = 0;
+    // 换了一篇：上一篇的浮层收起来，它正在读的也跟着停
+    setGloss(null);
     scrollSync.reset();
   }, [fresh, source, scrollSync]);
 
@@ -135,17 +179,21 @@ export function LongTextView({
   // 同一个词 + 同一段上下文，再选一次直接用上次的答案，不再花一次请求
   const glossCache = useRef(new Map<string, WordGloss>());
 
-  /** 查一个词：鼠标划选后调用，键盘快捷键也走这里 */
-  const explain = useCallback(async (term: string, context: string, x: number, y: number) => {
-    if (!term || term.length > 60) return;
+  /** 打开浮层：鼠标划选后调用，键盘快捷键也走这里。`context` 为 null 时只给朗读，不查词、不发请求 */
+  const explain = useCallback(async (term: string, lang: string | null, context: string | null, x: number, y: number) => {
     const my = ++glossSeq.current;
+    const opened = { text: term, lang, data: null, error: null, x, y };
+    if (context === null || term.length > LOOKUP_MAX_CHARS) {
+      if (lang) setGloss({ ...opened, lookup: false }); // 不查词、又不能读，就没有可弹的
+      return;
+    }
     const cacheKey = `${term}\u0000${context}`;
     const cached = glossCache.current.get(cacheKey);
     if (cached) {
-      setGloss({ data: cached, error: null, x, y });
+      setGloss({ ...opened, lookup: true, data: cached });
       return;
     }
-    setGloss({ data: null, error: null, x, y });
+    setGloss({ ...opened, lookup: true });
     try {
       const data = await api.explainWord(term, context);
       // 先缓存再看有没有被顶掉：钱已经花了，下次选同一个词就不用再付
@@ -161,15 +209,66 @@ export function LongTextView({
     }
   }, []);
 
-  const onMouseUp = useCallback(
-    (event: React.MouseEvent) => {
-      const selection = window.getSelection();
-      const term = selection?.toString().trim() ?? "";
-      if (!term) return;
-      void explain(term, selectionContext(selection), event.clientX, event.clientY);
-    },
-    [explain],
-  );
+  const sourceCode = languages?.source?.code ?? null;
+  const targetCode = languages?.target.code ?? null;
+  /** 一个节点在哪一块正文里；别处（标题、按钮、浮层、栏里的报错和说明）为 null */
+  const blockOf = useCallback((node: Node | null): Block | null => {
+    if (!node) return null;
+    for (const [place, box] of [["source", leftRef.current], ["target", rightRef.current]] as const) {
+      const body = box?.firstElementChild;
+      if (box && body?.contains(node)) return { place, box, body };
+    }
+    const element = node.nodeType === Node.ELEMENT_NODE ? (node as Element) : node.parentElement;
+    const notes = element?.closest("[data-notes]");
+    return notes ? { place: "notes", box: notes, body: notes } : null;
+  }, []);
+  /** 选中的文字、用哪种语言念、在哪一块；什么都没选为 null。`point` 是鼠标松开的地方 */
+  const readSelection = useCallback((point: { x: number; y: number } | null) => {
+    const selection = window.getSelection();
+    if (!selection) return null;
+    const block = blockOf(selection.anchorNode);
+    if (block) keepSelectionIn(block, selection, point); // 标亮的就是要读的
+    const text = selection.toString().trim();
+    if (!text) return null;
+    const place = block?.place ?? null;
+    const pane = place === "source" ? sourceCode : place === "target" ? targetCode : null;
+    // 两栏以外的字（学习笔记、标题）不是正文，不能当成上下文交给模型
+    const context = place === "source" || place === "target" ? selectionContext(selection) : "";
+    return { text, lang: spokenLang(text, pane), context, place, selection };
+  }, [blockOf, sourceCode, targetCode]);
+
+  // 选区从正文里开始的才算划选；松手在哪儿都行（选一整句时，多半会拖到文字外面才松手）。
+  // 点按钮、拖滚动条、点在已经选中的字上，原来的选区都还在：从按下到松手没变过就不算，不能让浮层自己又弹出来。
+  // 按下在捕获阶段听整个窗口：浮层和别处的按下也得记，不然会拿着更早一次的（右键菜单会吞掉松手）
+  useEffect(() => {
+    let pressed: ReturnType<typeof selectionEnds> | null = null;
+    let changed = false;
+    const onDown = (event: MouseEvent) => {
+      changed = false;
+      pressed = (event.target as Element | null)?.closest?.("button") ? null : selectionEnds();
+    };
+    // 又选了一遍同样的字：两头和原来一样，但中间变过
+    const onChange = () => {
+      changed = true;
+    };
+    const onUp = (event: MouseEvent) => {
+      if (!pressed || (!changed && selectionEnds().every((end, at) => end === pressed?.[at]))) return;
+      // 连点三下选一整段：浏览器把尾巴放在下一块的开头，该到段尾，不是鼠标的位置
+      const picked = readSelection(event.detail > 2 ? null : { x: event.clientX, y: event.clientY });
+      if (!picked?.place) return;
+      // 笔记里的词已经写着意思，选中了只给朗读
+      const context = picked.place === "notes" ? null : picked.context;
+      void explain(picked.text, picked.lang, context, event.clientX, event.clientY);
+    };
+    window.addEventListener("mousedown", onDown, true);
+    document.addEventListener("selectionchange", onChange);
+    window.addEventListener("mouseup", onUp);
+    return () => {
+      window.removeEventListener("mousedown", onDown, true);
+      document.removeEventListener("selectionchange", onChange);
+      window.removeEventListener("mouseup", onUp);
+    };
+  }, [explain, readSelection]);
 
   // Esc 处理器要知道浮层开没开，但不想每次开关都重新挂监听
   const glossOpen = useRef(false);
@@ -177,7 +276,7 @@ export function LongTextView({
     glossOpen.current = gloss !== null;
   }, [gloss]);
 
-  // 键盘可达：选中后 ⌘⇧D 查词（鼠标不是唯一入口）
+  // 键盘可达：选中后 ⌘⇧D 打开浮层（鼠标不是唯一入口）
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
@@ -193,20 +292,19 @@ export function LongTextView({
       }
       if (!(event.metaKey && event.shiftKey) || event.key.toLowerCase() !== "d") return;
 
-      const selection = window.getSelection();
-      const term = selection?.toString().trim() ?? "";
-      if (!term) return;
+      const picked = readSelection(null);
+      if (!picked) return;
       event.preventDefault();
-      const rect = selection?.rangeCount
-        ? selection.getRangeAt(0).getBoundingClientRect()
+      const rect = picked.selection.rangeCount
+        ? picked.selection.getRangeAt(0).getBoundingClientRect()
         : ({ left: 240, bottom: 240 } as DOMRect);
-      void explain(term, selectionContext(selection), rect.left, rect.bottom);
+      void explain(picked.text, picked.lang, picked.context, rect.left, rect.bottom);
     };
 
     // 捕获阶段：保证排在 App 的冒泡监听之前，与挂载先后无关
     window.addEventListener("keydown", onKey, true);
     return () => window.removeEventListener("keydown", onKey, true);
-  }, [explain]);
+  }, [explain, readSelection]);
 
   // 点别处收起浮层（浮层内部的 mousedown 已 stopPropagation）
   useEffect(() => {
@@ -245,9 +343,12 @@ export function LongTextView({
     }
   };
 
-  // 朗读的说明也钉在右栏底部：它是读着的时候冒出来的，放在标题栏里会把正文往下推
-  const speakId = useId();
-  const speakProblem = useSpeakProblem(speakId);
+  // 朗读的说明也钉在栏的底部：它是读着的时候冒出来的，放在标题栏里会把正文往下推。
+  // 原文的在左栏，选中文字的在浮层里；译文的、学习笔记里那些词的在右栏（写在笔记里会把词和「停止」顶走）
+  const sourceSpeakId = useId();
+  const glossSpeakId = useId();
+  const problemId = useSpeakProblemId();
+  const rightProblem = problemId === sourceSpeakId || problemId === glossSpeakId ? null : problemId;
 
   // 「译文不完整」这类提示：有译文时钉在右栏底部、不随正文滚，不用滚动也看得见；没有译文时就放在正文的位置
   const notices = !busy && (error || incomplete || truncated) && (
@@ -291,6 +392,10 @@ export function LongTextView({
       )}
     </div>
   );
+  const pinned = text ? notices : null;
+  const glossAt =
+    gloss &&
+    glossPosition({ x: gloss.x, y: gloss.y }, { width: window.innerWidth, height: window.innerHeight }, scale);
 
   return (
     <div className="flex h-full min-h-0 flex-col gap-3">
@@ -299,33 +404,45 @@ export function LongTextView({
           title={titles.source}
           hint={marks > 0 ? `${marks} 处标记` : `${source.length} 字符`}
           action={
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
               <button
                 type="button"
                 onClick={onBack}
+                title="返回查词"
                 className="whitespace-nowrap rounded-md px-2 py-1 text-[12.5px] text-subtle hover:text-paper"
               >
-                ← 返回查词
+                ← 返回
               </button>
+              {/* 不等译完就能听。认不出是什么语言就不给读，和译文一样 */}
+              {languages?.source && (
+                <SpeakButton
+                  text={source}
+                  lang={languages.source.code}
+                  label="朗读原文"
+                  caption="朗读"
+                  captionClassName="hidden @min-[400px]:inline"
+                  speakId={sourceSpeakId}
+                />
+              )}
               <CopyButton
-                label={copied === "source" ? "已复制" : "复制原文"}
+                label="复制原文"
+                copied={copied === "source"}
                 onClick={() => void copy("source", source)}
               />
             </div>
           }
           scrollRef={leftRef}
           onScroll={syncScroll("left")}
+          footer={problemId === sourceSpeakId && <SpeakProblem id={sourceSpeakId} />}
         >
-          <div onMouseUp={onMouseUp}>
-            <Prose text={source} tone="source" issues={issues} />
-          </div>
+          <Prose text={source} tone="source" issues={issues} />
         </Pane>
 
         <Pane
           title={titles.target}
           hint={busy ? "生成中…" : text ? `${error || incomplete ? "不完整 · " : ""}${text.length} 字符` : ""}
           action={
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
               {/* 不知道译成了什么语言就不给读：拿错嗓子念出来的是噪音 */}
               {languages && (
                 <SpeakButton
@@ -334,11 +451,11 @@ export function LongTextView({
                   label="朗读译文"
                   caption="朗读"
                   disabled={!text || busy}
-                  speakId={speakId}
                 />
               )}
               <CopyButton
-                label={copied === "target" ? "已复制" : "复制译文"}
+                label="复制译文"
+                copied={copied === "target"}
                 disabled={!text || busy}
                 onClick={() => void copy("target", text)}
               />
@@ -356,17 +473,15 @@ export function LongTextView({
           scrollRef={rightRef}
           onScroll={syncScroll("right")}
           footer={
-            text && (notices || speakProblem) ? (
+            (pinned || rightProblem) && (
               <div className="space-y-3">
-                {speakProblem && <SpeakProblem id={speakId} />}
-                {notices}
+                {rightProblem && <SpeakProblem id={rightProblem} />}
+                {pinned}
               </div>
-            ) : null
+            )
           }
         >
-          <div onMouseUp={onMouseUp}>
-            <Prose text={text} tone="target" streaming={busy} />
-          </div>
+          <Prose text={text} tone="target" streaming={busy} />
 
           {busy && <span className="ml-[1px] inline-block h-[1.1em] w-[2px] animate-pulse bg-acc align-middle" />}
 
@@ -393,33 +508,49 @@ export function LongTextView({
         />
       )}
 
-      {gloss && (
+      {gloss && glossAt && (
         <div
-          className="fixed z-50 w-[300px] rounded-xl border border-line-strong bg-[#16161b] px-4 py-3 shadow-[0_18px_50px_-20px_rgba(0,0,0,0.9)]"
+          className="fixed z-50 flex w-[300px] flex-col rounded-xl border border-line-strong bg-[#16161b] px-4 py-3 shadow-[0_18px_50px_-20px_rgba(0,0,0,0.9)]"
           // fixed 定位的坐标来自视口，而这里在界面缩放（CSS zoom）的子树里：写进去的长度会被再乘一遍倍数
-          style={glossPosition(
-            { x: gloss.x, y: gloss.y },
-            { width: window.innerWidth, height: window.innerHeight },
-            scale,
-          )}
+          // 位置按大概的高度算；真比它高时不许伸到窗口外：释义自己滚，按钮和「没读成」的说明一直看得见
+          style={{ ...glossAt, maxHeight: (window.innerHeight - 12) / scale - glossAt.top }}
           onMouseDown={(event) => event.stopPropagation()}
         >
-          {gloss.error ? (
-            <p className="text-[13px] text-[#f6b09b]">{gloss.error}</p>
-          ) : !gloss.data ? (
-            <p className="text-[13px] text-muted">查询中…</p>
-          ) : (
-            <>
-              <div className="flex items-baseline gap-2">
-                <span className="text-[16px] font-semibold text-paper">{gloss.data.term}</span>
-                {gloss.data.pos && <span className="text-[12px] text-subtle">{gloss.data.pos}</span>}
-              </div>
+          {/* 朗读按钮一直在同一个位置：查到了释义、换了内容，它都不重建，正在读的不会断 */}
+          <div className="flex shrink-0 items-start justify-between gap-2.5">
+            <div className="min-w-0 flex-1 pt-0.5 [overflow-wrap:anywhere]">
+              {!gloss.lookup ? (
+                <p className="text-[13px] leading-relaxed text-muted">
+                  {gloss.text.length > LOOKUP_MAX_CHARS ? `选中了 ${gloss.text.length} 个字符` : gloss.text}
+                </p>
+              ) : gloss.error ? (
+                <p className="text-[13px] leading-relaxed text-[#f6b09b]">{gloss.error}</p>
+              ) : !gloss.data ? (
+                <p className="text-[13px] leading-relaxed text-muted">查询中…</p>
+              ) : (
+                <div className="flex flex-wrap items-baseline gap-x-2">
+                  <span className="text-[16px] font-semibold text-paper">{gloss.data.term}</span>
+                  {gloss.data.pos && <span className="text-[12px] text-subtle">{gloss.data.pos}</span>}
+                </div>
+              )}
+            </div>
+            {gloss.lang && (
+              <SpeakButton text={gloss.text} lang={gloss.lang} label="朗读选中的文字" caption="朗读" speakId={glossSpeakId} />
+            )}
+          </div>
+          {gloss.data && (
+            <div className="min-h-0 overflow-y-auto">
               <p className="mt-1.5 text-[14px] leading-relaxed text-[#e6e1d8]">{gloss.data.gloss}</p>
               {gloss.data.note && (
                 <p className="mt-1 text-[13px] leading-relaxed text-subtle">{gloss.data.note}</p>
               )}
               <p className="mt-2 font-mono text-[11px] text-subtle">Esc 关闭 · 选中词后 ⌘⇧D</p>
-            </>
+            </div>
+          )}
+          {problemId === glossSpeakId && (
+            <p className="mt-2 shrink-0">
+              <SpeakProblem id={glossSpeakId} />
+            </p>
           )}
         </div>
       )}
@@ -474,7 +605,7 @@ export function Pane({
   return (
     <section className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-2xl border border-line bg-panel">
       {/* 窄窗口、放大字号时标题 + 提示 + 按钮一行放不下：整块换到下一行，按钮的字不换（以前「停止」会被挤成竖排） */}
-      <header className="flex shrink-0 flex-wrap items-center justify-between gap-x-3 gap-y-1.5 border-b border-line px-4 py-2.5">
+      <header className="@container flex shrink-0 flex-wrap items-center justify-between gap-x-3 gap-y-1.5 border-b border-line px-4 py-2.5">
         <div className="flex items-baseline gap-2 whitespace-nowrap">
           <span className="text-[14px] font-medium text-paper">{title}</span>
           {hint && <span className="font-mono text-[12px] text-subtle">{hint}</span>}
@@ -489,15 +620,30 @@ export function Pane({
   );
 }
 
-function CopyButton({ label, onClick, disabled }: { label: string; onClick: () => void; disabled?: boolean }) {
+/** 上面只写「复制」，全名在提示里：多两个字，窄窗口里标题栏就多一行。复制好了打勾，宽度不变，标题栏不会跳 */
+function CopyButton({
+  label,
+  copied,
+  onClick,
+  disabled,
+}: {
+  label: string;
+  copied: boolean;
+  onClick: () => void;
+  disabled?: boolean;
+}) {
+  const name = copied ? "已复制" : label;
   return (
     <button
       type="button"
+      aria-label={name}
+      title={name}
       onClick={onClick}
       disabled={disabled}
-      className="whitespace-nowrap rounded-md border border-line px-2.5 py-1 text-[12.5px] text-muted hover:border-line-strong hover:text-paper disabled:opacity-50"
+      className="relative whitespace-nowrap rounded-md border border-line px-2.5 py-1 text-[12.5px] text-muted hover:border-line-strong hover:text-paper disabled:opacity-50"
     >
-      {label}
+      <span className={copied ? "invisible" : undefined}>复制</span>
+      {copied && <span className="absolute inset-0 grid place-items-center text-[#a9cf92]">✓</span>}
     </button>
   );
 }
