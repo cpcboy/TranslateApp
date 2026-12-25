@@ -197,19 +197,36 @@ function cleanSynonyms(items: unknown[], term: string): string[] {
 /** 说有错，但没有一条在原文里对得上：不能当成「没有错误」，值得再问一次 */
 const allIssuesLost = (notes: StudyNotes) => notes.issues.length === 0 && notes.droppedIssues > 0;
 
+/** 错误、词汇各自列全了没有：没写完的都不算，有略过的只算它自己那一半不全 */
+export const issuesWhole = (notes: StudyNotes) => !notes.truncated && notes.droppedIssues === 0;
+export const wordsWhole = (notes: StudyNotes) => !notes.truncated && notes.dropped === notes.droppedIssues;
+
+/** 错误要不要换成后一次的。`recheck`：用户按了「重试」，要的是重新看一遍 */
+function takesLaterIssues(first: StudyNotes, second: StudyNotes, recheck: boolean): boolean {
+  const more = second.issues.length - first.issues.length;
+  if (!issuesWhole(first)) return more >= 0;
+  // 前一次列全了：原来那几条得都在，才换；按了重试、后一次也列全了的除外（多出来的错误这样才去得掉）
+  const covers = first.issues.every((a) => second.issues.some((b) => b.fragment === a.fragment));
+  if (issuesWhole(second)) return recheck || covers;
+  // 后一次没列全：更多才换。说有错却一条都对不上原文的也换，不能再说「没发现错误」
+  return more > 0 ? covers : more === 0 && allIssuesLost(second);
+}
+
 /**
- * 两次问来的合成一份，各取所长。前一份说过有错（哪怕对不上原文），后一份就得也找出错来才算数：
- * 不能拿一句「没有错误」把它盖掉。词汇用后一份的，后一份没有就用前一份的。
+ * 两次问来的合成一份，错误和词汇分开挑。错误见 takesLaterIssues；词汇用多的那份，一样多用后一次的。
+ * 后一次把错误列全了，或者哪一次把词汇列全过，那一半的「没写完、略过」就不用再说，也不用再问。
  */
-export function combine(first: StudyNotes, second: StudyNotes): StudyNotes {
-  const reported = first.issues.length > 0 || first.droppedIssues > 0;
-  const issues = second.issues.length > 0 || !reported ? second : first;
-  const words = second.vocab.length > 0 || first.vocab.length === 0 ? second : first;
+export function combine(first: StudyNotes, second: StudyNotes, recheck = false): StudyNotes {
+  const issues = takesLaterIssues(first, second, recheck) ? second : first;
+  const words = second.vocab.length >= first.vocab.length ? second : first;
+  const checked = issuesWhole(second) ? second : issues;
+  const listed = [second, first].find(wordsWhole) ?? words;
   return {
     ...issues,
     vocab: words.vocab,
-    dropped: issues.droppedIssues + (words.dropped - words.droppedIssues),
-    truncated: issues.truncated || words.truncated,
+    droppedIssues: checked.droppedIssues,
+    dropped: checked.droppedIssues + (listed.dropped - listed.droppedIssues),
+    truncated: checked.truncated || listed.truncated,
   };
 }
 
@@ -238,7 +255,8 @@ export async function fetchStudyNotes(
     const second = await ask(0.2);
     if (!second.ok) return fallback ?? giveUp(`模型的回复不符合格式（${second.reason}）`);
     if (!fallback) return second.notes;
-    return second.notes.english ? combine(fallback, second.notes) : fallback;
+    // 说有错的那份当后一次：不能拿一句「没有错误」把它盖掉
+    return second.notes.english ? combine(second.notes, fallback) : fallback;
   } catch (err) {
     if (fallback) return fallback;
     throw err;

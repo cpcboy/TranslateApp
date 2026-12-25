@@ -3,7 +3,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 const ipc = vi.hoisted(() => ({ studyNotes: vi.fn() }));
 vi.mock("./ipc", () => ({ api: ipc }));
 
-import { combine, fetchStudyNotes, parseStudyNotes, type StudyNotes } from "./studyNotes";
+import { combine, fetchStudyNotes, issuesWhole, parseStudyNotes, wordsWhole, type StudyNotes } from "./studyNotes";
 
 const TEXT = "He go to school yesterday and discuss about the plan.";
 const issue = (over: Record<string, unknown> = {}) => ({
@@ -241,6 +241,66 @@ describe("取学习笔记：重试与降级", () => {
 
     ipc.studyNotes.mockReset().mockResolvedValueOnce(sent(lost)).mockResolvedValueOnce(sent(reply({ vocab: [] })));
     expect(await fetchStudyNotes(request)).toMatchObject({ issues: [issue()], vocab: [word()], dropped: 0 });
+  });
+
+  it("自动重试的那次词少、断在半路：第一次给的词都留着", async () => {
+    const many = reply({ issues: [issue({ fragment: "She goed" })], vocab: ["discuss", "plan", "school"].map((term) => word({ term })) });
+    const stub = reply({ vocab: [word()] });
+    for (const second of [sent(stub), sent(stub.slice(0, -1), { finish_reason: "length" })]) {
+      ipc.studyNotes.mockReset().mockResolvedValueOnce(sent(many)).mockResolvedValueOnce(second);
+      const merged = await fetchStudyNotes(request);
+      expect(merged.issues).toEqual([issue()]);
+      expect(merged.vocab.map((item) => item.term)).toEqual(["discuss", "plan", "school"]);
+    }
+  });
+
+  it("combine：怎么合都不丢词；列全了的错误只有同样列全了、或者更多的才换得掉；哪一半列全过一次就不再算不全", () => {
+    const wrong = (count: number) => Array.from({ length: count }, (_, at) => ({ ...issue(), fragment: `f${at}` }));
+    const words = (count: number) => Array.from({ length: count }, (_, at) => ({ ...word(), term: `t${at}` }));
+    const all: StudyNotes[] = [];
+    for (const issues of [0, 1, 3]) {
+      for (const vocab of [0, 1, 4]) {
+        for (const droppedIssues of [0, 1]) {
+          for (const droppedWords of [0, 1]) {
+            for (const truncated of [false, true]) {
+              all.push({ ...parse(reply()), issues: wrong(issues), vocab: words(vocab), droppedIssues, dropped: droppedIssues + droppedWords, truncated });
+            }
+          }
+        }
+      }
+    }
+    for (const first of all) {
+      for (const second of all) {
+        const merged = combine(first, second, true);
+        const label = JSON.stringify([first, second].map((n) => [n.issues.length, n.vocab.length, n.droppedIssues, n.dropped, n.truncated]));
+        expect(merged.vocab.length, label).toBe(Math.max(first.vocab.length, second.vocab.length));
+        if (!issuesWhole(second)) expect(merged.issues.length, label).toBeGreaterThanOrEqual(first.issues.length);
+        if (!issuesWhole(first) && first.issues.length === second.issues.length) expect(merged.issues, label).toBe(second.issues);
+        if (issuesWhole(first) && issuesWhole(second)) {
+          expect(merged.issues, label).toBe(second.issues);
+          // 没按重试：错误只多不少
+          expect(combine(first, second).issues.length, label).toBe(Math.max(first.issues.length, second.issues.length));
+        }
+        // 后一份是全的：合出来也是全的，不会没完没了地重问
+        if (issuesWhole(second) && wordsWhole(second)) expect(merged, label).toMatchObject({ dropped: 0, droppedIssues: 0, truncated: false });
+        // 说「没发现错误」，得真有一份列全了、说没有错
+        if (merged.issues.length === 0 && issuesWhole(merged)) {
+          expect([first, second].some((n) => n.issues.length === 0 && issuesWhole(n)), label).toBe(true);
+        }
+      }
+    }
+  });
+
+  it("combine：没列全的那份要换掉列全了的，得把原来那几条都带上；不然原来的错误就悄悄没了", () => {
+    const list = (...fragments: string[]) => ({ ...parse(reply()), issues: fragments.map((fragment) => ({ ...issue(), fragment })) });
+    const names = (notes: StudyNotes) => notes.issues.map((item) => item.fragment);
+    const cut = { truncated: true };
+    expect(names(combine(list("x"), { ...list("y", "z"), ...cut }, true))).toEqual(["x"]);
+    expect(names(combine(list("x"), { ...list("y", "x"), ...cut }, true))).toEqual(["y", "x"]);
+    expect(names(combine(list(), { ...list("y"), ...cut }, true))).toEqual(["y"]); // 说没有错，这次找出来了
+    // 自动重问也是：全的、但漏了原来的，不换
+    expect(names(combine(list("x"), list("y", "z")))).toEqual(["x"]);
+    expect(names(combine(list("x"), list("y", "x")))).toEqual(["y", "x"]);
   });
 
   it("combine：前一份没说过有错，就用后一份的结论", () => {

@@ -100,7 +100,7 @@ describe("LongTextView 的接线", () => {
 
   it("学习笔记：要不要由 studyRequest 按 Rust 认的语言定；模型说不是英文就当没有；波浪线用同一份结果", () => {
     expect(longTextView).toContain("const request = studyRequest({ busy, text, source, error, incomplete, languages });");
-    expect(longTextView).toContain("useStudyNotes(request, source, busy)");
+    expect(longTextView).toContain('useStudyNotes(request, source, busy, sourceLang === "en")');
     expect(longTextView).toContain('found?.status === "done" && !found.notes.english && !found.notes.disputed ? null : found');
     expect(longTextView).toContain('study?.status === "done" ? study.notes.issues : NO_ISSUES');
     expect(longTextView).toContain("check={studyChecks}");
@@ -108,9 +108,8 @@ describe("LongTextView 的接线", () => {
     expect(longTextView).toContain("toggled?.source === source ? toggled.open : source.length <= STUDY_OPEN_CHARS");
   });
 
-  it("学习笔记出现、展开、收起时认下两栏的位置：浏览器的回夹不带动另一栏", () => {
-    expect(longTextView).toContain("if (leftRef.current && rightRef.current) scrollSync.hold(leftRef.current, rightRef.current); }, [busy, studyShape, scrollSync]);");
-    expect(longTextView).toContain("const studyShape = `${study?.status ?? \"none\"}-${studyOpen}`;");
+  it("学习笔记出现、展开、收起、换了内容时认下两栏的位置：浏览器的回夹不带动另一栏", () => {
+    expect(longTextView).toContain("if (leftRef.current && rightRef.current) scrollSync.hold(leftRef.current, rightRef.current); }, [busy, study, studyOpen, scrollSync]);");
   });
 
   it("两栏标题标语种", () => {
@@ -134,7 +133,8 @@ describe("设置页换了模型，学习笔记作废", () => {
 
   it("切换服务：作废；保存配置：只有正在用的、地址或模型真的变了才作废，来一趟设置不重新花钱", () => {
     expect(settings).toContain("await api.setActiveProvider(selected.id); forgetStudyNotes();");
-    expect(settings).toContain("if (selected.active && (baseUrl !== selected.base_url || model !== selected.model)) forgetStudyNotes();");
+    // 和「没保存」的提示用同一个比法：末尾多个斜杠、空格，存下来是一样的，不算换
+    expect(settings).toContain('if (selected.active && isUnsavedForm(selected, { baseUrl, model, key: "" })) forgetStudyNotes();');
     expect(settings.match(/forgetStudyNotes\(\)/g)).toHaveLength(2);
   });
 });

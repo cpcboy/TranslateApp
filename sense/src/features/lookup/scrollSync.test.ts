@@ -307,6 +307,129 @@ describe("两栏同步滚动", () => {
       expect(left.scrollTop).toBeLessThan(10);
     });
 
+    /** 展开着读到靠后，再收起：短的那栏被夹到底（1657），长的停在 3600，离底还有 214 */
+    const clamped = () => {
+      let now = 0;
+      const left = pane(4400, 315);
+      const right = pane(2243, 315);
+      const sync = createScrollSync(() => (now += 2000));
+      left.scrollTop = 3600;
+      sync(left, right);
+      left.clientHeight = right.clientHeight = 586;
+      right.scrollTop = 1657;
+      sync.hold(left, right);
+      const to = (top: number) => {
+        right.scrollTop = top;
+        sync(right, left);
+        return left.scrollTop;
+      };
+      return { to };
+    };
+
+    it("一栏被夹在底上：往回滚 1px、滚回去，对方都不跳", () => {
+      const { to } = clamped();
+      expect(Math.abs(to(1657) - 3600)).toBeLessThan(1); // 迟到的回夹事件，没人滚
+      expect(3600 - to(1656)).toBeGreaterThan(0);
+      expect(3600 - to(1655)).toBeLessThan(6);
+      expect(to(1657) - 3600).toBeLessThan(12);
+    });
+
+    it("一栏被夹在底上：滚开一段再回来，两栏一起到底；一路上对方最多走平时的两倍快", () => {
+      const { to } = clamped();
+      let last = 3600;
+      let fastest = 0;
+      for (const top of [...Array(30).keys()].map((n) => 1657 - n * 10).concat([...Array(30).keys()].map((n) => 1367 + n * 10))) {
+        const next = to(top);
+        fastest = Math.max(fastest, Math.abs(next - last));
+        last = next;
+      }
+      expect(last).toBeCloseTo(3814);
+      expect(fastest).toBeLessThan((10 * 3814 * 2) / 1657 + 1);
+    });
+
+    it("栏高变了、没人来说一声（语言选择器、输入框长高、拖窗口）：没人滚就不动，滚一点对方也只动一点", () => {
+      for (const [contentLeft, contentRight, change] of [[2000, 1000, -200], [1600, 900, -90], [2000, 1000, 120], [3000, 5200, -240]]) {
+        let now = 0;
+        const left = pane(contentLeft, 500);
+        const right = pane(contentRight, 500);
+        const sync = createScrollSync(() => (now += 2000));
+        const resize = (height: number) => {
+          for (const box of [left, right]) {
+            box.clientHeight = height;
+            box.scrollTop = Math.min(box.scrollTop, box.scrollHeight - height); // 浏览器的回夹
+          }
+        };
+        const scroll = (by: number) => {
+          const before = right.scrollTop;
+          left.scrollTop += by;
+          sync(left, right);
+          return right.scrollTop - before;
+        };
+        scroll(600);
+        resize(350); // 笔记展开：认下
+        sync.hold(left, right);
+        for (const height of [350 + change, 350]) {
+          resize(height);
+          const stay = [left.scrollTop, right.scrollTop];
+          sync(right, left); // 迟到的回夹事件，没人滚
+          expect(left.scrollTop).toBeCloseTo(stay[0]);
+          const share = (10 * (right.scrollHeight - height)) / (left.scrollHeight - height);
+          const moved = scroll(10);
+          expect(moved, `${contentLeft}/${contentRight} ${height}`).toBeGreaterThanOrEqual(0);
+          expect(moved, `${contentLeft}/${contentRight} ${height}`).toBeLessThan(share * 2 + 1);
+        }
+      }
+    });
+
+    /** 对齐着停在 `top`，时间每次走 2 秒（回响都过期） */
+    const alignedAt = (top: number, contents: [number, number], height: number) => {
+      let now = 0;
+      const left = pane(contents[0], height);
+      const right = pane(contents[1], height);
+      const sync = createScrollSync(() => (now += 2000));
+      left.scrollTop = top;
+      sync(left, right);
+      const resize = (box: typeof left, to: number) => {
+        box.clientHeight = to;
+        box.scrollTop = Math.min(box.scrollTop, Math.max(0, box.scrollHeight - to));
+      };
+      return { left, right, sync, resize };
+    };
+
+    it("只有一栏变矮（右栏底下冒出「译文不完整」）：滚另一栏也不跳", () => {
+      const { left, right, sync, resize } = alignedAt(1200, [2700, 1520], 500);
+      resize(right, 300);
+      const before = right.scrollTop;
+      left.scrollTop += 10;
+      sync(left, right);
+      expect(right.scrollTop - before).toBeGreaterThan(0);
+      expect(right.scrollTop - before).toBeLessThan(15);
+    });
+
+    it("收起又展开、中间没滚：高度和原来一样，可是被夹过一次；从夹完的位置接着，不跳回去", () => {
+      for (const top of [3600, 3900]) {
+        const { left, right, sync, resize } = alignedAt(top, [4400, 2243], 315);
+        for (const height of [586, 315]) {
+          for (const box of [left, right]) resize(box, height);
+          sync.hold(left, right);
+        }
+        const before = [left.scrollTop, right.scrollTop];
+        left.scrollTop -= 2;
+        sync(left, right);
+        expect(Math.abs(right.scrollTop - before[1]), `${top}`).toBeLessThan(4);
+      }
+    });
+
+    it("译文短得本来不用滚，栏变矮之后要滚了：不算内容重排，对方不跳", () => {
+      const { left, right, sync, resize } = alignedAt(1500, [3000, 450], 500);
+      Object.defineProperty(right, "scrollHeight", { get: () => Math.max(450, right.clientHeight) }); // 浏览器就是这么算的
+      sync(left, right);
+      for (const box of [left, right]) resize(box, 250);
+      left.scrollTop += 5;
+      sync(left, right);
+      expect(right.scrollTop).toBeLessThan(5);
+    });
+
     it("还没同步过、内容重排过、新开始一次翻译：仍按整篇的比例", () => {
       const ratio = (left: ReturnType<typeof pane>, right: ReturnType<typeof pane>) =>
         (left.scrollTop / (left.scrollHeight - left.clientHeight)) * (right.scrollHeight - right.clientHeight);
@@ -317,6 +440,7 @@ describe("两栏同步滚动", () => {
       reflowed.right.scrollHeight = 1700;
       const restarted = expanded();
       restarted.sync.reset();
+      for (const { left, right } of [never, restarted]) left.clientHeight = right.clientHeight = 300; // 之后栏高又变了，也一样
       for (const { left, right, sync } of [never, reflowed, restarted]) {
         left.scrollTop = 1100;
         sync(left, right);

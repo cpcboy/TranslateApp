@@ -1,11 +1,14 @@
 import { useEffect, useSyncExternalStore } from "react";
 import { useLookup } from "../../lib/store";
-import { combine, fetchStudyNotes, type StudyNotes, type StudyRequest } from "../../lib/studyNotes";
+import { combine, fetchStudyNotes, issuesWhole, wordsWhole, type StudyNotes, type StudyRequest } from "../../lib/studyNotes";
 
 export type StudyState =
   | { status: "loading" }
-  /** `again`：已有笔记、又问了一次。正在问，或者这次没成（原因）；原来的笔记一直留着 */
-  | { status: "done"; notes: StudyNotes; again?: "loading" | { message: string } }
+  /**
+   * `again`：已有笔记、又问了一次。正在问，或者问完了要说一声的话。
+   * `failed` 是没问成（断网、没填 Key），笔记原样留着；不是 `failed` 的是问成了，但有一部分没换
+   */
+  | { status: "done"; notes: StudyNotes; again?: "loading" | { message: string; failed: boolean } }
   | { status: "error"; message: string };
 
 const keyOf = (request: StudyRequest) => `${request.check ? "check" : "vocab"}\n${request.text}`;
@@ -15,7 +18,7 @@ const keyOf = (request: StudyRequest) => `${request.check ? "check" : "vocab"}\n
  * 不然每去一趟设置就重新花一次请求。还在路上的也算在内：回来接着等，不再问一遍。
  */
 const cache = new Map<string, StudyState>();
-/** 出错的、不全的、模型说不是英文的：先留着，下次译到这段文字时重新问 */
+/** 出错的、不全的、模型说不是英文的：先留着，下次译到这段文字时重新问（不是英文、又有英文译文的不问，直接从译文里挑词） */
 const redo = new Set<string>();
 const listeners = new Set<() => void>();
 let version = 0;
@@ -39,16 +42,33 @@ function notify() {
   for (const listener of listeners) listener();
 }
 
-function markRedo(unfit: (state: StudyState) => boolean) {
-  for (const [key, state] of cache) if (unfit(state)) redo.add(key);
-}
 /** 还在路上：不能淘汰，也不用再问 */
 const pending = (state: StudyState) => state.status === "loading" || (state.status === "done" && state.again === "loading");
-const failed = (state: StudyState) => state.status === "error";
 const incomplete = (notes: StudyNotes) => notes.truncated || notes.dropped > 0;
-/** 说不是英文的没有面板、也就没有「重试」：再译一次是唯一能让它重新看一眼的办法 */
+/** 没问成、手上又没有全的 */
+const failed = (state: StudyState) =>
+  state.status === "error" ||
+  (state.status === "done" && typeof state.again === "object" && state.again.failed && incomplete(state.notes));
+/** 说不是英文的多半没有面板、也就没有「重试」：再译一次，让它重新看一眼 */
 const unsettled = (state: StudyState) =>
   failed(state) || (state.status === "done" && !pending(state) && (incomplete(state.notes) || !state.notes.english));
+
+/** 重新开始：不合格的记下来重新问；上一次重新检查时说的话是上一次的事，不留着 */
+function startOver(unfit: (state: StudyState) => boolean) {
+  for (const [key, state] of cache) {
+    if (unfit(state)) redo.add(key);
+    if (state.status === "done" && typeof state.again === "object") cache.set(key, { status: "done", notes: state.notes });
+  }
+  notify();
+}
+
+/** 刚用过的排到最后：满了以后先淘汰最久没用的 */
+function touch(key: string) {
+  const state = cache.get(key);
+  if (!state) return;
+  cache.delete(key);
+  cache.set(key, state);
+}
 
 /** 换了模型：旧模型的笔记不作数。还在路上的回复也不要了（`era` 对不上就丢掉） */
 export function forgetStudyNotes(): void {
@@ -58,43 +78,60 @@ export function forgetStudyNotes(): void {
   notify();
 }
 
-/** 手上有笔记时又问来一份：更好才换，不然说明为什么没换 */
-function settle(kept: StudyNotes | null, notes: StudyNotes): StudyState {
+/** 手上有笔记时又问来一份：怎么合见 combine；有一部分还是原来的，说明为什么 */
+function settle(kept: StudyNotes | null, notes: StudyNotes, pressed: boolean): StudyState {
   if (!kept) return { status: "done", notes };
-  const keep = (message: string): StudyState => ({ status: "done", notes: kept, again: { message } });
-  if (!notes.english) return keep("模型这次说这段不是英文");
-  // 原来那份是全的：用户要的是重新看一遍，整份换掉，多出来的错误才去得掉
-  if (!incomplete(kept)) return { status: "done", notes };
-  if (notes.issues.length < kept.issues.length) return keep("这次找出来的还不如原来的多");
-  return { status: "done", notes: combine(kept, notes) };
+  const say = (merged: StudyNotes, message: string): StudyState => ({
+    status: "done",
+    notes: merged,
+    again: { message, failed: false },
+  });
+  if (!notes.english) return say(kept, "模型这次说这段不是英文，留着原来的");
+  const merged = combine(kept, notes, pressed);
+  const oldIssues = merged.issues === kept.issues && kept.issues.length > 0;
+  const oldWords = merged.vocab === kept.vocab;
+  if (!oldIssues && !oldWords) return { status: "done", notes: merged };
+  let why = "这次给的词更少";
+  if (!(oldIssues ? issuesWhole : wordsWhole)(notes)) why = "这次的回复不全";
+  else if (oldIssues) why = notes.issues.length < kept.issues.length ? "这次找出来的更少" : "这次找出来的不一样";
+  const what = oldIssues && oldWords ? "" : oldIssues ? "写错的地方" : "词汇";
+  return say(merged, `${why}，${what}留着原来的`);
 }
 
-function ask(request: StudyRequest, source: string) {
+/** `pressed`：用户按了「重试」，不是自动重问 */
+function ask(request: StudyRequest, source: string, pressed = false) {
   const key = keyOf(request);
+  const my = era;
   redo.delete(key);
   if (!cache.has(key) && cache.size >= KEEP) {
     const oldest = [...cache].find(([, state]) => !pending(state));
-    if (oldest) cache.delete(oldest[0]);
+    if (oldest) {
+      cache.delete(oldest[0]);
+      redo.delete(oldest[0]);
+    }
   }
   // 还有没有人要：看 store 里现在是不是这一篇，不看组件在不在（去设置页时组件不在，这一篇还在）。
-  // 换了一篇、退出了阅读视图，不合格的回复就不再重试
+  // 换了一篇、退出了阅读视图、换了模型，不合格的回复就不再重试。
+  // 只要词汇的按译文存，也按译文看：两篇原文译成同一句时，后一篇也在等这份回复
   const wanted = () => {
+    if (my !== era) return false;
     const now = useLookup.getState();
-    return now.longSource === source && (request.check || now.longText === request.text);
+    return request.check ? now.longSource === source : now.longText === request.text;
   };
-  // 已经有笔记了：问的时候、没问成的时候都留着，花过钱的东西不能因为再问一次就没了
+  // 已经有笔记了：问的时候、没问成的时候都留着；问成了换不换见 settle
   const before = cache.get(key);
   const kept = before?.status === "done" && before.notes.english ? before.notes : null;
-  const my = era;
   put(key, kept ? { status: "done", notes: kept, again: "loading" } : { status: "loading" });
-  void fetchStudyNotes(request, wanted).then(
+  // 上次确认过是英文的还算数：刚开始重新翻译、语种还没发来时点「重试」，手上没有这一条
+  const known = before?.status === "done" && before.notes.disputed;
+  void fetchStudyNotes(known ? { ...request, confirmed: true } : request, wanted).then(
     (notes) => {
-      if (my === era) put(key, settle(kept, notes));
+      if (my === era) put(key, settle(kept, notes, pressed));
     },
     (err) => {
       if (my !== era) return;
       const message = String(err).replace(/^Error:\s*/, "").replace(/[。.\s]+$/, "");
-      if (kept) put(key, { status: "done", notes: kept, again: wanted() ? { message } : undefined });
+      if (kept) put(key, { status: "done", notes: kept, again: wanted() ? { message, failed: true } : undefined });
       else put(key, wanted() ? { status: "error", message } : null);
     },
   );
@@ -103,38 +140,42 @@ function ask(request: StudyRequest, source: string) {
 /**
  * 学习笔记的取用。`request` 为 null（还在翻译、没写完、两端都不是英文）时不问；
  * 但原文没变，之前从原文里挑出来的笔记仍然是对的，照旧给出来（重新翻译、点了停止、断网时都不收走）。
- * `check` 说的是给出来的这一份有没有挑错。
+ * `check` 说的是给出来的这一份有没有挑错；`confirmed` 是 Rust 确认了原文是英文（没有 `request` 时点「重试」要用）。
  */
 export function useStudyNotes(
   request: StudyRequest | null,
   source: string,
   busy: boolean,
+  confirmed: boolean,
 ): { study: StudyState | null; check: boolean; retry: () => void } {
   useSyncExternalStore(subscribe, snapshot, snapshot);
 
   let wantedNow = request;
   const first = request ? cache.get(keyOf(request)) : undefined;
-  if (request?.translation && first?.status === "done" && !first.notes.english && !redo.has(keyOf(request))) {
-    wantedNow = { text: request.translation, check: false }; // 原文不是英文：改从英文译文里挑词
+  if (request?.translation && first?.status === "done" && !first.notes.english) {
+    wantedNow = { text: request.translation, check: false }; // 原文不是英文，问过就不再问：改从英文译文里挑词
   }
   const askKey = wantedNow ? keyOf(wantedNow) : null;
 
-  // 出过错的，回到这个界面就重新问（多半是刚去设置页填了 Key）
-  useEffect(() => markRedo(failed), []);
-  // 新开始一次翻译：出错的、不全的、说不是英文的，都重新问
+  // 没问成的，回到这个界面就重新问（多半是刚去设置页填了 Key）；手上那份是全的，就不再花钱，只把旧话收走
+  useEffect(() => startOver(failed), []);
+  // 新开始一次翻译：不合格的记下来，译完重新问
   useEffect(() => {
-    if (busy) markRedo(unsettled);
+    if (busy) startOver(unsettled);
   }, [busy, source]);
   useEffect(() => {
-    if (wantedNow && askKey !== null && (!cache.has(askKey) || redo.has(askKey))) ask(wantedNow, source);
+    if (!request || !wantedNow || askKey === null) return;
+    touch(keyOf(request)); // 原文问过的那份也在用：别让它自己的词汇把它挤掉
+    touch(askKey);
+    if (!cache.has(askKey) || redo.has(askKey)) ask(wantedNow, source);
   }, [askKey, source]);
 
-  const shown = wantedNow ?? { text: source, check: true };
+  const shown = wantedNow ?? { text: source, check: true, confirmed };
   const state = cache.get(keyOf(shown)) ?? null;
   return {
     // 上一次的报错说的是上一次的事，正在重新翻译时不留着；停了、断网了还是要说，不能悄悄没了
     study: busy && state?.status === "error" ? null : state,
     check: shown.check,
-    retry: () => ask(shown, source),
+    retry: () => ask(shown, source, true),
   };
 }

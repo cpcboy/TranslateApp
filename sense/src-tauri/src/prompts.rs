@@ -171,6 +171,7 @@ mod tests {
         let system = study_system();
         assert!(system.contains(r#"只输出 {"english":false}"#), "不是英文时要能说出来，不许硬挑错");
         assert!(system.contains("check 为 false 时，issues 一律是 []"), "模型自己的译文不挑错");
+        assert!(system.contains("只在 check 为 true 时判断") && system.contains("check 为 false 时跳过这一步"), "应用自己译的英文里有拼音，也不能说不是英文");
         assert!(system.contains("逐字连续"), "fragment 要能在原文里原样搜到");
         for kind in ["名词单复数", "代词", "动词形式", "缺词"] {
             assert!(system.matches(kind).count() >= 2, "{kind}：既要算错误，也要说清归到 other");

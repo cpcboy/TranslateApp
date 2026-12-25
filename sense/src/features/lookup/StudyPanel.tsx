@@ -16,7 +16,7 @@ export function studySummary(study: StudyState, check: boolean): string {
   if (study.notes.dropped > 0) parts.push(`略过 ${study.notes.dropped} 条`);
   if (study.notes.truncated) parts.push("没写完");
   if (study.again === "loading") parts.push("正在重新检查…");
-  else if (study.again) parts.push("重新检查没成，留着原来的");
+  else if (study.again) parts.push(study.again.failed ? "重新检查没成，留着原来的" : "又查了一次");
   return parts.join(" · ") || "没有要记的词";
 }
 
@@ -184,9 +184,11 @@ function Words({ notes, wide }: { notes: StudyNotes; wide: boolean }) {
 }
 
 /** 降级要明说 */
-function Caveat({ notes, again }: { notes: StudyNotes; again?: "loading" | { message: string } }) {
+function Caveat({ notes, again }: { notes: StudyNotes; again?: "loading" | { message: string; failed: boolean } }) {
   const parts: string[] = [];
-  if (again && again !== "loading") parts.push(`重新检查没成：${again.message}，上面是原来的笔记`);
+  if (again && again !== "loading") {
+    parts.push(again.failed ? `重新检查没成：${again.message}，上面是原来的笔记` : `又查了一次：${again.message}`);
+  }
   if (notes.capped) parts.push(`最多列 ${MAX_ISSUES} 处，后面可能还有没列出来的错误`);
   if (notes.dropped > 0) parts.push(`有 ${notes.dropped} 条格式不对或在原文里找不到，已略过`);
   if (notes.truncated) parts.push("模型没有写完，内容可能不全");

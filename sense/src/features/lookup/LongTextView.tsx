@@ -102,7 +102,8 @@ export function LongTextView({
 
   // 学习笔记放在译文之后（先出译文，笔记后到）：要不要、拿哪一段去要，规则见 studyRequest
   const request = studyRequest({ busy, text, source, error, incomplete, languages });
-  const { study: found, check: studyChecks, retry: retryStudy } = useStudyNotes(request, source, busy);
+  const sourceLang = confirmedSourceCode(languages);
+  const { study: found, check: studyChecks, retry: retryStudy } = useStudyNotes(request, source, busy, sourceLang === "en");
   // 模型说这段不是英文：当没有这回事。Rust 确认是英文的除外，那得说一声没检查
   const study = found?.status === "done" && !found.notes.english && !found.notes.disputed ? null : found;
   const issues = study?.status === "done" ? study.notes.issues : NO_ISSUES;
@@ -113,7 +114,6 @@ export function LongTextView({
   // 真正画出来的标记数，不是模型给的问题条数
   const marks = useMemo(() => markedCount(source, issues), [source, issues]);
   const titles = paneTitles(languages);
-  const sourceLang = confirmedSourceCode(languages);
 
   const leftRef = useRef<HTMLDivElement>(null);
   const rightRef = useRef<HTMLDivElement>(null);
@@ -230,13 +230,12 @@ export function LongTextView({
   useLayoutEffect(() => {
     if (!busy && rightRef.current) scrollSync.hold(rightRef.current);
   }, [busy, text, scrollSync]);
-  // 学习笔记出现、展开、收起会改变两栏的高度：变高时浏览器可能把停在底部的那一栏往回夹。
+  // 学习笔记出现、展开、收起、换了内容，都会改变两栏的高度：变高时浏览器可能把停在底部的那一栏往回夹。
   // 同样不是用户滚的，两栏的位置都认下来，不许互相带动；高度变了比例也跟着变，所以还要以这两个位置为准接着同步
-  const studyShape = `${study?.status ?? "none"}-${studyOpen}`;
   useLayoutEffect(() => {
     if (busy) return;
     if (leftRef.current && rightRef.current) scrollSync.hold(leftRef.current, rightRef.current);
-  }, [busy, studyShape, scrollSync]);
+  }, [busy, study, studyOpen, scrollSync]);
 
   const copy = async (which: "source" | "target", value: string) => {
     if (!value) return;

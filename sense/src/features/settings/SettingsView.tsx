@@ -224,7 +224,7 @@ export function SettingsView({ onBack, update }: { onBack: () => void; update: U
               guard("save", async () => {
                 await api.saveProvider(selected.id, baseUrl, model);
                 // 正在用的换了地址或模型：旧模型的学习笔记不作数。没换就留着，免得来一趟设置就重新花钱
-                if (selected.active && (baseUrl !== selected.base_url || model !== selected.model)) forgetStudyNotes();
+                if (selected.active && isUnsavedForm(selected, { baseUrl, model, key: "" })) forgetStudyNotes();
                 await refresh();
                 setNotice({ ok: true, text: "配置已保存" });
               })

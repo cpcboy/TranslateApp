@@ -77,10 +77,14 @@ describe("学习笔记面板", () => {
     expect(asking).toContain("He went");
     expect(asking).toContain("正在重新检查");
     expect(asking).toMatch(/<button[^>]*disabled=""[^>]*>重试/);
-    const failed = { ...notes(), again: { message: "断网" } } as StudyState;
+    const failed = { ...notes(), again: { message: "断网", failed: true } } as StudyState;
     expect(render(failed)).toContain("He went");
     expect(render(failed)).toContain("重新检查没成：断网，上面是原来的笔记");
     expect(render(failed, { open: false })).toContain("重新检查没成"); // 收起时也看得见
+    // 问成了、只是没换：不说「没成」
+    const same = { ...notes(), again: { message: "这次找出来的更少，留着原来的", failed: false } } as StudyState;
+    expect(render(same)).toContain("又查了一次：这次找出来的更少，留着原来的");
+    expect(render(same) + render(same, { open: false })).not.toContain("没成");
   });
 
   it("模型说不是英文、其实确认是：说一声没检查，给重试，不说「没发现错误」", () => {

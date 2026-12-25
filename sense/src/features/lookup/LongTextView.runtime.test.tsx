@@ -12,6 +12,12 @@ vi.mock("react", async (original) => {
     rt.cells[rt.idx] ??= make();
     return rt.cells[rt.idx++];
   };
+  const effect = (fn: () => void, deps: unknown[]) => {
+    const state = cell(() => ({}));
+    const last = state.deps as unknown[] | undefined;
+    if (!last?.every((dep, at) => Object.is(dep, deps[at]))) rt.effects.push(fn);
+    state.deps = deps;
+  };
   return {
     ...(await original<typeof import("react")>()),
     useState: (init: unknown) => {
@@ -26,13 +32,8 @@ vi.mock("react", async (original) => {
     useContext: () => 1,
     useMemo: (make: () => unknown) => make(),
     useCallback: (fn: unknown) => fn,
-    useLayoutEffect: () => {},
-    useEffect: (fn: () => void, deps: unknown[]) => {
-      const state = cell(() => ({}));
-      const last = state.deps as unknown[] | undefined;
-      if (!last?.every((dep, at) => Object.is(dep, deps[at]))) rt.effects.push(fn);
-      state.deps = deps;
-    },
+    useLayoutEffect: effect,
+    useEffect: effect,
     useSyncExternalStore: (subscribe: (listener: () => void) => () => void, get: () => unknown) => {
       const seen = get();
       rt.off();
@@ -45,6 +46,8 @@ vi.mock("react", async (original) => {
 });
 const lib = vi.hoisted(() => ({ fetchStudyNotes: vi.fn() }));
 vi.mock("../../lib/studyNotes", async (original) => ({ ...(await original<object>()), ...lib }));
+const sync = vi.hoisted(() => ({ hold: vi.fn() }));
+vi.mock("./scrollSync", () => ({ createScrollSync: () => Object.assign(() => {}, { hold: sync.hold, reset() {} }) }));
 vi.stubGlobal("window", { addEventListener() {}, removeEventListener() {} });
 
 import { useLookup } from "../../lib/store";
@@ -68,6 +71,7 @@ const en = { code: "en", name: "英文", native: "English" };
 const zh = { code: "zh", name: "中文", native: "中文" };
 let source = "";
 let confident = true;
+let busy = false;
 let round = 0;
 let tree: ReactNode;
 
@@ -76,7 +80,7 @@ const paint = () => {
     rt.idx = 0;
     rt.dirty = false;
     const languages: LanguagePair = { source: en, source_confident: confident, target: zh };
-    const props = { source, languages, text: "译文", busy: false, truncated: false, incomplete: null, error: null, autoTarget: true };
+    const props = { source, languages, text: "译文", busy, truncated: false, incomplete: null, error: null, autoTarget: true };
     tree = LongTextView({ ...props, onStop() {}, onRetry() {}, onBack() {} });
     for (const run of rt.effects.splice(0)) run();
   } while (rt.dirty);
@@ -95,6 +99,7 @@ const panel = () => walk(tree).find((element) => element.type === StudyPanel);
 const press = async (label: string) => {
   const button = walk(panel(), true).find((item) => item.type === "button" && [item.props.children].flat().includes(label));
   (button?.props.onClick as () => void)();
+  if (rt.dirty) paint(); // 点完先画一次（「正在重新检查」），回来了再画一次
   await refresh();
 };
 
@@ -107,6 +112,7 @@ beforeEach(() => {
   round += 1;
   source = `He go home ${round}.`;
   confident = true;
+  busy = false;
   Object.assign(rt, { cells: [], effects: [], dirty: false });
   lib.fetchStudyNotes.mockReset();
 });
@@ -127,7 +133,32 @@ it("收起、展开、重试三个按钮都接上了；重试没成，笔记还�
   expect(panel()?.props.open).toBe(true);
   await press("重试");
   expect(lib.fetchStudyNotes).toHaveBeenCalledTimes(2);
-  expect(panel()?.props.study).toEqual({ status: "done", notes: notes(), again: { message: "断网" } });
+  expect(panel()?.props.study).toEqual({ status: "done", notes: notes(), again: { message: "断网", failed: true } });
+});
+
+it("重试时面板换了内容，高度会变：每变一次都把两栏的位置认下来，不让浏览器的回夹带动另一栏", async () => {
+  lib.fetchStudyNotes.mockResolvedValueOnce(notes()).mockResolvedValueOnce(notes({ issues: [] }));
+  await open();
+  const panes = walk(tree).flatMap((element) => (element.props.scrollRef as { current: unknown } | undefined) ?? []);
+  expect(panes).toHaveLength(2);
+  for (const pane of panes) pane.current = {};
+  const both = () => sync.hold.mock.calls.filter((args) => args.length === 2).length;
+  const before = both();
+  await press("重试"); // 「正在重新检查」、换上新的：各一次
+  expect(panel()?.props.study).toMatchObject({ notes: { issues: [] } });
+  expect(both() - before).toBe(2);
+  await press("收起");
+  expect(both() - before).toBe(3);
+});
+
+it("确认是英文的，正在重新翻译时点重试：模型说不是英文，面板也还在，说没检查", async () => {
+  lib.fetchStudyNotes.mockImplementation(({ confirmed }) => Promise.resolve(notes({ english: false, disputed: confirmed === true, issues: [] })));
+  await open();
+  busy = true;
+  paint();
+  await press("重试");
+  expect(lib.fetchStudyNotes).toHaveBeenCalledTimes(2);
+  expect(panel()?.props.study).toMatchObject({ notes: { disputed: true } });
 });
 
 it("没生成时的重试也接上了", async () => {

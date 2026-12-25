@@ -96,6 +96,14 @@ describe("学习笔记什么时候要、拿哪一段去要", () => {
       JS: "const total = items.reduce((sum, item) => sum + item.price * item.qty, 0);\nconsole.log(total.toFixed(2));",
       SQL: "SELECT id, name, price FROM products WHERE price > 100 AND stock > 0 ORDER BY price DESC;",
       日志: "npm ERR! code ERESOLVE\nnpm ERR! ERESOLVE unable to resolve dependency tree\nnpm ERR! Found: react@19.0.0",
+      款号: "E24W1001\nE24W1002\nE24W1003",
+      带颜色尺码的款号: "EK24A01-BLK-M\nEK24A01-WHT-L",
+      运单号: "SF1234567890123\nJD0098765432\nYT8812345678901",
+      提交号: "2377f06\n0b52ae9\nb015124",
+      UUID: "550e8400-e29b-41d4-a716-446655440000\n6ba7b810-9dad-11d1-80b4-00c04fd430c8",
+      一行CSS: "margin: 10px 20px;\nfont-size: 14px;",
+      没有分号的JS: "for (const item of list) {\n  print(item)\n}",
+      短SQL: "SELECT id, name, price\nFROM products;",
       长文: "Helsingin kaupunki avasi maanantaina uuden kirjaston keskustassa. ".repeat(8),
     };
     for (const [name, source] of Object.entries(junk)) {
@@ -143,6 +151,37 @@ describe("学习笔记什么时候要、拿哪一段去要", () => {
       "He work in IBM.",
       "He is CEO of IBM.",
       "Please reply me ASAP.",
+      // 全大写的词多长都算：品牌、强调
+      "My company is EGGKA.",
+      "I got COVID yesterday.",
+      "He is REALLY angry.",
+      // 括号、书名号、引号，全角半角都有，后面不空格
+      "I am late（sorry）",
+      "I love 《Titanic》.",
+      "My name is「Lily」.",
+      "He love “Lily”brand.",
+      // 句点、冒号、分号后面不空格
+      "Sorry.I am late yesterday.",
+      "Mr.Li teach us English.",
+      "Today:I buy a book.",
+      "I am ill;go home.",
+      "I recieve your letter;",
+      "I buyed 3 apple;\nI buyed 2 book;",
+      "He say «go home».",
+      // 夹一个不是词的东西
+      "I love you <3",
+      "I am tired T_T",
+      "I love China🇨🇳",
+      "I wake up 7 a.m.",
+      // 列表、引用：用什么符号都一样
+      "* I go home\n* He go school",
+      "- I go home\n- He go school",
+      "> He go home",
+      // 只有两三个词的：一个符号没断开、没去掉，就不够了
+      "I like《Friends》",
+      "Love China🇨🇳",
+      "* recieve\n* tomorow",
+      "I am 170cm,55kg.",
     ]) {
       expect(studyRequest({ ...base, source, languages: pair("en", "zh", false) }), source).toEqual({ text: source, check: true });
     }

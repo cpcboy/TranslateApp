@@ -60,32 +60,33 @@ export function splitMarked(text: string, issues: StudyIssue[], used: Set<number
 /** 英文单词数：don't、well-known 各算一个 */
 const englishWords = (text: string) => text.match(/[A-Za-z]+(?:['’-][A-Za-z]+)*/g)?.length ?? 0;
 
-const EMOJI = /[\p{Extended_Pictographic}\p{Emoji_Modifier}\u200d\ufe0f]/gu;
-/** 逗号、叹号后面没空格就接着写：`Sorry,I am late.` */
-const GLUED = /(\p{L}[,!?])(?=\p{L})/gu;
-/** 中文输入法打出来的标点也断开：`letter。` */
-const BREAK = /[\s，。！？；：、～…—]+/;
-/** 一个词：可以带数字（5km、1990s），撇号打成 ’ ‘ ` ´ 的都认 */
-const WORD_TOKEN = /^[("'“‘«¿¡]*((?:\d+[.:,])*[\p{L}\d]+(?:['’‘`´-][\p{L}\d]+)*)[.,!?;:…"'”’»)~]*$/u;
+/** 表情，国旗也算 */
+const EMOJI = /[\p{Extended_Pictographic}\p{Emoji_Modifier}\p{Regional_Indicator}\u200d\ufe0f]/gu;
+/** 行首的列表符号、引用符号 */
+const BULLET = /^[ \t]*[*>•-][ \t]+/gm;
+/** 词与词之间：空白，中英文标点、引号、括号（后面没空格也断开）。句点只在大写字母、空白、引号前或结尾才断：`late.Sorry` 断，`a.com` 不断 */
+const BREAK = /[\s,!?;:()[\]"“”«»…~，。！？；：、（）《》「」『』【】]+|\.(?=[\p{Lu}\s."”’)]|$)/u;
+/** 一个词只有字母；撇号打成 ’ ‘ ` ´ 的都认。带数字的不是词 */
+const WORD = /^['‘’]?\p{L}+(?:['’‘`´-]\p{L}+)*['’]?$/u;
+const NUMBER_UNIT = /^\d+\p{L}{1,3}$/u;
+/** CSS、SQL、JS 的一行：以 { } 收尾；或者以 ; 收尾，又有代码的符号、SQL 的开头。光是 ; 收尾不算，英文句子也会这么写 */
+const isCodeLine = (line: string) =>
+  /[{}]\s*$/.test(line) ||
+  (/;\s*$/.test(line) && (/[=:()*<>]/.test(line) || /^\s*(?:SELECT|FROM|WHERE|INSERT|UPDATE|DELETE)\b/.test(line)));
 
 /**
- * 像不像一段话：切成一个个词，八成以上是单词才算。多数网址、代码、日志过不了；
- * 全由普通单词组成的（`npm install foo`）和写错的短句长得一样，分不出来，会放过去。
- * 只有数字、表情、标点的不计。有小写字母的文字里，全大写的词最多认两个 3–4 个字母的缩写（USA、PPT），
- * 再多、再长的（SELECT、ERESOLVE）不当单词。
+ * 像不像一段话：词至少两个，而且不少于「不是词的东西」的两倍。
+ * 短句里夹一个怪东西（`<3`、`T_T`、`p.m.`、网址）照样查；单号、款号、哈希、CSS、带分号的 SQL 和 JS 过不了。
+ * 数字、数字加单位（5km）、表情、标点都不计。全大写的词认两个，再多就都不算（日志）。
+ * 全由普通单词组成的（`npm install foo`、地址拼音）、没有分号花括号的一两行代码，和写错的短句分不开，会放过去。
  */
 export function looksLikeProse(text: string): boolean {
-  const tokens = text
-    .replace(EMOJI, " ")
-    .replace(GLUED, "$1 ")
-    .split(BREAK)
-    .filter((token) => /\p{L}|[{}<>=|\\*]/u.test(token));
-  const mixedCase = /\p{Ll}/u.test(text);
-  const isCaps = (word: string) => mixedCase && /^\p{Lu}{3,}$/u.test(word);
-  const shapes = tokens.flatMap((token) => WORD_TOKEN.exec(token)?.[1] ?? []);
-  const fewCaps = shapes.filter(isCaps).length <= 2;
-  const words = shapes.filter((word) => !isCaps(word) || (fewCaps && word.length <= 4));
-  return words.length >= 2 && words.length >= tokens.length * 0.8;
+  const flat = text.replace(EMOJI, " ").replace(BULLET, "");
+  if (flat.split("\n").some(isCodeLine)) return false;
+  const tokens = flat.split(BREAK).filter((token) => /\p{L}|[{}<>=|\\*]/u.test(token) && !NUMBER_UNIT.test(token));
+  const caps = /\p{Ll}/u.test(flat) ? tokens.filter((token) => /^\p{Lu}{3,}$/u.test(token)).length : 0;
+  const words = tokens.filter((token) => WORD.test(token)).length - (caps > 2 ? caps : 0);
+  return words >= 2 && words >= (tokens.length - words) * 2;
 }
 
 /** 没把握是英文的原文，超过这么长就不拿去问：照顾的是写错的短句，不是认不出语种的长文 */

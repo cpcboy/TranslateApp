@@ -9,7 +9,8 @@ user 消息是一个 JSON 对象：{"text":"一段文字","check":true 或 false
 {"english":true,"issues":[{"fragment":"原文片段","replacement":"改正后的写法","category":"agreement","explanation":"中文说明"}],"vocab":[{"term":"词或短语","pos":"v","meaning":"在这段话里的中文意思","synonyms":["近义词"]}]}
 
 # 第一步：是不是英文
-text 主要是别的语言（法语、德语、拼音等）时，只输出 {"english":false} 就结束。写得有错的英文仍然是英文。
+只在 check 为 true 时判断：text 主要是别的语言（法语、德语、拼音等）时，只输出 {"english":false} 就结束。写得有错的英文仍然是英文。
+check 为 false 时跳过这一步，english 一律是 true：text 是译成英文的译文，里面拼音的菜名、人名、地名再多也照常往下做，只从其中的英文词里挑；一个都挑不出来，vocab 就是 []。
 
 # issues：写错的地方
 1. check 为 false 时，issues 一律是 []。
