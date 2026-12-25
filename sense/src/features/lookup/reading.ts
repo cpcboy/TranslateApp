@@ -212,6 +212,19 @@ const SCRIPT_OF: Record<string, RegExp> = {
 /** 引号、书名号、括号括起来的一段（和 lang.rs 的 outside_quotes 同一批符号、同样最多看 400 字） */
 const QUOTED =
   /“[^”]{0,400}”|‘[^’]{0,400}’|「[^」]{0,400}」|『[^』]{0,400}』|《[^》]{0,400}》|〈[^〉]{0,400}〉|（[^）]{0,400}）|\([^)]{0,400}\)|【[^】]{0,400}】|\[[^\]]{0,400}\]|"[^"]{0,400}"/gu;
+/** 只选到半边的引号：前面缺了开的，或后面缺了合的。`"` 开合同形，分不出是哪半边，不算 */
+const QUOTE_CUT = /^[^”」』》〉）】]*[”」』》〉）】]|[“「『《〈（【].*$/gsu;
+
+const CJK_SCRIPTS = String.raw`\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}`;
+const CJK = new RegExp(`[${CJK_SCRIPTS}]`, "gu");
+/** 两头都是汉字、假名、谚文 */
+const CJK_BOTH_ENDS = new RegExp(String.raw`^\P{L}*[${CJK_SCRIPTS}].*[${CJK_SCRIPTS}ー]\P{L}*$`, "su");
+/** 拉丁字母、汉字、假名、谚文以外的字母，一种文字一条，最后一条是没列出的；「ー」这种几种文字共用的字不算 */
+const FOREIGN_SCRIPTS = ["Cyrillic", "Arabic", "Hebrew", "Thai", "Devanagari", "Greek"].map((name) => String.raw`\p{Script=${name}}`);
+const FOREIGN = [
+  ...FOREIGN_SCRIPTS.map((script) => new RegExp(String.raw`(?=${script})\p{L}`, "gu")),
+  new RegExp(String.raw`(?![\p{Script=Common}\p{Script=Latin}${CJK_SCRIPTS}${FOREIGN_SCRIPTS.join("")}])\p{L}`, "gu"),
+];
 
 /**
  * 选中的这段用哪种语言念；null 是不给读：没有字可念，或者不知道是哪种语言（和「朗读原文」同一条规矩）。
@@ -229,14 +242,16 @@ export function spokenLang(text: string, pane: string | null): string | null {
   const kana = count(/[\p{Script=Hiragana}\p{Script=Katakana}]/gu);
   const hangul = count(/\p{Script=Hangul}/gu);
   const cjk = count(/\p{Script=Han}/gu) + kana + hangul;
-  // 别的文字；「ー」这种几种文字共用的字不算
-  const others = count(/(?!\p{Script=Common})\p{L}/gu) - latin - cjk;
-  // 引号外面是一句中文（只有汉字、至少 4 个）、引文不超过它的 3 倍：“Здравствуйте”是什么意思，整句仍是中文
-  const outside = text.replace(QUOTED, "").match(/\p{L}/gu) ?? [];
+  // 别的文字里最多的那一种有多少（和 lang.rs 一样各比各的，不加在一起）
+  const foreign = Math.max(...FOREIGN.map(count));
+  // 整句是中文（日语、韩语）、里面引了一句外文：“Здравствуйте”是什么意思、我们去Красная площадь玩。
+  // 引号外面没有外文，或者没加引号、但两头都是中文；外面至少 3 个字，外文不超过它的 4 倍
+  const outside = text.replace(QUOTED, "").replace(QUOTE_CUT, "");
+  const frame = outside.match(CJK)?.length ?? 0;
   const quoting =
-    outside.length >= 4 && outside.every((ch) => /\p{Script=Han}/u.test(ch)) && letters <= outside.length * 4;
+    frame >= 3 && foreign <= frame * 4 && (CJK_BOTH_ENDS.test(outside) || !FOREIGN.some((script) => outside.match(script)));
   // 英文、俄文句子里夹一两个汉字，仍算英文、俄文（和 lang.rs 认中文同一个比法）
-  const mostlyCjk = cjk > 0 && cjk * 2 >= latin && (cjk * 2 >= others || quoting);
+  const mostlyCjk = cjk > 0 && cjk * 2 >= latin && (cjk * 2 >= foreign || quoting);
   const mostlyLatin = !mostlyCjk && latin * 2 >= letters;
 
   if (pane !== null && (SCRIPT_OF[pane] ? count(SCRIPT_OF[pane]) > 0 : mostlyLatin)) return pane;
