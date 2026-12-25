@@ -6,6 +6,14 @@
 
 ## [0.1.8] - 2026-12-25
 
+### 正式发布 · 2026-12-25 — GitHub Release `v0.1.8`
+
+- 经负责人当次明确授权（「push this and publish it as v0.1.8」）。把 `68fb621..59ccaf0` 快进推送到 `origin/main`（未用 `--force`），再用 `release.sh --notes-file dist-release/notes-v0.1.8.md --publish --yes` 发布 **`v0.1.8`（Latest）**：`https://github.com/cpcboy/TranslateApp/releases/tag/v0.1.8`（标签指向 `59ccaf0`，发布时间 `2026-12-25T09:33:16Z`）。
+- 发布前的检查，对象都是 `59ccaf0`：独立终检关口（`neon-gate-engine`，Gemini 4 Neon / Extra High）**PASS**，无阻断；`code-reviewer`（同一引擎）**没审完**——到时限时 16 片里审了 10 片，没有阻断，按规定不给 APPROVED，剩下的是没改过的 `speech.ts` 和测试；`verifier` 核对更新说明、本文件、版本号和用例数，只有 `sense/README.md` 两句和代码不符，已随本次记录改掉。
+- 已知、没有改的两处小问题：① 笔记里或拉丁字母语言那一栏里，选中一段俄文这类文字、中间又夹着汉字，会用中文念；② 浮层开着时只用键盘把选区改成一段很长、又认不出语种的字，再按 ⌘⇧D，旧浮层不会关。
+- 发布脚本内 Vitest 1053 用例、`tsc`、`cargo test --locked` 479 用例全过；两种芯片签名、验签通过；线上 `latest.json`（HTTP 200，版本 0.1.8）和两个安装包下载回来再验签通过。`SENSE_0.1.8_aarch64.app.tar.gz` 6,950,115 字节 / SHA-256 `f60bd84f...`；`SENSE_0.1.8_x64.app.tar.gz` 7,623,615 字节 / SHA-256 `6c584881...`。
+- 没验证：真声音、真 Tauri 窗口里的划选和朗读、真机从旧版自动升级到 0.1.8 的过程。
+
 ### 新增 · 2026-12-25 — 原文、选中的词句、重点词汇都能朗读
 
 **起因**：负责人要求「make the original text and selected vocabulary or sentences readable aloud」。原来阅读视图只有译文能读。
