@@ -342,6 +342,11 @@ export async function routeInput(raw: string): Promise<Route | null> {
   return routeOf(value, plan);
 }
 
+/** 点了「取消」：还在问走哪条路的那一次不要了 */
+export function dropRoute(): void {
+  routeSeq += 1;
+}
+
 type Validated =
   /** untranslated：中文输入没能译成英文，这张卡是降级展示的中文词条（界面据此在卡片上方明说） */
   | {

@@ -40,7 +40,7 @@ vi.mock("./ipc", () => ({
   }),
 }));
 
-import { describeFailure, routeInput, useLookup } from "./store";
+import { describeFailure, dropRoute, routeInput, useLookup } from "./store";
 import { makeEntry } from "./testing";
 
 const emitLong = (requestId: string, text: string) =>
@@ -714,6 +714,15 @@ describe("长文：失败时补上语言", () => {
     await first;
     expect(useLookup.getState().longSource).toBe("b".repeat(80));
     expect(useLookup.getState().longLang).toBeNull();
+  });
+});
+
+describe("dropRoute：刚按了回车又点取消", () => {
+  it("还在问走哪条路的那一次作废，不会过一会儿自己开跑；之后的照常", async () => {
+    const asking = routeInput("charge");
+    dropRoute();
+    expect(await asking).toBeNull();
+    expect(await routeInput("This is a complete sentence that needs translating.")).toBe("long");
   });
 });
 

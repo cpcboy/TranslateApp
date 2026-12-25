@@ -6,7 +6,7 @@ import { makeEntry } from "../../lib/testing";
 // store 换成「想让它是什么就是什么」的假 hook：LookupView / ResultCard 本体是真代码。
 // 用 react-dom/server 渲染成 HTML 字符串来看画了什么——node 环境不需要 DOM；effect 不会执行，也用不到窗口 API。
 const store = vi.hoisted(() => ({ current: {} as Record<string, unknown> }));
-vi.mock("../../lib/store", () => ({ useLookup: () => store.current, routeInput: vi.fn() }));
+vi.mock("../../lib/store", () => ({ useLookup: () => store.current, routeInput: vi.fn(), dropRoute: vi.fn() }));
 
 import { LookupView, ResultCard } from "./LookupView";
 import { SenseCard } from "./SenseCard";
@@ -43,6 +43,17 @@ const BANNER = "没能把「充电」译成英文";
 
 beforeEach(() => {
   store.current = idle();
+});
+
+describe("输入框旁的「取消」", () => {
+  const shown = (over: Record<string, unknown>) => render(over).includes(">取消</button>");
+
+  it("没打字、没在查：不占地方；正在查词时在；阅读视图有自己的「停止」，没有草稿就不出现", () => {
+    expect(shown({})).toBe(false);
+    expect(shown({ status: "loading", query: "charge" })).toBe(true);
+    expect(shown({ status: "streaming", query: "charge" })).toBe(true);
+    expect(shown({ status: "streaming", longSource: "Hello there, my friend.", longBusy: true })).toBe(false);
+  });
 });
 
 describe("结果卡的树形：预览 → 最终结果必须复用同一个 SenseCard", () => {

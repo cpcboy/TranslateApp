@@ -3,13 +3,13 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import { AUTO, useTarget } from "../../lib/languages";
 import { parseCorrection, type Correction } from "../../lib/correction";
 import { buildPreview } from "../../lib/schema";
-import { routeInput, useLookup } from "../../lib/store";
+import { dropRoute, routeInput, useLookup } from "../../lib/store";
 import type { WordEntry } from "../../lib/schema";
 import { useSpeech } from "../../lib/speech";
 import { previewForDisplay, translatedFrom, untranslatedNotice } from "../../lib/translated";
 import { cn } from "../../lib/cn";
 import { ErrorState } from "./ErrorState";
-import { draftAfterTranslate, pickerEscHandler, pickTarget, submitInput } from "./inputFlow";
+import { cancelInput, draftAfterTranslate, pickerEscHandler, pickTarget, submitInput } from "./inputFlow";
 import { LongTextView } from "./LongTextView";
 import { SenseCard } from "./SenseCard";
 import { Skeleton } from "./Skeleton";
@@ -111,6 +111,7 @@ export function LookupView({ onOpenSettings }: { onOpenSettings: () => void }) {
   const retry = (value: string) => submitInput(value, { ...inputActions, clearInput: () => {} });
 
   const busy = status === "loading" || status === "streaming";
+  const cancellable = text.length > 0 || (busy && !longSource);
   const speechProblem = useSpeech((state) => state.problem?.message);
 
   return (
@@ -157,6 +158,19 @@ export function LookupView({ onOpenSettings }: { onOpenSettings: () => void }) {
               setPickerOpen(!pickerOpen);
             }}
           />
+        )}
+        {cancellable && (
+          <button
+            type="button"
+            title={longSource ? "清空输入框" : "清空输入框，回到首页"}
+            onMouseDown={(event) => event.preventDefault()} // 不抢焦点：点完接着打字
+            onClick={() =>
+              cancelInput(longSource !== null, { dropSubmit: dropRoute, reset, clearInput: () => setText(""), closePicker, focusInput })
+            }
+            className="shrink-0 whitespace-nowrap rounded-md border border-line px-2.5 py-1 text-[13.5px] text-muted hover:border-line-strong hover:text-paper"
+          >
+            取消
+          </button>
         )}
         <kbd className="rounded border border-line px-2 py-1 font-mono text-[13.5px] text-muted">↵</kbd>
       </div>

@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import type { Route } from "../../lib/route";
-import { draftAfterTranslate, pickerEscHandler, pickTarget, submitInput, type EscEvent, type InputActions } from "./inputFlow";
+import { cancelInput, draftAfterTranslate, pickerEscHandler, pickTarget, submitInput, type EscEvent, type InputActions } from "./inputFlow";
 
 /** 一组假的动作，按调用顺序记在 calls 里 */
 function actions(route: Route | null | Promise<Route | null>) {
@@ -25,6 +25,23 @@ describe("draftAfterTranslate：阅读视图打开后输入框里留什么", () 
     expect(draftAfterTranslate("明天下午开会", "老板不在")).toBe("明天下午开会");
     expect(draftAfterTranslate("老板不在，明天再说", "老板不在")).toBe("老板不在，明天再说");
     expect(draftAfterTranslate("", "老板不在")).toBe("");
+  });
+});
+
+describe("cancelInput：输入框旁的「取消」", () => {
+  const press = (reading: boolean) => {
+    const calls: string[] = [];
+    const note = (name: string) => () => void calls.push(name);
+    cancelInput(reading, { dropSubmit: note("dropSubmit"), reset: note("reset"), clearInput: note("clearInput"), closePicker: note("closePicker"), focusInput: note("focusInput") });
+    return calls;
+  };
+
+  it("清空输入框、收起选择器、丢下正在查的，回到首页，接着就能打字", () => {
+    expect(press(false)).toEqual(["dropSubmit", "reset", "clearInput", "closePicker", "focusInput"]);
+  });
+
+  it("阅读视图里开着一篇：只收走新打的草稿，不动那一篇", () => {
+    expect(press(true)).toEqual(["dropSubmit", "clearInput", "closePicker", "focusInput"]);
   });
 });
 

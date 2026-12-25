@@ -33,6 +33,21 @@ export async function submitInput(raw: string, actions: InputActions): Promise<v
 }
 
 /**
+ * 输入框旁的「取消」：清空打的字，正在查的、刚提交还没开跑的都不要了，回到首页，焦点留在输入框里。
+ * `reading`：阅读视图里开着一篇。那一篇有自己的「停止」「返回」，这里只收走新打的草稿。
+ */
+export function cancelInput(
+  reading: boolean,
+  actions: { dropSubmit: () => void; reset: () => void; clearInput: () => void; closePicker: () => void; focusInput: () => void },
+): void {
+  actions.dropSubmit();
+  if (!reading) actions.reset();
+  actions.clearInput();
+  actions.closePicker();
+  actions.focusInput();
+}
+
+/**
  * 阅读视图打开之后，输入框里该留什么：还是刚提交的那句就清空，已经打了别的就留着。
  * `submitInput` 只清得到一开始就定了走翻译的；先查词、由模型认出是整句再改走翻译的（store.ts），要靠这里补上。
  */
