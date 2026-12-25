@@ -209,16 +209,10 @@ const SCRIPT_OF: Record<string, RegExp> = {
   el: /\p{Script=Greek}/gu,
 };
 
-/** 引号、书名号、括号括起来的一段（和 lang.rs 的 outside_quotes 同一批符号、同样最多看 400 字） */
-const QUOTED =
-  /“[^”]{0,400}”|‘[^’]{0,400}’|「[^」]{0,400}」|『[^』]{0,400}』|《[^》]{0,400}》|〈[^〉]{0,400}〉|（[^）]{0,400}）|\([^)]{0,400}\)|【[^】]{0,400}】|\[[^\]]{0,400}\]|"[^"]{0,400}"/gu;
-/** 只选到半边的引号：前面缺了开的，或后面缺了合的。`"` 开合同形，分不出是哪半边，不算 */
-const QUOTE_CUT = /^[^”」』》〉）】]*[”」』》〉）】]|[“「『《〈（【].*$/gsu;
-
 const CJK_SCRIPTS = String.raw`\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}`;
-const CJK = new RegExp(`[${CJK_SCRIPTS}]`, "gu");
-/** 两头都是汉字、假名、谚文 */
-const CJK_BOTH_ENDS = new RegExp(String.raw`^\P{L}*[${CJK_SCRIPTS}].*[${CJK_SCRIPTS}ー]\P{L}*$`, "su");
+const CJK = new RegExp(`[${CJK_SCRIPTS}]`, "u");
+/** 以合上的引号、括号结尾，后面至多跟着标点、空白。`"` 和德式的 `“` 开合同形：紧跟在字后面的才是合上的 */
+const CLOSED = /(?:\S["“]|[”’»」』》〉）)】\]])[^\p{L}"“”„‘’«»「」『』《》〈〉（）()【】[\]]*$/u;
 /** 拉丁字母、汉字、假名、谚文以外的字母，一种文字一条，最后一条是没列出的；「ー」这种几种文字共用的字不算 */
 const FOREIGN_SCRIPTS = ["Cyrillic", "Arabic", "Hebrew", "Thai", "Devanagari", "Greek"].map((name) => String.raw`\p{Script=${name}}`);
 const FOREIGN = [
@@ -244,14 +238,12 @@ export function spokenLang(text: string, pane: string | null): string | null {
   const cjk = count(/\p{Script=Han}/gu) + kana + hangul;
   // 别的文字里最多的那一种有多少（和 lang.rs 一样各比各的，不加在一起）
   const foreign = Math.max(...FOREIGN.map(count));
-  // 整句是中文（日语、韩语）、里面引了一句外文：“Здравствуйте”是什么意思、我们去Красная площадь玩。
-  // 引号外面没有外文，或者没加引号、但两头都是中文；外面至少 3 个字，外文不超过它的 4 倍
-  const outside = text.replace(QUOTED, "").replace(QUOTE_CUT, "");
-  const frame = outside.match(CJK)?.length ?? 0;
-  const quoting =
-    frame >= 3 && foreign <= frame * 4 && (CJK_BOTH_ENDS.test(outside) || !FOREIGN.some((script) => outside.match(script)));
-  // 英文、俄文句子里夹一两个汉字，仍算英文、俄文（和 lang.rs 认中文同一个比法）
-  const mostlyCjk = cjk > 0 && cjk * 2 >= latin && (cjk * 2 >= foreign || quoting);
+  // 第一个汉字之前就有外文，又不是引文：整句是外文，不过夹着汉字（Я работаю в 北京大学）
+  const head = text.slice(0, Math.max(0, text.search(CJK)));
+  const foreignFirst = FOREIGN.some((script) => head.match(script)) && !CLOSED.test(head);
+  // 外文字母比汉字多（汉字 ×2，和 lang.rs 认中文同一个比法）也可能是中文句子：“Здравствуйте”是什么意思、我们去看Красная площадь。
+  // 只有外文开头的、只夹一个汉字的、外文多出太多的，才不当成中文
+  const mostlyCjk = cjk > 0 && cjk * 2 >= latin && (cjk * 2 >= foreign || (!foreignFirst && cjk > 1 && foreign <= cjk * 5));
   const mostlyLatin = !mostlyCjk && latin * 2 >= letters;
 
   if (pane !== null && (SCRIPT_OF[pane] ? count(SCRIPT_OF[pane]) > 0 : mostlyLatin)) return pane;
