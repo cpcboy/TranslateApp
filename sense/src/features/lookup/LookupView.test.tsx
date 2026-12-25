@@ -19,6 +19,7 @@ const idle = () => ({
   entry: null,
   warnings: [] as string[],
   untranslated: false,
+  correction: null,
   error: null,
   meta: null,
   longSource: null,
@@ -162,5 +163,35 @@ describe("流式过程中画什么", () => {
     const html = render({});
     expect(html).toContain("输入中文，会先译成英文，再解析那个英文词");
     expect(html).not.toContain('aria-busy="true"');
+  });
+});
+
+describe("英文写错了：卡片上方说改成什么、为什么", () => {
+  const correction = { corrected: "receive", explanation: "c 后面写 ei。" };
+
+  it("最终结果：错的划掉、对的在后面，带原因，在卡片上方", () => {
+    const html = render({ status: "done", query: "recieve", entry: makeEntry("receive"), correction });
+    expect(html).toMatch(/<del[^>]*>recieve<\/del>/);
+    expect(html).toMatch(/<ins[^>]*>receive<\/ins>/);
+    expect(html).toContain("c 后面写 ei。");
+    expect(html.indexOf("写法有误")).toBeLessThan(html.indexOf("<article"));
+  });
+
+  it("预览阶段就说：最后才冒出来会把卡片往下推；两种状态的树形一致", () => {
+    const { senses } = makeEntry("receive");
+    const html = render({ status: "streaming", query: "recieve", partial: { word: "receive", lang: "en", senses, correction } });
+    expect(html).toContain("写法有误");
+    const children = (over: object) =>
+      (ResultCard({ query: "recieve", entry: null, preview: null, warnings: [], untranslated: false, correction, ...over })?.props as {
+        children: Array<{ type?: unknown }>;
+      }).children;
+    for (const over of [{ preview: makeEntry("receive") }, { entry: makeEntry("receive") }]) {
+      expect(children(over)).toHaveLength(2);
+      expect(children(over)[1].type).toBe(SenseCard);
+    }
+  });
+
+  it("没写错：没有这一条", () => {
+    expect(render({ status: "done", query: "charge", entry: makeEntry("charge") })).not.toContain("写法有误");
   });
 });

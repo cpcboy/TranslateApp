@@ -177,7 +177,7 @@ pub fn run() {
             commands::language::plan_translation,
             commands::longtext::translate_text,
             commands::longtext::cancel_translate,
-            commands::reading::check_grammar,
+            commands::reading::study_notes,
             commands::reading::explain_word,
             commands::speech::speech_voice,
             commands::speech::set_speech_voice,

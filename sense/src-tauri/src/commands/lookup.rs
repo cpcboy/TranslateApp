@@ -72,7 +72,7 @@ impl LookupError {
     }
 }
 
-/// 发给模型的两条消息：system 按输入语言取提示词（中文输入追加「先译成英文」一节），user 是一行 JSON。
+/// 发给模型的两条消息：system 按输入语言取提示词（中文追加「先译成英文」一节，英文追加「写法对不对」一节），user 是一行 JSON。
 /// 单独成函数，是为了让「中文输入真的发了中文提示词」这条接线能被单测盯住。
 fn lookup_messages(word: &str, lang: &str, context: Option<&str>) -> (&'static str, String) {
     (
@@ -302,7 +302,7 @@ fn looks_complete(raw: &str) -> bool {
 /// 模型这次的答复该怎么处置。
 #[derive(Debug, PartialEq, Eq)]
 enum Reply {
-    /// 模型说输入是一句话、不是词（system-word-zh.txt 第零步），前端会改走整句翻译（translated.ts 的 `isSentenceReply`）。
+    /// 模型说输入是一句话、不是词（system-word-zh.txt / system-word-en.txt 第零步），前端会改走整句翻译（translated.ts 的 `isSentenceReply`）。
     /// 不缓存，偶尔判错的话下次再查还有机会判对；也不算「输出不完整」，不进 lookup.log。
     Sentence,
     /// 结构完整的词条，进缓存。
@@ -381,7 +381,7 @@ mod tests {
             lookup_key("charge", "en", &p, None),
             lookup_key("charge", "zh", &p, None)
         );
-        // 英文输入的 key 与改动前一致：就是用英文提示词的指纹算的，已缓存的英文词条继续有效
+        // 两种输入都用自己那份提示词的指纹算：改了哪一份，就只有那一种输入的旧缓存失效
         assert_eq!(
             lookup_key("charge", "en", &p, None),
             entry_key("charge", "en", "m", "https://a/v1", None, prompts::word_prompt_hash("en"))
@@ -406,8 +406,9 @@ mod tests {
         assert_eq!(value["word"], "充电");
         assert_eq!(value["lang"], "zh");
 
-        // 英文输入：原提示词，不带那一节
+        // 英文输入：带「先看是不是一句话、写法对不对」那一节，不带中文那一节
         let (system, user) = lookup_messages("charge", "en", None);
+        assert!(system.contains("# 英文输入"), "英文输入必须发英文那一节");
         assert!(!system.contains("# 中文输入"), "英文输入不能带中文那一节");
         let value: serde_json::Value = serde_json::from_str(&user).expect("user 必须是合法 JSON");
         assert_eq!(value["lang"], "en");
@@ -465,7 +466,7 @@ mod tests {
         ] {
             assert_eq!(classify(&raw), Reply::Sentence, "{raw}");
         }
-        for raw in [entry(""), entry(r#""kind":"term","#)] {
+        for raw in [entry(""), entry(r#""kind":"term","#), entry(r#""kind":"term","correction":null,"#)] {
             assert_eq!(classify(&raw), Reply::Entry, "{raw}");
         }
         for raw in ["", "{\"kind\":\"sent", r#"{"kind":"term"}"#, r#"{"sentence":true}"#, "[true]", "null", "} 反了 {"] {

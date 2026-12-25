@@ -1,10 +1,13 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { createMock, describeRequest, MARKERS, parseDrop, ZH_SECTION, type MockServer } from "../../tools/mock-provider.mjs";
+import { createMock, describeRequest, EN_SECTION, MARKERS, parseDrop, ZH_SECTION, type MockServer } from "../../tools/mock-provider.mjs";
+import { parseStudyNotes } from "./studyNotes";
 // 用 Vite 的 ?raw 读 Rust 源码：不引入 Node 类型依赖
 import captureRs from "../../src-tauri/src/capture.rs?raw";
 import longtextRs from "../../src-tauri/src/commands/longtext.rs?raw";
 import readingRs from "../../src-tauri/src/commands/reading.rs?raw";
 import wordPrompt from "../../src-tauri/resources/prompts/system-word.txt?raw";
+import studyPrompt from "../../src-tauri/resources/prompts/system-study.txt?raw";
+import wordEnPrompt from "../../src-tauri/resources/prompts/system-word-en.txt?raw";
 import wordZhPrompt from "../../src-tauri/resources/prompts/system-word-zh.txt?raw";
 
 /**
@@ -16,18 +19,22 @@ describe("mock-provider 与 Rust 里的提示词保持同步", () => {
   it("每个标记都出现在对应的 Rust 源码里", () => {
     expect(captureRs).toContain(MARKERS.capture);
     expect(longtextRs).toContain(MARKERS.longText);
-    expect(readingRs).toContain(MARKERS.grammar);
+    expect(studyPrompt).toContain(MARKERS.study);
     expect(readingRs).toContain(MARKERS.explain);
   });
 
   it("中文输入那一节的标题：只在中文那份提示词里，英文那份没有（mock 靠它认「被要求先译成英文」）", () => {
     expect(wordZhPrompt).toContain(ZH_SECTION);
+    expect(wordZhPrompt).not.toContain(EN_SECTION);
+    expect(wordEnPrompt).toContain(EN_SECTION);
+    expect(wordEnPrompt).not.toContain(ZH_SECTION);
     expect(wordPrompt).not.toContain(ZH_SECTION);
   });
 
   it("查词提示词（含中文输入那一节）里没有别的请求类型的标记：mock 才会把它们当查词", () => {
     for (const marker of Object.values(MARKERS)) {
       expect(wordPrompt).not.toContain(marker);
+      expect(wordEnPrompt).not.toContain(marker);
       expect(wordZhPrompt).not.toContain(marker);
     }
   });
@@ -131,10 +138,34 @@ describe("mock-provider 对每种请求都回对形状的数据", () => {
       expect(repaired.map((item: { i: number }) => item.i)).toEqual([0, 1, 2]);
       // 没有元素就没有「最后一项」：照常回 []；别的请求类型不受影响
       expect(await ask(system, "[]", root)).toBe("[]");
-      expect(JSON.parse(await ask(MARKERS.grammar, "Everything is fine here.", root))).toEqual([]);
+      expect(JSON.parse(await ask(MARKERS.study, JSON.stringify({ text: "Everything is fine here.", check: true }), root)).issues).toEqual([]);
     } finally {
       await new Promise<void>((resolve) => glitchy.close(() => resolve()));
     }
+  });
+
+  it("学习笔记：check 决定挑不挑错；不是英文只回 english:false；回的东西过得了应用自己的校验", async () => {
+    const study = async (text: string, check: boolean) => {
+      const raw = await ask(studyPrompt, JSON.stringify({ text, check }));
+      const parsed = parseStudyNotes(raw, { text, check });
+      if (!parsed.ok) throw new Error(parsed.reason);
+      return parsed.notes;
+    };
+    const wrong = await study("He go to school and discuss about the budget.", true);
+    expect(wrong.issues.map((item) => item.fragment)).toEqual(["He go", "discuss about"]);
+    expect(wrong.vocab.map((item) => item.term)).toEqual(["discuss", "budget"]);
+    expect(wrong.dropped).toBe(0);
+    expect((await study("She likes apples.", true)).issues).toEqual([]);
+    expect((await study("He go home.", false)).issues).toEqual([]);
+    expect((await study("Je suis content", true)).english).toBe(false);
+  });
+
+  it("查词（英文输入）：没标点的句子只回 kind，写错的词带 correction、解析改正后的词，写对的 correction 是 null", async () => {
+    const look = async (word: string) =>
+      JSON.parse(await ask(wordEnPrompt, JSON.stringify({ word, lang: "en", level: "B2", context: null })));
+    expect(await look("he go home")).toEqual({ kind: "sentence" });
+    expect(await look("recieve")).toMatchObject({ kind: "term", word: "receive", correction: { corrected: "receive" } });
+    expect(await look("charge")).toMatchObject({ kind: "term", word: "charge", correction: null });
   });
 
   it("长文翻译：回纯文本并保留分段，不是 []", async () => {
@@ -143,12 +174,6 @@ describe("mock-provider 对每种请求都回对形状的数据", () => {
     expect(out).not.toBe("[]");
     expect(out.split("\n")).toHaveLength(3);
     expect(out).toContain("【译】First paragraph.");
-  });
-
-  it("语法检查：有错的句子返回问题，没错返回 []", async () => {
-    const issues = JSON.parse(await ask(MARKERS.grammar, "He go to the office every day."));
-    expect(issues[0].fragment).toBe("He go");
-    expect(JSON.parse(await ask(MARKERS.grammar, "Everything is fine here."))).toEqual([]);
   });
 
   it("划词解析：回带 gloss 的对象，词取自请求", async () => {
@@ -253,7 +278,7 @@ describe("mock-provider 的日志认得出翻译目标语言（端到端验证�
   });
 
   it("别的请求没有目标语言", () => {
-    expect(describeRequest(body(MARKERS.grammar))).toEqual({ task: "grammar", target: null });
+    expect(describeRequest(body(MARKERS.study))).toEqual({ task: "study", target: null });
     expect(describeRequest(body(MARKERS.explain))).toEqual({ task: "explain", target: null });
     expect(describeRequest(body("# 角色\n词典"))).toEqual({ task: "word", target: null });
     expect(describeRequest(null)).toEqual({ task: "word", target: null });

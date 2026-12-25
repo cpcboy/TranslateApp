@@ -236,6 +236,14 @@ export function SenseRow({
           </>
         )}
 
+        {/* 近义词直接露出来，不用点开 */}
+        {sense.synonyms.length > 0 && (
+          <p className="mt-2 text-[15px] leading-relaxed text-muted">
+            <span className="text-subtle">近义 </span>
+            {sense.synonyms.join(" / ")}
+          </p>
+        )}
+
         {/* 频次条：宽度 = 该义项的使用占比 */}
         <div className="mt-3 h-[4px] w-full overflow-hidden rounded-full bg-[rgba(248,246,241,0.12)]">
           <div
@@ -257,12 +265,6 @@ export function SenseRow({
             <p className="text-[15px] leading-relaxed text-muted">
               <span className="text-subtle">释义 </span>
               {sense.gloss_en}
-            </p>
-          )}
-          {sense.synonyms.length > 0 && (
-            <p className="text-[15px] leading-relaxed text-muted">
-              <span className="text-subtle">近义 </span>
-              {sense.synonyms.join(" / ")}
             </p>
           )}
           {sense.pitfall && (

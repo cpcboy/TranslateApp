@@ -13,7 +13,7 @@
 //! 识别只靠本地规则，不发请求、不加依赖：先看文字用的书写系统（假名 → 日语、谚文 → 韩语、
 //! 西里尔 → 俄语 / 乌克兰语……），拉丁字母再按高频虚词和特征字母打分。**有把握才标 `confident`**；
 //! 没把握（太短、没有证据）时按"拉丁字母 = 英文"处理，但不声称认出了语种，界面写"自动识别"。
-//! 识别错了的代价是被动的：目标语言由偏好决定，原文语种只影响"默认方向""是否同语种""要不要发语法检查"。
+//! 识别错了的代价是被动的：目标语言由偏好决定，原文语种只影响"默认方向""是否同语种""要不要发学习笔记（挑错只对英文做，没把握的由模型再认一次）"。
 
 use std::borrow::Cow;
 
@@ -449,7 +449,9 @@ struct LatinLang {
     /// 高频虚词，命中一个加 `WORD` 分。该语言里很常见的词都收，**包括外语之间共有的**（en、la、de、un……）——
     /// 共有的词给每个收了它的语言都加分，不影响外语之间的排名，却能让真正的那种语言不被只收了这个词的邻居抢走。
     /// 只排除在**英文**里也高频的词（no、do、war、to、as、com、eu、var、ben、over……）和单个 ASCII 字母，
-    /// 那些词出现在英文里会白白给外语加分。
+    /// 那些词出现在英文里会白白给外语加分。写错的英文短句常常没有冠词、介词来给英文加分，两个这样的词就够
+    /// 「确认」成外语：`I want open door.` 被当成荷兰语。所以荷兰语的 want / met / door / die、意大利语的 come、
+    /// 法语的 dont（英文漏了撇号的 don't）也不收。
     words: &'static [&'static str],
     /// 只有英文用：英文里与别的语言撞形的高频词，命中一个只加 `SOFT` 分（见上面的权重说明）。
     /// 荷兰语的 of / back / up / out / had、西班牙语的 he / use、波兰语的 one、德语的 also 在真实语料里都出现过：
@@ -502,7 +504,7 @@ const LATIN: [LatinLang; 11] = [
             "elles", "je", "mais", "ou", "où", "par", "sont", "être", "avoir", "fait", "comme", "sa", "ses",
             "leur", "leurs", "très", "aussi", "bien", "tout", "tous", "même", "ne", "se", "si", "ont", "sans",
             "entre", "après", "avant", "chez", "donc", "alors", "encore", "toujours", "jamais", "rien", "peu",
-            "beaucoup", "ça", "cela", "ceci", "dont", "lors", "cet", "sous", "vers", "depuis", "puis", "mon",
+            "beaucoup", "ça", "cela", "ceci", "lors", "cet", "sous", "vers", "depuis", "puis", "mon",
             "ma", "mes", "notre", "votre", "nos", "vos", "peut", "peuvent", "doit", "faire", "été", "était",
             "sera",
         ],
@@ -555,7 +557,7 @@ const LATIN: [LatinLang; 11] = [
         code: "it",
         words: &[
             "il", "lo", "la", "gli", "le", "un", "uno", "una", "di", "da", "con", "su", "per", "tra", "fra",
-            "che", "è", "non", "si", "come", "ma", "più", "sono", "del", "dello", "della", "dei", "degli",
+            "che", "è", "non", "si", "ma", "più", "sono", "del", "dello", "della", "dei", "degli",
             "delle", "al", "allo", "alla", "ai", "agli", "alle", "nel", "nello", "nella", "nei", "negli",
             "nelle", "sul", "sulla", "questo", "questa", "questi", "queste", "anche", "essere", "hanno",
             "lui", "lei", "noi", "voi", "loro", "mi", "ti", "quando", "tutto", "molto", "già", "perché", "cui",
@@ -568,11 +570,11 @@ const LATIN: [LatinLang; 11] = [
     LatinLang {
         code: "nl",
         words: &[
-            "de", "het", "een", "en", "van", "ik", "te", "dat", "die", "niet", "op", "aan", "met", "voor",
+            "de", "het", "een", "en", "van", "ik", "te", "dat", "niet", "op", "aan", "voor",
             "zijn", "er", "maar", "om", "ook", "als", "bij", "nog", "naar", "wel", "ze", "je", "wij", "hij",
             "zij", "hebben", "heeft", "werd", "worden", "deze", "dit", "uit", "nu", "wat", "hoe", "kan", "zou",
             "bent", "wordt", "waar", "geen", "meer", "veel", "mijn", "jouw", "onze", "hun", "dus", "toen",
-            "want", "zich", "alle", "tot", "door", "hadden", "zal", "zullen", "moet", "ons", "uw", "jullie",
+            "zich", "alle", "tot", "hadden", "zal", "zullen", "moet", "ons", "uw", "jullie",
             "omdat", "al", "zo", "nee", "ja", "goed", "heel", "andere", "tegen", "tussen", "onder", "zonder",
         ],
         soft: &[],
@@ -605,10 +607,10 @@ const LATIN: [LatinLang; 11] = [
         words: &[
             "và", "của", "là", "có", "không", "được", "trong", "một", "những", "cho", "với", "các", "này",
             "đã", "để", "khi", "người", "tôi", "bạn", "rất", "cũng", "như", "nhưng", "đó", "thì", "mà",
-            "sẽ", "đang", "từ", "nhiều", "hơn", "ở", "đến", "tại",
+            "sẽ", "đang", "từ", "nhiều", "hơn", "ở", "đến", "tại", "xin",
         ],
         soft: &[],
-        marks: &["xin", "chào", "cảm", "ơn"],
+        marks: &["chào", "cảm", "ơn"],
     },
     LatinLang {
         code: "id",
@@ -1143,6 +1145,7 @@ mod tests {
         "ton", "era", "ha", "ci", "vi", "io", "co", "id", "to", "go", "now", "see", "use", "way",
         "day", "time", "make", "like", "back", "well", "even", "good", "work", "first", "last", "long", "great",
         "little", "own", "old", "right", "big", "high", "small", "large", "next", "early", "young", "important",
+        "want", "come", "met", "door", "die", "dont",
     ];
 
     #[test]
@@ -1150,8 +1153,8 @@ mod tests {
         for language in LATIN.iter().filter(|language| language.code != "en") {
             for word in language.words.iter().chain(language.marks.iter()) {
                 // 例外：印尼语 / 荷兰语等里"dan"这类，在上面的表里是英文人名；它们在对应语言里是最高频的词，
-                // 英文句子里偶尔出现一个只加一分，压不过英文自己的虚词
-                let allowed = matches!((language.code, *word), ("id", "dan"));
+                // 英文句子里偶尔出现一个只加一分，压不过英文自己的虚词。德语的 die 是冠词，去掉就认不出德语
+                let allowed = matches!((language.code, *word), ("id", "dan") | ("de", "die"));
                 assert!(
                     allowed || !COMMON_ENGLISH.contains(word),
                     "{} 的词表里有英文高频词 {word}",
@@ -1413,6 +1416,24 @@ mod tests {
         assert!(spaced.confident);
     }
 
+    /// 词表里拿掉了和英文撞形的词（want、met、door、die、come、dont），这些语言自己的句子还得认得出来
+    #[test]
+    fn languages_that_gave_up_words_shared_with_english_are_still_recognised() {
+        for (text, code) in [
+            ("Ik wil de deur open doen, want het is warm.", "nl"),
+            ("De vrouw met het kind.", "nl"),
+            ("Come stai? Sono molto felice di vederti.", "it"),
+            ("C'est le livre dont je vous ai parlé.", "fr"),
+            ("Die Tür ist offen.", "de"),
+            ("Xin chào, tôi là người Việt.", "vi"),
+            ("xin chào", "vi"),
+        ] {
+            let found = detect(text);
+            assert_eq!(found.lang.map(|lang| lang.code), Some(code), "{text}");
+            assert!(found.confident, "{text}");
+        }
+    }
+
     #[test]
     fn english_and_unknown_latin_text_is_never_claimed_as_a_foreign_language() {
         // 没证据：按英文处理，但不声称认出了英文
@@ -1425,6 +1446,15 @@ mod tests {
             assert_eq!(found.lang.map(|lang| lang.code), Some("en"), "{text}");
             assert!(!found.confident, "{text}：没有证据，不该声称认出了语种");
             assert!(found.letters);
+        }
+        // 写错的英文短句没有冠词、介词来加分，但和外语撞形的词也不能把它「确认」成外语：那样就没人挑错了
+        for text in [
+            "I want open door.", "I want close door.", "I want met my boss.", "I met a man in van.", "He want die.",
+            "I goed there, I met teacher.", "I want a van.", "He come yesterday, I come today.",
+            "He dont eat, I dont eat.", "Li Lei come to my home.", "Ma Li dont like apple.", "Liu Xin is my teacher.",
+        ] {
+            let found = detect(text);
+            assert_eq!(found.lang.map(|lang| lang.code), Some("en"), "{text}");
         }
         // 真正的英文句子：有把握，且绝不被认成外语
         for text in [

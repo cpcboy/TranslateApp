@@ -27,6 +27,53 @@ const ECHO_TTL_MS = 1000;
  */
 export function createScrollSync(now: () => number = () => performance.now()) {
   const echoes = new Map<ScrollBox, { top: number; at: number }>();
+  /** 两栏现在是不是对齐的：上一次滚动是同步过去的 */
+  let aligned = false;
+  /** 每一栏上次认下来的样子：停在哪、栏多高、内容多高 */
+  const seen = new Map<ScrollBox, { top: number; pane: number; content: number }>();
+  /** 栏高变化之后，每一栏比对方多读了多少（占全程的比例） */
+  let lead: Map<ScrollBox, number> | null = null;
+
+  const span = (box: ScrollBox) => Math.max(0, box.scrollHeight - box.clientHeight);
+  const progress = (box: ScrollBox, top = box.scrollTop) => Math.min(1, Math.max(0, top / Math.max(1, span(box))));
+  const note = (box: ScrollBox) =>
+    seen.set(box, { top: box.scrollTop, pane: box.clientHeight, content: box.scrollHeight });
+  const setLead = (box: ScrollBox, other: ScrollBox, by: number) => {
+    lead = new Map([
+      [box, by],
+      [other, -by],
+    ]);
+  };
+  /** 内容重排过，或者还没见过。内容比栏矮时 scrollHeight 就是栏高，跟着栏高变的不算重排 */
+  const reflowed = (box: ScrollBox) => {
+    const last = seen.get(box);
+    if (!last) return true;
+    return last.content !== box.scrollHeight && last.content > last.pane && box.scrollHeight > box.clientHeight;
+  };
+
+  /**
+   * `from` 现在的位置，对应 `to` 的哪里：整篇的比例，加上栏高变化留下的错位。
+   * 栏高变过时两栏的比例对不上了，马上改正对方就会跳一大截，所以错位先留着，边滚边还：
+   * 平摊在往这一头剩下的路上，到头时正好还完；路不够长，就滚多远还多远（对方最多走平时的两倍快），不跳。
+   * 栏高为什么变不用知道：学习笔记、语言选择器、输入框长高、拖窗口，都在下一次滚动时和上次认下的栏高比出来。
+   */
+  function counterpart(from: ScrollBox, to: ScrollBox): number {
+    const at = progress(from);
+    if (!aligned || reflowed(from) || reflowed(to)) {
+      lead = null;
+      return at * span(to);
+    }
+    const last = seen.get(from)!;
+    const was = progress(from, last.top);
+    if (last.pane !== from.clientHeight || seen.get(to)!.pane !== to.clientHeight) setLead(from, to, was - progress(to));
+    const by = lead?.get(from) ?? 0;
+    const ahead = at > was ? 1 - was : was;
+    const gap = Math.abs(by);
+    const paid = Math.min(gap, Math.abs(at - was) * Math.min(1, gap / Math.max(ahead, 1e-6)));
+    const rest = by - Math.sign(by) * paid;
+    setLead(from, to, rest);
+    return (at - rest) * span(to);
+  }
 
   function sync(from: ScrollBox, to: ScrollBox): void {
     const echo = echoes.get(from);
@@ -36,9 +83,11 @@ export function createScrollSync(now: () => number = () => performance.now()) {
       echoes.delete(from); // 过期，或者用户在回响之前又动了它：这是真滚动
     }
 
-    const ratio = from.scrollTop / Math.max(1, from.scrollHeight - from.clientHeight);
     const before = to.scrollTop;
-    to.scrollTop = ratio * Math.max(0, to.scrollHeight - to.clientHeight);
+    to.scrollTop = counterpart(from, to);
+    aligned = true;
+    note(from);
+    note(to);
     // 以写完之后读到的位置为准（取整、夹到边界后的实际值）；没动就不会有事件，也就不用记
     if (to.scrollTop !== before) echoes.set(to, { top: to.scrollTop, at: now() });
   }
@@ -46,9 +95,21 @@ export function createScrollSync(now: () => number = () => performance.now()) {
   /**
    * 认下一栏现在的位置：接下来停在这里的 scroll 事件不是用户滚的，不带动对方。
    * 用在内容变矮、浏览器把滚动位置往回夹的时候（读 `scrollTop` 会先完成排版，拿到的就是夹完的值）。
+   * 给了 `other` 说明是栏高变了：两栏都认下来，本来对齐的，接下来就从这两个位置接着同步。
    */
-  sync.hold = (pane: ScrollBox): void => {
-    echoes.set(pane, { top: pane.scrollTop, at: now() });
+  sync.hold = (pane: ScrollBox, other?: ScrollBox): void => {
+    if (other && aligned) setLead(pane, other, progress(pane) - progress(other));
+    for (const item of other ? [pane, other] : [pane]) {
+      echoes.set(item, { top: item.scrollTop, at: now() });
+      note(item);
+    }
+  };
+
+  /** 新开始一次翻译：两栏回到开头，以前的对应关系作废 */
+  sync.reset = (): void => {
+    aligned = false;
+    lead = null;
+    seen.clear();
   };
 
   return sync;

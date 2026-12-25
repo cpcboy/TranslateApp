@@ -1,9 +1,10 @@
 /**
  * 阅读视图里的几条纯逻辑，单独放出来是为了能写单测（组件本身没法在 node 下跑）。
  */
-import type { GrammarIssue } from "../../lib/ipc";
+import type { LanguagePair } from "../../lib/ipc";
+import type { StudyIssue, StudyRequest } from "../../lib/studyNotes";
 
-export type Piece = string | { text: string; issue: GrammarIssue };
+export type Piece = string | { text: string; issue: StudyIssue };
 
 const WORD_CHAR = /[A-Za-z0-9_]/;
 
@@ -34,8 +35,8 @@ export function findWhole(text: string, fragment: string): number {
  * - 每条问题只标第一处整词命中；`used` 在各段之间共用，前面的段落标过的，后面的不再重复标。
  * - 两条问题的命中位置重叠时，先到先得。
  */
-export function splitMarked(text: string, issues: GrammarIssue[], used: Set<number> = new Set()): Piece[] {
-  const hits: { at: number; end: number; issue: GrammarIssue; index: number }[] = [];
+export function splitMarked(text: string, issues: StudyIssue[], used: Set<number> = new Set()): Piece[] {
+  const hits: { at: number; end: number; issue: StudyIssue; index: number }[] = [];
   issues.forEach((issue, index) => {
     if (used.has(index)) return;
     const at = findWhole(text, issue.fragment);
@@ -56,32 +57,83 @@ export function splitMarked(text: string, issues: GrammarIssue[], used: Set<numb
   return pieces.length > 0 ? pieces : [text];
 }
 
+/** 英文单词数：don't、well-known 各算一个 */
+const englishWords = (text: string) => text.match(/[A-Za-z]+(?:['’-][A-Za-z]+)*/g)?.length ?? 0;
+
+/** 表情，国旗也算 */
+const EMOJI = /[\p{Extended_Pictographic}\p{Emoji_Modifier}\p{Regional_Indicator}\u200d\ufe0f]/gu;
+/** 行首的列表符号、引用符号 */
+const BULLET = /^[ \t]*[*>•-][ \t]+/gm;
+/** 词与词之间：空白，中英文标点、引号、括号（后面没空格也断开）。句点只在大写字母、空白、引号前或结尾才断：`late.Sorry` 断，`a.com` 不断 */
+const BREAK = /[\s,!?;:()[\]"“”«»…~，。！？；：、（）《》「」『』【】]+|\.(?=[\p{Lu}\s."”’)]|$)/u;
+/** 一个词只有字母；撇号打成 ’ ‘ ` ´ 的都认。带数字的不是词 */
+const WORD = /^['‘’]?\p{L}+(?:['’‘`´-]\p{L}+)*['’]?$/u;
+const NUMBER_UNIT = /^\d+\p{L}{1,3}$/u;
+/** CSS、SQL、JS 的一行：以 { } 收尾；或者以 ; 收尾，又有代码的符号、SQL 的开头。光是 ; 收尾不算，英文句子也会这么写 */
+const isCodeLine = (line: string) =>
+  /[{}]\s*$/.test(line) ||
+  (/;\s*$/.test(line) && (/[=:()*<>]/.test(line) || /^\s*(?:SELECT|FROM|WHERE|INSERT|UPDATE|DELETE)\b/.test(line)));
+
 /**
- * 译文写完之后要不要对原文做语法检查。
+ * 像不像一段话：词至少两个，而且不少于「不是词的东西」的两倍。
+ * 短句里夹一个怪东西（`<3`、`T_T`、`p.m.`、网址）照样查；单号、款号、哈希、CSS、带分号的 SQL 和 JS 过不了。
+ * 数字、数字加单位（5km）、表情、标点都不计。全大写的词认两个，再多就都不算（日志）。
+ * 全由普通单词组成的（`npm install foo`、地址拼音）、没有分号花括号的一两行代码，和写错的短句分不开，会放过去。
+ */
+export function looksLikeProse(text: string): boolean {
+  const flat = text.replace(EMOJI, " ").replace(BULLET, "");
+  if (flat.split("\n").some(isCodeLine)) return false;
+  const tokens = flat.split(BREAK).filter((token) => /\p{L}|[{}<>=|\\*]/u.test(token) && !NUMBER_UNIT.test(token));
+  const caps = /\p{Ll}/u.test(flat) ? tokens.filter((token) => /^\p{Lu}{3,}$/u.test(token)).length : 0;
+  const words = tokens.filter((token) => WORD.test(token)).length - (caps > 2 ? caps : 0);
+  return words >= 2 && words >= (tokens.length - words) * 2;
+}
+
+/** 没把握是英文的原文，超过这么长就不拿去问：照顾的是写错的短句，不是认不出语种的长文 */
+const UNSURE_MAX_CHARS = 400;
+
+/**
+ * 译文写完之后要不要学习笔记、拿哪一段去要。
  *
- * 没写完（出错、被停止、服务端提前收工）就不查：那是在白白花一次请求，
+ * 没写完（出错、被停止、服务端提前收工）就不要：那是在白白花一次请求，
  * 而且用户马上会点「重新翻译」；译文完整了自然会再走到这里。
  *
- * 语法检查的提示词是英语的：`sourceLang` 是 Rust **确认**的原文语言代码，只有 `en` 才查。
- * 法语、德语、日语……拿英语语法规则去检查，只会标出一堆莫须有的错；没把握（null）也不查。
+ * - 原文是英文：拿原文去，挑错 + 重点词汇。
+ *   **没把握的也要**（Rust 把认不准的拉丁字母按英文处理）：写错的短句正好缺「有把握」需要的证据词，
+ *   「I recieve your letter.」「He suggested me to go.」都是没把握，只认确认的就恰好漏掉最该挑错的。
+ *   其中混进来的法语、德语短句由模型自己认（提示词第一步：不是英文只回 `{"english":false}`），不会被硬套英语语法；
+ *   目标是英文时把译文一起带上，模型说不是英文就改从译文里挑词。
+ *   没把握的只照顾像一段话的短文字（looksLikeProse）：多数网址、代码、日志，和认不出语种的长文，不拿去问。
+ * - 原文是别的语言、译成了英文：拿译文去，只要重点词汇（模型自己写的英文，不挑错）。
+ * - 两端都不是英文：没有笔记。
  */
-export function shouldCheckGrammar(state: {
+export function studyRequest(state: {
   busy: boolean;
   text: string;
   source: string;
   error: string | null;
   incomplete: string | null;
-  checkedFor: string;
-  sourceLang: string | null;
-}): boolean {
-  const { busy, text, source, error, incomplete, checkedFor, sourceLang } = state;
-  if (busy || !text || !source || error || incomplete) return false;
-  if (checkedFor === source) return false;
-  if (sourceLang !== "en") return false;
-  const latin = (source.match(/[a-zA-Z]/g) ?? []).length;
-  const cjk = (source.match(/[一-鿿]/g) ?? []).length;
-  return latin >= 40 && cjk * 2 < latin; // 中文为主的原文不查语法
+  languages: LanguagePair | null;
+}): StudyRequest | null {
+  const { busy, text, source, error, incomplete, languages } = state;
+  if (busy || !text || !source || error || incomplete || !languages) return null;
+  if (languages.source?.code === "en") {
+    const latin = (source.match(/[a-zA-Z]/g) ?? []).length;
+    const cjk = (source.match(/[一-鿿]/g) ?? []).length;
+    // 只有一个词没有语法可言；中文为主的原文不查
+    const passage = englishWords(source) >= 2 && cjk * 2 < latin;
+    if (languages.source_confident) return passage ? { text: source, check: true, confirmed: true } : null;
+    const translation = languages.target.code === "en" && looksLikeProse(text) ? text : undefined;
+    if (passage && source.length <= UNSURE_MAX_CHARS && looksLikeProse(source)) {
+      return { text: source, check: true, translation };
+    }
+    return translation ? { text: translation, check: false } : null;
+  }
+  return languages.target.code === "en" && englishWords(text) >= 2 ? { text, check: false } : null;
 }
+
+/** 原文不超过这么多字符，学习笔记直接展开；更长的先收成一行，不抢正在读的长文的地方 */
+export const STUDY_OPEN_CHARS = 400;
 
 /**
  * 译文和原文一样（只差空白）：模型原样返回了，或者原文本来就是目标语言、是代码 / 专有名词这类不用翻译的东西。
@@ -132,7 +184,7 @@ export function markableSegments(text: string): string[] {
  * 真正画出了几处标记。标题栏的「N 处标记」要数这个，不能数模型给了几条问题：
  * 整词匹配之后，有的问题在原文里根本找不到位置，数问题条数会说多了。
  */
-export function markedCount(text: string, issues: GrammarIssue[]): number {
+export function markedCount(text: string, issues: StudyIssue[]): number {
   const used = new Set<number>();
   for (const segment of markableSegments(text)) splitMarked(segment, issues, used);
   return used.size;

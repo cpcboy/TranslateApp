@@ -59,7 +59,7 @@ export function parsePair(value: unknown): LanguagePair | null {
   return { source, source_confident: item.source_confident === true && source !== null, target: item.target };
 }
 
-/** 确认了的原文语言代码；没把握或认不出为 null。语法检查这类只对某种语言有意义的功能靠它判断 */
+/** 确认了的原文语言代码；没把握或认不出为 null。两栏标题、「译文和原文一样」的说明靠它：没把握就不报语种 */
 export function confirmedSourceCode(pair: LanguagePair | null): string | null {
   return pair && pair.source_confident && pair.source ? pair.source.code : null;
 }

@@ -80,7 +80,7 @@ describe("两栏标题、按钮文字", () => {
     expect(paneTitles(null)).toEqual({ source: "原文", target: "译文" });
   });
 
-  it("confirmedSourceCode：只有有把握的才给代码（语法检查靠它）", () => {
+  it("confirmedSourceCode：只有有把握的才给代码（标题上报不报语种靠它）", () => {
     expect(confirmedSourceCode({ source: EN, source_confident: true, target: ZH })).toBe("en");
     expect(confirmedSourceCode({ source: EN, source_confident: false, target: ZH })).toBeNull();
     expect(confirmedSourceCode({ source: null, source_confident: false, target: ZH })).toBeNull();

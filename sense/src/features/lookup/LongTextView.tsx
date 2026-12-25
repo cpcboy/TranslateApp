@@ -1,10 +1,22 @@
 import { useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { api, type GrammarIssue, type LanguagePair, type WordGloss } from "../../lib/ipc";
+import { api, type LanguagePair, type WordGloss } from "../../lib/ipc";
 import { confirmedSourceCode, paneTitles } from "../../lib/languages";
+import type { StudyIssue } from "../../lib/studyNotes";
 import { UiScaleContext } from "../../lib/uiScaleContext";
-import { glossPosition, isEcho, lastBlockIsOpen, markedCount, shouldCheckGrammar, sliceAround, splitMarked } from "./reading";
+import {
+  glossPosition,
+  isEcho,
+  lastBlockIsOpen,
+  markedCount,
+  sliceAround,
+  splitMarked,
+  STUDY_OPEN_CHARS,
+  studyRequest,
+} from "./reading";
 import { createScrollSync } from "./scrollSync";
 import { SpeakButton, SpeakProblem, useSpeakProblem } from "./SpeakButton";
+import { StudyPanel } from "./StudyPanel";
+import { useStudyNotes } from "./useStudyNotes";
 
 /** 复制到剪贴板：优先 Clipboard API，不行就退回 textarea + execCommand。 */
 async function copyText(value: string): Promise<boolean> {
@@ -51,6 +63,8 @@ function selectionContext(selection: Selection | null): string {
   return sliceAround(block.textContent ?? "", before.toString().length, range.toString().length);
 }
 
+const NO_ISSUES: StudyIssue[] = [];
+
 type GlossState = { data: WordGloss | null; error: string | null; x: number; y: number } | null;
 
 export function LongTextView({
@@ -82,21 +96,29 @@ export function LongTextView({
   onBack: () => void;
 }) {
   const [copied, setCopied] = useState<"source" | "target" | null>(null);
-  const [issues, setIssues] = useState<GrammarIssue[]>([]);
-  const [checking, setChecking] = useState(false);
   const [gloss, setGloss] = useState<GlossState>(null);
   // 界面缩放倍数：划词浮层是 fixed 定位，要靠它把视口坐标换算回 zoom 里的长度
   const scale = useContext(UiScaleContext);
 
+  // 学习笔记放在译文之后（先出译文，笔记后到）：要不要、拿哪一段去要，规则见 studyRequest
+  const request = studyRequest({ busy, text, source, error, incomplete, languages });
+  const sourceLang = confirmedSourceCode(languages);
+  const { study: found, check: studyChecks, retry: retryStudy } = useStudyNotes(request, source, busy, sourceLang === "en");
+  // 模型说这段不是英文：当没有这回事。Rust 确认是英文的除外，那得说一声没检查
+  const study = found?.status === "done" && !found.notes.english && !found.notes.disputed ? null : found;
+  const issues = study?.status === "done" ? study.notes.issues : NO_ISSUES;
+  // 短的直接展开，长文先收成一行；用户点过之后听他的，换了一篇再按长短来
+  const [toggled, setToggled] = useState<{ source: string; open: boolean } | null>(null);
+  const studyOpen = toggled?.source === source ? toggled.open : source.length <= STUDY_OPEN_CHARS;
+
   // 真正画出来的标记数，不是模型给的问题条数
   const marks = useMemo(() => markedCount(source, issues), [source, issues]);
   const titles = paneTitles(languages);
-  // 语法检查是英语的：只对 Rust 确认是英文的原文发
-  const sourceLang = confirmedSourceCode(languages);
 
   const leftRef = useRef<HTMLDivElement>(null);
   const rightRef = useRef<HTMLDivElement>(null);
-  const checkedFor = useRef<string>("");
+  // 两栏按比例同步滚动；写对方 scrollTop 引出的回响事件怎么挡住的，见 scrollSync.ts
+  const [scrollSync] = useState(() => createScrollSync());
 
   // 两栏的滚动位置只归用户：译文边出边长、写完、中断，都不许替他滚（以前右栏自动跟到底，还带着左栏一起跑，没法读）。
   // 唯一的例外是新开始一次翻译（译文还是空的）：两栏回到开头，不留着上一篇的位置
@@ -105,41 +127,8 @@ export function LongTextView({
     if (!fresh) return;
     if (leftRef.current) leftRef.current.scrollTop = 0;
     if (rightRef.current) rightRef.current.scrollTop = 0;
-  }, [fresh, source]);
-
-  // 原文换了（粘贴了另一篇）：上一篇的标记、还在路上的语法检查结果都作废。
-  // 输入框在阅读视图里一直可用，这个组件不会因此重新挂载；不清的话，上一篇的波浪线和
-  // 解释会画在新原文上。要排在下面那个检查 effect 之前
-  const grammarSeq = useRef(0);
-  useEffect(() => {
-    grammarSeq.current += 1;
-    // 「已经查过这一篇」的记号也要清：A → B（没写完 / 中文原文，没查）→ 再贴回 A 时，
-    // 不清的话会认为 A 查过了，A 的标记就再也出不来；开发模式下组件重挂载也靠它重新触发检查
-    checkedFor.current = "";
-    setIssues([]);
-    setChecking(false);
-  }, [source]);
-
-  // 语法检查放在译文之后（B 方案：先出译文，波浪线后到）
-  useEffect(() => {
-    // 没写完（出错、点了停止、服务端提前收工）不查，规则见 shouldCheckGrammar
-    if (!shouldCheckGrammar({ busy, text, source, error, incomplete, checkedFor: checkedFor.current, sourceLang })) return;
-
-    checkedFor.current = source;
-    const my = grammarSeq.current;
-    setChecking(true);
-    void api
-      .checkGrammar(source)
-      .then((found) => {
-        if (my === grammarSeq.current) setIssues(found);
-      })
-      .catch(() => {
-        if (my === grammarSeq.current) setIssues([]);
-      })
-      .finally(() => {
-        if (my === grammarSeq.current) setChecking(false);
-      });
-  }, [busy, text, source, error, incomplete, sourceLang]);
+    scrollSync.reset();
+  }, [fresh, source, scrollSync]);
 
   // 划词请求的序号：连续选词时，先发的请求后返回，不能盖掉后选的那个词的浮层
   const glossSeq = useRef(0);
@@ -229,8 +218,6 @@ export function LongTextView({
     return () => window.removeEventListener("mousedown", close);
   }, []);
 
-  // 两栏按比例同步滚动；写对方 scrollTop 引出的回响事件怎么挡住的，见 scrollSync.ts
-  const [scrollSync] = useState(() => createScrollSync());
   const syncScroll = (from: "left" | "right") => () => {
     // 译文还在长：按「只出了一部分的译文」算比例，右栏动一下左栏就会窜出老远。写完再同步
     if (busy) return;
@@ -243,6 +230,12 @@ export function LongTextView({
   useLayoutEffect(() => {
     if (!busy && rightRef.current) scrollSync.hold(rightRef.current);
   }, [busy, text, scrollSync]);
+  // 学习笔记出现、展开、收起、换了内容，都会改变两栏的高度：变高时浏览器可能把停在底部的那一栏往回夹。
+  // 同样不是用户滚的，两栏的位置都认下来，不许互相带动；高度变了比例也跟着变，所以还要以这两个位置为准接着同步
+  useLayoutEffect(() => {
+    if (busy) return;
+    if (leftRef.current && rightRef.current) scrollSync.hold(leftRef.current, rightRef.current);
+  }, [busy, study, studyOpen, scrollSync]);
 
   const copy = async (which: "source" | "target", value: string) => {
     if (!value) return;
@@ -300,93 +293,105 @@ export function LongTextView({
   );
 
   return (
-    <div className="flex h-full min-h-0 gap-3">
-      <Pane
-        title={titles.source}
-        hint={checking ? "检查中…" : issues.length > 0 && marks > 0 ? `${marks} 处标记` : `${source.length} 字符`}
-        action={
-          <div className="flex items-center gap-2">
-            <button
-              type="button"
-              onClick={onBack}
-              className="whitespace-nowrap rounded-md px-2 py-1 text-[12.5px] text-subtle hover:text-paper"
-            >
-              ← 返回查词
-            </button>
-            <CopyButton
-              label={copied === "source" ? "已复制" : "复制原文"}
-              onClick={() => void copy("source", source)}
-            />
-          </div>
-        }
-        scrollRef={leftRef}
-        onScroll={syncScroll("left")}
-      >
-        <div onMouseUp={onMouseUp}>
-          <Prose text={source} tone="source" issues={issues} />
-        </div>
-      </Pane>
-
-      <Pane
-        title={titles.target}
-        hint={busy ? "生成中…" : text ? `${error || incomplete ? "不完整 · " : ""}${text.length} 字符` : ""}
-        action={
-          <div className="flex items-center gap-2">
-            {/* 不知道译成了什么语言就不给读：拿错嗓子念出来的是噪音 */}
-            {languages && (
-              <SpeakButton
-                text={text}
-                lang={languages.target.code}
-                label="朗读译文"
-                caption="朗读"
-                disabled={!text || busy}
-                speakId={speakId}
-              />
-            )}
-            <CopyButton
-              label={copied === "target" ? "已复制" : "复制译文"}
-              disabled={!text || busy}
-              onClick={() => void copy("target", text)}
-            />
-            {busy && (
+    <div className="flex h-full min-h-0 flex-col gap-3">
+      <div className="flex min-h-0 flex-1 gap-3">
+        <Pane
+          title={titles.source}
+          hint={marks > 0 ? `${marks} 处标记` : `${source.length} 字符`}
+          action={
+            <div className="flex items-center gap-2">
               <button
                 type="button"
-                onClick={onStop}
-                className="whitespace-nowrap rounded-md border border-[rgba(255,107,74,0.5)] px-2.5 py-1 text-[12.5px] text-acc hover:bg-[rgba(255,107,74,0.12)]"
+                onClick={onBack}
+                className="whitespace-nowrap rounded-md px-2 py-1 text-[12.5px] text-subtle hover:text-paper"
               >
-                停止
+                ← 返回查词
               </button>
-            )}
-          </div>
-        }
-        scrollRef={rightRef}
-        onScroll={syncScroll("right")}
-        footer={
-          text && (notices || speakProblem) ? (
-            <div className="space-y-3">
-              {speakProblem && <SpeakProblem id={speakId} />}
-              {notices}
+              <CopyButton
+                label={copied === "source" ? "已复制" : "复制原文"}
+                onClick={() => void copy("source", source)}
+              />
             </div>
-          ) : null
-        }
-      >
-        <div onMouseUp={onMouseUp}>
-          <Prose text={text} tone="target" streaming={busy} />
-        </div>
+          }
+          scrollRef={leftRef}
+          onScroll={syncScroll("left")}
+        >
+          <div onMouseUp={onMouseUp}>
+            <Prose text={source} tone="source" issues={issues} />
+          </div>
+        </Pane>
 
-        {busy && <span className="ml-[1px] inline-block h-[1.1em] w-[2px] animate-pulse bg-acc align-middle" />}
+        <Pane
+          title={titles.target}
+          hint={busy ? "生成中…" : text ? `${error || incomplete ? "不完整 · " : ""}${text.length} 字符` : ""}
+          action={
+            <div className="flex items-center gap-2">
+              {/* 不知道译成了什么语言就不给读：拿错嗓子念出来的是噪音 */}
+              {languages && (
+                <SpeakButton
+                  text={text}
+                  lang={languages.target.code}
+                  label="朗读译文"
+                  caption="朗读"
+                  disabled={!text || busy}
+                  speakId={speakId}
+                />
+              )}
+              <CopyButton
+                label={copied === "target" ? "已复制" : "复制译文"}
+                disabled={!text || busy}
+                onClick={() => void copy("target", text)}
+              />
+              {busy && (
+                <button
+                  type="button"
+                  onClick={onStop}
+                  className="whitespace-nowrap rounded-md border border-[rgba(255,107,74,0.5)] px-2.5 py-1 text-[12.5px] text-acc hover:bg-[rgba(255,107,74,0.12)]"
+                >
+                  停止
+                </button>
+              )}
+            </div>
+          }
+          scrollRef={rightRef}
+          onScroll={syncScroll("right")}
+          footer={
+            text && (notices || speakProblem) ? (
+              <div className="space-y-3">
+                {speakProblem && <SpeakProblem id={speakId} />}
+                {notices}
+              </div>
+            ) : null
+          }
+        >
+          <div onMouseUp={onMouseUp}>
+            <Prose text={text} tone="target" streaming={busy} />
+          </div>
 
-        {!text && notices}
+          {busy && <span className="ml-[1px] inline-block h-[1.1em] w-[2px] animate-pulse bg-acc align-middle" />}
 
-        {/* 写完了、没出错，译文却和原文一样：说一声，别让人以为是坏了 */}
-        {!busy && !error && !incomplete && text && isEcho(source, text) && (
-          <EchoNotice
-            target={languages?.target.name ?? null}
-            sourceKnown={sourceLang !== null && sourceLang !== languages?.target.code}
-            auto={autoTarget}
-          />
-        )}
-      </Pane>
+          {!text && notices}
+
+          {/* 写完了、没出错，译文却和原文一样：说一声，别让人以为是坏了 */}
+          {!busy && !error && !incomplete && text && isEcho(source, text) && (
+            <EchoNotice
+              target={languages?.target.name ?? null}
+              sourceKnown={sourceLang !== null && sourceLang !== languages?.target.code}
+              auto={autoTarget}
+            />
+          )}
+        </Pane>
+      </div>
+
+      {study && (
+        <StudyPanel
+          study={study}
+          check={studyChecks}
+          open={studyOpen}
+          onToggle={() => setToggled({ source, open: !studyOpen })}
+          onRetry={retryStudy}
+        />
+      )}
 
       {gloss && (
         <div
@@ -509,7 +514,7 @@ export function Prose({
 }: {
   text: string;
   tone: "source" | "target";
-  issues?: GrammarIssue[];
+  issues?: StudyIssue[];
   /** 还在流式生成：最后一块没写完，不能先判成小标题 */
   streaming?: boolean;
 }) {
@@ -560,7 +565,7 @@ export function Prose({
 }
 
 /** 把命中的错误片段包成虚线，其余原样输出。命中规则见 reading.ts 的 splitMarked。 */
-function mark(text: string, issues: GrammarIssue[], used: Set<number>): React.ReactNode {
+function mark(text: string, issues: StudyIssue[], used: Set<number>): React.ReactNode {
   if (issues.length === 0) return text;
   return splitMarked(text, issues, used).map((piece, key) =>
     typeof piece === "string" ? (

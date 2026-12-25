@@ -2,18 +2,20 @@
 export const MARKERS: {
   capture: string;
   longText: string;
-  grammar: string;
+  study: string;
   explain: string;
 };
 
 /** 认出请求类型和翻译目标语言（长文、截屏提示词里的「翻译成{语言名}」）；只用于日志 */
 export function describeRequest(body: { messages?: Array<{ content?: string }> } | null | undefined): {
-  task: "capture" | "longText" | "grammar" | "explain" | "word";
+  task: "capture" | "longText" | "study" | "explain" | "word";
   target: string | null;
 };
 
 /** 中文输入那一节提示词的标题；system 里有它，mock 才会回译成英文的词条 */
 export const ZH_SECTION: string;
+/** 英文输入那一节的标题；system 里有它，mock 才会判断整句、改正拼写 */
+export const EN_SECTION: string;
 
 export type MockServer = {
   listen(port: number, host: string, callback?: () => void): unknown;
@@ -33,5 +35,7 @@ export function createMock(options?: {
   drop?: number[];
   /** 截屏翻译的每个回复（补问也是）里最后一项都少一个 `}`、换行接 `]`（译文完整；真实模型偶尔这样写，这里是最坏情形） */
   unclosedLast?: boolean;
+  /** 学习笔记的回复不是 JSON，测「没有生成」 */
+  badStudy?: boolean;
   log?: string | null;
 }): MockServer;

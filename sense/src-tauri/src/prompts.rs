@@ -8,6 +8,10 @@ use std::sync::OnceLock;
 const WORD_PROMPT: &str = include_str!("../resources/prompts/system-word.txt");
 /// 中文输入的补充：先译成英文，再解析那个英文词。只追加在查词提示词后面，不改上文。
 const WORD_ZH_PROMPT: &str = include_str!("../resources/prompts/system-word-zh.txt");
+/// 英文输入的补充：先看是不是一句话、写法对不对，再解析。同样只追加在后面，不改上文。
+const WORD_EN_PROMPT: &str = include_str!("../resources/prompts/system-word-en.txt");
+/// 学习笔记：一段英文里写错的地方 + 重点词汇和近义词（阅读视图译完之后发）。
+const STUDY_PROMPT: &str = include_str!("../resources/prompts/system-study.txt");
 #[allow(dead_code)] // D9 校对管线才用
 const PROOFREAD_PROMPT: &str = include_str!("../resources/prompts/system-proofread.txt");
 
@@ -45,16 +49,19 @@ fn word_prompt(system: String) -> WordPrompt {
 
 /// 按输入语言取查词提示词。
 ///
-/// 英文输入用原提示词，一个字节都没动：英文词条的缓存 key、provider 的 prompt caching 都不受影响。
-/// 中文输入在原提示词后面追加「先译成英文、再解析英文词」的一节，自己有一份稳定的前缀和指纹。
+/// 两种输入都是「原提示词 + 自己的一节」，各有一份稳定的前缀和指纹，改一边不连累另一边的缓存：
+/// 英文追加「是不是一句话、写法对不对」，中文追加「先译成英文、再解析英文词」。
 fn word_prompt_for(lang: &str) -> &'static WordPrompt {
     static EN: OnceLock<WordPrompt> = OnceLock::new();
     static ZH: OnceLock<WordPrompt> = OnceLock::new();
-    let base = || normalize(WORD_PROMPT, WORD_INPUT_TEMPLATE);
+    let with = |section: &str| {
+        let base = normalize(WORD_PROMPT, WORD_INPUT_TEMPLATE);
+        word_prompt(format!("{base}\n\n{}", section.trim_end()))
+    };
     if lang == "zh" {
-        ZH.get_or_init(|| word_prompt(format!("{}\n\n{}", base(), WORD_ZH_PROMPT.trim_end())))
+        ZH.get_or_init(|| with(WORD_ZH_PROMPT))
     } else {
-        EN.get_or_init(|| word_prompt(base()))
+        EN.get_or_init(|| with(WORD_EN_PROMPT))
     }
 }
 
@@ -70,6 +77,15 @@ pub fn word_system(lang: &str) -> &'static str {
 #[allow(dead_code)] // D9 校对管线才用
 pub fn proofread_system() -> &'static str {
     PROOFREAD_PROMPT.trim_end()
+}
+
+pub fn study_system() -> &'static str {
+    STUDY_PROMPT.trim_end()
+}
+
+/// 学习笔记的用户消息。`check` 为 false 时只要词汇：这段英文是模型译出来的，不是用户写的，没有错可挑。
+pub fn study_message(text: &str, check: bool) -> String {
+    serde_json::json!({ "text": text, "check": check }).to_string()
 }
 
 /// 用户消息就是一个 JSON 行，用 serde_json 转义。
@@ -117,29 +133,73 @@ mod tests {
     }
 
     #[test]
-    fn english_prompt_is_the_original_and_chinese_only_appends() {
-        let english = word_system("en");
-        let chinese = word_system("zh");
+    fn both_languages_only_append_to_the_original_prompt() {
+        let base = normalize(WORD_PROMPT, WORD_INPUT_TEMPLATE);
+        let section = |lang: &str| {
+            let system = word_system(lang);
+            assert!(system.starts_with(&base), "{lang}：必须以原提示词逐字开头");
+            &system[base.len()..]
+        };
 
-        // 英文：原提示词，没有中文输入那一节——英文词条的缓存 key 与 prompt caching 因此不变
+        // 英文：先判断是不是一句话，再检查写法。答复的写法前端按它认（translated.ts 的 isSentenceReply、correction.ts）
+        let english = section("en");
+        assert!(english.contains("# 英文输入"), "追加的一节必须在");
         assert!(!english.contains("# 中文输入"), "英文提示词不能带中文输入那一节");
-        assert_eq!(english, normalize(WORD_PROMPT, WORD_INPUT_TEMPLATE));
+        assert!(english.contains(r#"只输出 {"kind":"sentence"}"#), "整句要交回去走翻译");
+        assert!(english.contains(r#"{"corrected":""#), "写错了要给出 correction.corrected");
+        assert!(english.contains("拿不准就是 null"), "宁可漏报，不能误报");
 
-        // 中文：原提示词逐字在前，后面追加一节
-        assert!(chinese.starts_with(english), "中文提示词必须以英文提示词原文开头");
-        let appended = &chinese[english.len()..];
-        assert!(appended.contains("# 中文输入"), "追加的一节必须在");
-        assert!(appended.contains("先翻译，再解析"), "要说清楚先翻译再解析");
+        // 中文：先翻译再解析
+        let chinese = section("zh");
+        assert!(chinese.contains("# 中文输入"), "追加的一节必须在");
+        assert!(!chinese.contains("# 英文输入"), "中文提示词不能带英文输入那一节");
+        assert!(chinese.contains("先翻译，再解析"), "要说清楚先翻译再解析");
         // 整句不能硬挑一个词出来解析（「她又回复了」→ reply）；答复的写法前端按它认（translated.ts 的 isSentenceReply）
-        assert!(appended.contains(r#"只输出 {"kind":"sentence"}"#), "整句要交回去走翻译");
-        assert!(appended.contains("\"en\""), "要要求词条 lang 填 en");
-        assert!(appended.contains("recharge"), "选词的例子必须在（多义词要换成义项靠前的译词）");
+        assert!(chinese.contains(r#"只输出 {"kind":"sentence"}"#), "整句要交回去走翻译");
+        assert!(chinese.contains("\"en\""), "要要求词条 lang 填 en");
+        assert!(chinese.contains("recharge"), "选词的例子必须在（多义词要换成义项靠前的译词）");
         // 语种要求写成「哪些字段只写英文」的负面清单，没写成「中文只出现在…」的白名单：
         // 白名单漏了 scene / domains，模型会照字面把它们也写成英文，zod 又会把非法 scene 悄悄改成「日常」
         assert!(
-            appended.contains("scene 与 domains 仍然是中文"),
+            chinese.contains("scene 与 domains 仍然是中文"),
             "必须交代 scene / domains 仍是中文"
         );
+    }
+
+    #[test]
+    fn study_prompt_covers_mistakes_vocabulary_and_non_english_text() {
+        let system = study_system();
+        assert!(system.contains(r#"只输出 {"english":false}"#), "不是英文时要能说出来，不许硬挑错");
+        assert!(system.contains("check 为 false 时，issues 一律是 []"), "模型自己的译文不挑错");
+        assert!(system.contains("只在 check 为 true 时判断") && system.contains("check 为 false 时跳过这一步"), "应用自己译的英文里有拼音，也不能说不是英文");
+        assert!(system.contains("逐字连续"), "fragment 要能在原文里原样搜到");
+        for kind in ["名词单复数", "代词", "动词形式", "缺词"] {
+            assert!(system.matches(kind).count() >= 2, "{kind}：既要算错误，也要说清归到 other");
+        }
+        assert!(system.contains("只能出现一次"), "前面有同样的字、又是对的，波浪线就会标到对的那句上");
+        assert!(system.contains("误报比漏报更糟"));
+        assert!(system.contains("synonyms 给 1–3 个"), "重点词汇要带近义词");
+        // 示例必须是合法 JSON，而且自己守规矩：fragment 在原文里搜得到
+        let line = |prefix: &str| {
+            let raw = system.lines().find_map(|line| line.strip_prefix(prefix)).expect("示例必须在");
+            serde_json::from_str::<serde_json::Value>(raw).expect("示例必须是合法 JSON")
+        };
+        let (input, output) = (line("输入："), line("输出："));
+        let text = input["text"].as_str().expect("text");
+        for issue in output["issues"].as_array().expect("issues") {
+            assert!(text.contains(issue["fragment"].as_str().expect("fragment")), "{issue}");
+        }
+        assert!(output["vocab"].as_array().is_some_and(|items| !items.is_empty()));
+    }
+
+    #[test]
+    fn study_message_escapes_the_text_and_says_whether_to_check() {
+        let value: serde_json::Value =
+            serde_json::from_str(&study_message("He said \"hi\".\nBye.", true)).expect("必须是合法 JSON");
+        assert_eq!(value["text"], "He said \"hi\".\nBye.");
+        assert_eq!(value["check"], true);
+        let value: serde_json::Value = serde_json::from_str(&study_message("ok", false)).expect("合法 JSON");
+        assert_eq!(value["check"], false);
     }
 
     #[test]
