@@ -6,6 +6,15 @@
 
 ## [0.1.7] - 2026-12-24
 
+### 正式发布 · 2026-12-24 — GitHub Release `v0.1.7`
+
+- 经负责人当次明确授权（「Push and publish」）。发布前发现本机装的是未合并的学习笔记那一支，只发朗读会把它冲掉；负责人选了「Voices + study notes」，于是把 `claude/english-feedback-app-efa96b` 合并进来（`bd2ad4f`），一起发布。
+- 把 `186c54e..a0669ac` 快进推送到 `origin/main`（未用 `--force`），再用 `release.sh --notes-file dist-release/notes-v0.1.7.md --publish --yes` 发布 **`v0.1.7`（Latest）**：`https://github.com/cpcboy/TranslateApp/releases/tag/v0.1.7`（标签指向 `a0669ac`，发布时间 `2026-12-25T06:16:11Z`）。
+- 发布前的检查，对象都是 `a0669ac`：独立终检关口（`neon-gate-engine`，Gemini 4 Neon / Extra High）**PASS**，无阻断——第一次跑到一半因为用了不允许的命令而中断、没有给结论，不算数，写明限制后重跑才得到这个结论；`code-reviewer` 看学习笔记第三轮修复和合并，无阻断，它推翻了引擎投的 1 条（拉高窗口、左栏变得放得下时，右栏会回到开头），核实过 v0.1.6 就是这样，没有改；`verifier` 核对 9 项声明，8 项属实，更新说明里几处措辞不准，已改。
+- 合并后重跑：真 WebKit 里学习笔记和朗读的说明同时出现，4 种窗口 × 长短两种文章，正文和按钮都没动；真 Tauri 应用的隐藏副本接假服务，3 处错误标着的同时能朗读。
+- 发布脚本内 Vitest 1030 用例、`tsc`、`cargo test --locked` 479 用例全过；两种芯片签名、验签通过；线上 `latest.json`（HTTP 200，版本 0.1.7）和两个安装包下载回来再验签通过。`SENSE_0.1.7_aarch64.app.tar.gz` 6,949,005 字节 / SHA-256 `135497a4...`；`SENSE_0.1.7_x64.app.tar.gz` 7,621,742 字节 / SHA-256 `9641b614...`。
+- 没验证：真机从旧版自动升级到 0.1.7 的过程；这一版应用整个接真 DeepSeek；声音像不像真人。
+
 ### 新增 · 2026-12-24 — 朗读换成真人声音
 
 **起因**：负责人反馈「The voices are not like human, please use lifelike human voices」。
