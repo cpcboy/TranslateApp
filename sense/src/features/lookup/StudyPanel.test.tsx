@@ -38,6 +38,12 @@ describe("学习笔记面板", () => {
     expect(html).toContain("talk about / go over");
   });
 
+  it("读屏听得到「改为」，但它不是正文里的字：选中一整行去朗读，不会多念出来", () => {
+    const html = render(notes());
+    expect(html).toMatch(/<span role="img" aria-label="改为"[^>]*>→<\/span>/);
+    expect(html.replace(/<[^>]+>/g, "")).not.toContain("改为");
+  });
+
   it("每个重点词旁边一颗朗读，读的是词本身；收起时没有", () => {
     const vocab = ["discuss", "put off"].map((term) => ({ term, pos: "v", meaning: "x", synonyms: ["y"] }));
     const labels = (html: string) => [...html.matchAll(/aria-label="朗读 ([^"]+)"/g)].map((match) => match[1]);

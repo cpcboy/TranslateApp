@@ -209,8 +209,16 @@ export function LongTextView({
     }
   }, []);
 
-  const sourceCode = languages?.source?.code ?? null;
-  const targetCode = languages?.target.code ?? null;
+  // 同一篇再译一遍时，语言会先清空、过一会儿再到：这中间沿用上次认出来的，不然「朗读原文」会消失一下，正在读的就断了
+  const lastPair = useRef<{ source: string; pair: LanguagePair } | null>(null);
+  if (languages) lastPair.current = { source, pair: languages };
+  const pair = languages ?? (lastPair.current?.source === source ? lastPair.current.pair : null);
+  // 没把握的原文按英文算；模型看过、说不是英文的（笔记改从译文里挑词也是因为这个），就不知道是什么语言了
+  const notEnglish =
+    pair?.source_confident === false &&
+    ((found?.status === "done" && !found.notes.english) || (request?.check === true && !studyChecks));
+  const sourceCode = notEnglish ? null : (pair?.source?.code ?? null);
+  const targetCode = pair?.target.code ?? null;
   /** 一个节点在哪一块正文里；别处（标题、按钮、浮层、栏里的报错和说明）为 null */
   const blockOf = useCallback((node: Node | null): Block | null => {
     if (!node) return null;
@@ -229,30 +237,34 @@ export function LongTextView({
     const block = blockOf(selection.anchorNode);
     if (block) keepSelectionIn(block, selection, point); // 标亮的就是要读的
     const text = selection.toString().trim();
-    if (!text) return null;
+    if (!/[\p{L}\p{N}]/u.test(text)) return null; // 只有标点、表情：没有意思可查，也没有字可念
     const place = block?.place ?? null;
     const pane = place === "source" ? sourceCode : place === "target" ? targetCode : null;
     // 两栏以外的字（学习笔记、标题）不是正文，不能当成上下文交给模型
     const context = place === "source" || place === "target" ? selectionContext(selection) : "";
-    return { text, lang: spokenLang(text, pane), context, place, selection };
-  }, [blockOf, sourceCode, targetCode]);
+    const lang = spokenLang(text, pane);
+    // 原文不是英文、又不知道是什么：里面的拉丁字母不能猜成英文
+    return { text, lang: place === "source" && notEnglish && lang === "en" ? null : lang, context, place, selection };
+  }, [blockOf, sourceCode, targetCode, notEnglish]);
 
   // 选区从正文里开始的才算划选；松手在哪儿都行（选一整句时，多半会拖到文字外面才松手）。
   // 点按钮、拖滚动条、点在已经选中的字上，原来的选区都还在：从按下到松手没变过就不算，不能让浮层自己又弹出来。
-  // 按下在捕获阶段听整个窗口：浮层和别处的按下也得记，不然会拿着更早一次的（右键菜单会吞掉松手）
+  // 按下在捕获阶段听整个窗口：浮层和别处的按下也得记，不然会拿着更早一次的（右键菜单会吞掉松手）。
+  // 记在 ref 里：拖到一半语言到了，下面这个 effect 会重来，按下的那一次不能跟着丢
+  const pressed = useRef<ReturnType<typeof selectionEnds> | null>(null);
+  const changed = useRef(false);
   useEffect(() => {
-    let pressed: ReturnType<typeof selectionEnds> | null = null;
-    let changed = false;
     const onDown = (event: MouseEvent) => {
-      changed = false;
-      pressed = (event.target as Element | null)?.closest?.("button") ? null : selectionEnds();
+      changed.current = false;
+      pressed.current = (event.target as Element | null)?.closest?.("button") ? null : selectionEnds();
     };
     // 又选了一遍同样的字：两头和原来一样，但中间变过
     const onChange = () => {
-      changed = true;
+      changed.current = true;
     };
     const onUp = (event: MouseEvent) => {
-      if (!pressed || (!changed && selectionEnds().every((end, at) => end === pressed?.[at]))) return;
+      const before = pressed.current;
+      if (!before || (!changed.current && selectionEnds().every((end, at) => end === before[at]))) return;
       // 连点三下选一整段：浏览器把尾巴放在下一块的开头，该到段尾，不是鼠标的位置
       const picked = readSelection(event.detail > 2 ? null : { x: event.clientX, y: event.clientY });
       if (!picked?.place) return;
@@ -413,11 +425,11 @@ export function LongTextView({
               >
                 ← 返回
               </button>
-              {/* 不等译完就能听。认不出是什么语言就不给读，和译文一样 */}
-              {languages?.source && (
+              {/* 不等译完就能听。没把握的按英文念（多半是写错的短句）；认不出、或者模型说不是英文的，不给读 */}
+              {sourceCode && (
                 <SpeakButton
                   text={source}
-                  lang={languages.source.code}
+                  lang={sourceCode}
                   label="朗读原文"
                   caption="朗读"
                   captionClassName="hidden @min-[400px]:inline"

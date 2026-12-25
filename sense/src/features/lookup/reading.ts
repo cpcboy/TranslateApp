@@ -194,26 +194,45 @@ export function markedCount(text: string, issues: StudyIssue[]): number {
 /** 选中的超过这么长就不查词（释义是给词和词组的），只给朗读 */
 export const LOOKUP_MAX_CHARS = 60;
 
-/** 不用拉丁字母书写的语言（代码见 lang.rs 的语言表） */
-const OTHER_SCRIPTS = new Set(["zh", "zh-Hant", "ja", "ko", "ru", "uk", "ar", "he", "th", "hi", "el"]);
-/** 会写汉字的语言 */
-const HAN_LANGS = new Set(["zh", "zh-Hant", "ja", "ko"]);
+/** 不用拉丁字母书写的语言各用哪些文字（代码见 lang.rs 的语言表）；没列出的都用拉丁字母 */
+const SCRIPT_OF: Record<string, RegExp> = {
+  zh: /\p{Script=Han}/gu,
+  "zh-Hant": /\p{Script=Han}/gu,
+  ja: /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]/gu,
+  ko: /[\p{Script=Hangul}\p{Script=Han}]/gu,
+  ru: /\p{Script=Cyrillic}/gu,
+  uk: /\p{Script=Cyrillic}/gu,
+  ar: /\p{Script=Arabic}/gu,
+  he: /\p{Script=Hebrew}/gu,
+  th: /\p{Script=Thai}/gu,
+  hi: /\p{Script=Devanagari}/gu,
+  el: /\p{Script=Greek}/gu,
+};
 
 /**
- * 选中的这段用哪种语言念。多半就是那一栏的语言；可中文里会夹英文词，英文里也会夹中文，
- * 还照那一栏的语言念，系统语音就用中文嗓子念英文，或者对着中文一声不出。
- * `pane` 为 null（学习笔记里的、没认出语种的）：有汉字按中文，拉丁字母按英文；别的文字不知道是哪种语言，
- * 返回 null，不给读——和「朗读原文」同一条规矩。
+ * 选中的这段用哪种语言念；null 是不给读：没有字可念，或者不知道是哪种语言（和「朗读原文」同一条规矩）。
+ *
+ * 多半就是那一栏的语言。可中文里会夹英文词，英文里也会夹中文、日文，还照那一栏的语言念，
+ * 系统语音就用中文嗓子念英文，或者对着中文一声不出：文字对不上那一栏的，按哪种文字为主来认。
+ * `pane` 为 null（学习笔记里的、没认出语种的）时只能这么认。
  */
 export function spokenLang(text: string, pane: string | null): string | null {
   const count = (script: RegExp) => text.match(script)?.length ?? 0;
   const letters = count(/\p{L}/gu);
+  if (letters === 0) return /\p{N}/u.test(text) ? (pane ?? "en") : null;
+
   const latin = count(/\p{Script=Latin}/gu);
-  const han = count(/\p{Script=Han}/gu);
-  if (pane === null) return han > 0 ? "zh" : latin === letters ? "en" : null;
-  if (letters > 0 && latin === letters) return OTHER_SCRIPTS.has(pane) ? "en" : pane;
-  // 英文句子里夹一两个汉字仍按英文；以汉字为主的才换（和 lang.rs 认中文同一个比法）
-  return han > 0 && han * 2 >= latin && !HAN_LANGS.has(pane) ? "zh" : pane;
+  const kana = count(/[\p{Script=Hiragana}\p{Script=Katakana}]/gu);
+  const hangul = count(/\p{Script=Hangul}/gu);
+  const cjk = count(/\p{Script=Han}/gu) + kana + hangul;
+  // 英文句子里夹一两个汉字仍算英文（和 lang.rs 认中文同一个比法）
+  const mostlyCjk = cjk > 0 && cjk * 2 >= latin;
+  const mostlyLatin = !mostlyCjk && latin * 2 >= letters;
+
+  if (pane !== null && (SCRIPT_OF[pane] ? count(SCRIPT_OF[pane]) > 0 : mostlyLatin)) return pane;
+  // 先看假名、谚文再说是中文：日语、韩语里也写汉字
+  if (mostlyCjk) return hangul > 0 ? "ko" : kana > 0 ? "ja" : "zh";
+  return mostlyLatin ? "en" : null;
 }
 
 /** 划词浮层的尺寸（CSS px）：宽与 LongTextView 里的 `w-[300px]` 一致，高是估计值；边距是浮层到窗口边缘的留白（设备像素） */

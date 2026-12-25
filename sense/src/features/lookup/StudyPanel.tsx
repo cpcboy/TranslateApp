@@ -130,10 +130,10 @@ function Issue({ issue }: { issue: StudyIssue }) {
     <li>
       <p className="text-[15px] leading-relaxed">
         <del className="text-[#f6b09b] decoration-[#ff6b4a]">{issue.fragment}</del>
-        <span aria-hidden="true" className="px-2 font-mono text-subtle">
+        {/* 「改为」写在箭头的名字里，不另放一段看不见的字：选中这一行去朗读，会把它也念出来 */}
+        <span role="img" aria-label="改为" className="px-2 font-mono text-subtle">
           →
         </span>
-        <span className="sr-only">改为</span>
         {issue.replacement ? (
           <ins className="font-semibold text-[#a9cf92] no-underline">{issue.replacement}</ins>
         ) : (

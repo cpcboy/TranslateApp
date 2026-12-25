@@ -101,6 +101,7 @@ function walk(node: ReactNode, expand = false): Array<ReactElement<Props>> {
 const en = { code: "en", name: "英文", native: "English" };
 const zh = { code: "zh", name: "中文", native: "中文" };
 let known = true;
+let arrived = true;
 let translation = "译文";
 let source = "";
 let confident = true;
@@ -112,7 +113,7 @@ const paint = () => {
   do {
     rt.idx = 0;
     rt.dirty = false;
-    const languages: LanguagePair = { source: known ? en : null, source_confident: confident, target: zh };
+    const languages: LanguagePair | null = arrived ? { source: known ? en : null, source_confident: confident, target: zh } : null;
     const props = { source, languages, text: translation, busy, truncated: false, incomplete: null, error: null, autoTarget: true };
     tree = LongTextView({ ...props, onStop() {}, onRetry() {}, onBack() {} });
     for (const run of rt.effects.splice(0)) run();
@@ -147,6 +148,7 @@ beforeEach(() => {
   confident = true;
   busy = false;
   known = true;
+  arrived = true;
   translation = "译文";
   speech.problem = null;
   Object.assign(page, { heard: [], selection: null });
@@ -277,6 +279,63 @@ describe("朗读", () => {
     known = false;
     paint();
     expect(speaker("朗读原文")).toBeUndefined();
+  });
+
+  it("同一篇再译一遍，语言先清空：「朗读原文」一直在，正在读的不会断；换了一篇就等语言到了再给", async () => {
+    await open();
+    arrived = false;
+    busy = true;
+    translation = "";
+    paint();
+    expect(speaker("朗读原文")).toMatchObject({ text: source, lang: "en" });
+    source = `Another text ${round}.`;
+    paint();
+    expect(speaker("朗读原文")).toBeUndefined();
+  });
+
+  it("没把握的原文，模型说不是英文：不再当英文念，选中的也不给读，意思照查；没说之前、确认是英文的，照旧", async () => {
+    confident = false;
+    let answer: (value: StudyNotes) => void = () => {};
+    lib.fetchStudyNotes.mockReturnValue(new Promise((resolve) => (answer = resolve)));
+    await open();
+    expect(speaker("朗读原文")).toMatchObject({ lang: "en" });
+    answer(notes({ english: false, issues: [] }));
+    await refresh();
+    expect(speaker("朗读原文")).toBeUndefined();
+    await drag("source", "anniversaire");
+    expect(explainWord).toHaveBeenCalledTimes(1);
+    expect(popup()).toBeUndefined();
+    await drag("target", "译文");
+    expect(popup()).toMatchObject({ lang: "zh" });
+
+    source = `She go home ${round}.`;
+    confident = true;
+    lib.fetchStudyNotes.mockResolvedValue(notes({ english: false, disputed: true, issues: [] }));
+    await open();
+    expect(speaker("朗读原文")).toMatchObject({ lang: "en" });
+  });
+
+  it("只选中标点、表情：什么都不弹，也不查", async () => {
+    await open();
+    for (const text of ["…", "😀"]) await drag("source", text);
+    expect(popup()).toBeUndefined();
+    expect(explainWord).not.toHaveBeenCalled();
+  });
+
+  it("拖到一半语言才到：松手照样弹出来", async () => {
+    arrived = false;
+    await open();
+    await drag("source", "home"); // 先让两栏的容器就位
+    fire("mousedown", { target: {} });
+    const node = at("source", "go");
+    const range = { startContainer: node, startOffset: 0, toString: () => "go", getBoundingClientRect: () => ({ left: 1, bottom: 2 }) };
+    page.selection = { anchorNode: node, focusNode: node, anchorOffset: 0, focusOffset: 2, rangeCount: 1, getRangeAt: () => range, toString: () => "go" };
+    fire("selectionchange");
+    arrived = true;
+    paint();
+    fire("mouseup", { clientX: 1, clientY: 1, detail: 1 });
+    paint();
+    expect(popup()).toMatchObject({ text: "go", lang: "en" });
   });
 
   it("选中一个词：照旧查意思，浮层里多一颗朗读；查到以后还是同一颗，读的是选中的那几个字", async () => {

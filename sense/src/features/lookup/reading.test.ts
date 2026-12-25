@@ -303,10 +303,29 @@ describe("选中的文字用哪种语言念", () => {
     expect(spokenLang("I like 红烧肉 very much.", "en")).toBe("en");
   });
 
-  it("学习笔记里的、没认出语种的：有汉字按中文，拉丁字母按英文，别的文字不给读", () => {
+  it("日语、韩语里的汉字不当成中文，不管在哪一栏；对不上那一栏、又认不出的文字不给读", () => {
+    for (const pane of ["en", "fr", null]) {
+      expect(spokenLang("会議は明日です", pane), String(pane)).toBe("ja");
+      expect(spokenLang("東京タワー", pane), String(pane)).toBe("ja");
+      expect(spokenLang("こんにちは", pane), String(pane)).toBe("ja");
+      expect(spokenLang("안녕하세요", pane), String(pane)).toBe("ko");
+      expect(spokenLang("Привет", pane), String(pane)).toBeNull();
+    }
+    expect(spokenLang("こんにちは", "zh")).toBe("ja");
+    expect(spokenLang("会議は明日です", "ja")).toBe("ja");
+    expect(spokenLang("Привет, iPhone", "ru")).toBe("ru");
+    expect(spokenLang("I like すし very much.", "en")).toBe("en");
+  });
+
+  it("只有标点、表情：没有字可念", () => {
+    for (const text of ["…", "😀", "—— !!!", " "]) for (const pane of ["en", "zh", null]) expect(spokenLang(text, pane), text).toBeNull();
+  });
+
+  it("学习笔记里的、没认出语种的：看以哪种文字为主，别的文字不给读", () => {
     expect(spokenLang("put off", null)).toBe("en");
     expect(spokenLang("推迟，延期", null)).toBe("zh");
-    expect(spokenLang("put off 推迟", null)).toBe("zh");
+    expect(spokenLang("want 后面接动词要加 to。", null)).toBe("zh");
+    expect(spokenLang("want open door→want to open the door语法", null)).toBe("en"); // 一整行改法
     expect(spokenLang("2026", null)).toBe("en");
     expect(spokenLang("বাংলা", null)).toBeNull();
   });
