@@ -224,8 +224,10 @@ const QUOTED = new RegExp(
 );
 /** 去掉引文以后还成对的，里面有汉字：只去掉记号，免得把开头的那个当成引文的后半边 */
 const WRAPPED = /"([^"]*?)"|'([^']*?)'|“([^“”]*?)”/gu;
-/** 合上的引号、括号。`"`、`'` 和德式的 `“` 开合同形，紧跟在字后面的才是合上的 */
-const CLOSING = /(?:\S["'“]|[”’»›」』》〉）)】\]])(?!\p{L})/u;
+/** 合上的引号、括号。`"`、`'` 和德式的 `“` 开合同形，紧跟在字、句末标点后面的才是合上的 */
+const CLOSING = /[\p{L}\p{N}.,!?…]["'“]|[”’»›」』》〉）)】\]]/u;
+/** 词里面的撇号（м’ята、l’Opéra），不是引号 */
+const APOSTROPHE = new RegExp(`(\\p{L})['’](?=(?![${CJK_SCRIPTS}])\\p{L})`, "gu");
 /** 拉丁字母、汉字、假名、谚文以外的字母，一种文字一条，最后一条是没列出的；「ー」这种几种文字共用的字不算 */
 const FOREIGN_SCRIPTS = ["Cyrillic", "Arabic", "Hebrew", "Thai", "Devanagari", "Greek"].map((name) => String.raw`\p{Script=${name}}`);
 const FOREIGN = [
@@ -235,7 +237,7 @@ const FOREIGN = [
 
 /** 第一个汉字之前、引文以外有没有外文：有，整句就是外文，不过夹着汉字（Я работаю в 北京大学） */
 function opensForeign(text: string): boolean {
-  const plain = text.replace(QUOTED, "").replace(WRAPPED, "$1$2$3");
+  const plain = text.replace(APOSTROPHE, "$1").replace(QUOTED, "").replace(WRAPPED, "$1$2$3");
   // 成对的都去掉了还有合上的，就是只选到后半边的引文：只看最后一个合上的后面。
   const rest = plain.slice(0, Math.max(0, plain.search(CJK))).split(CLOSING).pop() ?? "";
   return FOREIGN.some((script) => rest.match(script));
