@@ -71,8 +71,8 @@ export function VoiceCard() {
       )}
       {error && <p className="mt-2 text-[13px] leading-relaxed text-[#f6b09b]">{error}</p>}
       <p className="mt-2 text-[13px] leading-relaxed text-subtle">
-        Stella 和 Tide 是 DeepSeek 合成的真人声音，用你填的 DeepSeek Key，按字数从余额里扣：一条例句约一两分钱，长文更多。
-        没填 DeepSeek Key、当前服务不是 DeepSeek，或者遇到它不会念的语言（法语、德语、西班牙语等），会用系统语音。
+        Stella 和 Tide 是 DeepSeek 合成的声音，接近真人，用你填的 DeepSeek Key，按字数从余额里扣：一条例句约一两分钱，长文更多。
+        没填 DeepSeek Key、当前服务不是 DeepSeek，或者遇到它不会念的语言（法语、德语、西班牙语等）、会念错的内容（带数字的越南语、泰语、阿拉伯语等），会用系统语音。
       </p>
     </div>
   );

@@ -133,10 +133,12 @@ describe("朗读的接线", () => {
     expect(flat(speakButtonSource)).toContain("toggle(id, text, lang, explain);");
   });
 
-  it("读着的时候冒出来的说明，不把正文往下推、不挪动「停止」：阅读视图钉在底部，设置里另起一行", () => {
+  it("读着的时候冒出来的说明，不把正文往下推、不挪动「停止」：词卡和阅读视图钉在底部，设置里另起一行", () => {
     expect(longTextView).toMatch(/caption="朗读" disabled=\{!text \|\| busy\} speakId=\{speakId\}/);
     expect(longTextView).toMatch(/footer=\{ text && \(notices \|\| speakProblem\) \?/);
-    expect(flat(speakButtonSource)).toContain("{!speakId && <SpeakProblem id={id} />}");
+    expect(speakButtonSource).not.toContain("<SpeakProblem");
+    // 词卡：在滚动区外面、页脚上面
+    expect(lookupView).toMatch(/<\/div> \{\/\*[^*]*\*\/\} \{!longSource && speechProblem && \( <p role="alert" className="shrink-0 [^>]*> \{speechProblem\} <\/p> \)\} \{meta && \( <footer/);
     expect(flat(voiceCard)).toMatch(/speakId=\{speakId\} explain \/> <\/div>/);
   });
 

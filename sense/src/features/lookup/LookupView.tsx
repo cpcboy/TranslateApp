@@ -4,6 +4,7 @@ import { AUTO, useTarget } from "../../lib/languages";
 import { buildPreview } from "../../lib/schema";
 import { routeInput, useLookup } from "../../lib/store";
 import type { WordEntry } from "../../lib/schema";
+import { useSpeech } from "../../lib/speech";
 import { previewForDisplay, translatedFrom, untranslatedNotice } from "../../lib/translated";
 import { cn } from "../../lib/cn";
 import { ErrorState } from "./ErrorState";
@@ -108,6 +109,7 @@ export function LookupView({ onOpenSettings }: { onOpenSettings: () => void }) {
   const retry = (value: string) => submitInput(value, { ...inputActions, clearInput: () => {} });
 
   const busy = status === "loading" || status === "streaming";
+  const speechProblem = useSpeech((state) => state.problem?.message);
 
   return (
     <div className="flex h-full min-h-0 flex-col gap-2.5">
@@ -204,6 +206,14 @@ export function LookupView({ onOpenSettings }: { onOpenSettings: () => void }) {
           <Empty onPick={(word) => { setText(word); void submit(word); }} />
         )}
       </div>
+
+      {/* 词卡朗读的说明放在滚动区外面：读着的时候冒出来，不能把义项往下推。
+          阅读视图有自己的位置；它和设置页的说明不会留到这里：按钮消失时会清掉自己的（SpeakButton 的 stop(id)） */}
+      {!longSource && speechProblem && (
+        <p role="alert" className="shrink-0 px-1 text-[13px] leading-relaxed text-[#f0b45e]">
+          {speechProblem}
+        </p>
+      )}
 
       {meta && (
         <footer className="mt-1 flex shrink-0 items-center justify-between border-t border-line pt-3 font-mono text-[13.5px] text-subtle">

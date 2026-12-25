@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { SAMPLE_RATE } from "./pcmPlayer";
 
-type Args = { id: number; text: string; lang: string };
+type Args = { id: number; text: string; lang: string; misread: string | null };
 type Call = Args & {
   audio: (seconds: number) => void;
   done: (engine?: "lifelike" | "system", reason?: string | null) => void;
@@ -114,6 +114,8 @@ describe("真人声音", () => {
 
     calls[0].audio(1);
     expect(state().loading).toBe(false);
+    const flashes: boolean[] = [];
+    useSpeech.subscribe(({ loading }) => void flashes.push(loading));
     calls[0].audio(1);
     calls[0].done();
     const { sources, options } = FakeContext.last;
@@ -125,7 +127,39 @@ describe("真人声音", () => {
     expect(state().speaking).toBe("a"); // 收完了不等于放完了
     await vi.advanceTimersByTimeAsync(1_000);
     expect(state()).toMatchObject({ speaking: null, problem: null });
+    expect(flashes).not.toContain(true); // 正常读完的，按钮不会在最后闪一下
     expect(FakeContext.last.running).toBe(false);
+    expect(synth.spoken).toHaveLength(0);
+  });
+
+  it("收到的放完了、后面的还没来：按钮重新闪起来，来了就停；一直不来就换系统语音，不让人干等", async () => {
+    await toggle("a", "hello");
+    calls[0].audio(1);
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(state().loading).toBe(false);
+    await vi.advanceTimersByTimeAsync(600);
+    expect(state()).toMatchObject({ speaking: "a", loading: true });
+    calls[0].audio(1);
+    expect(state().loading).toBe(false);
+
+    await vi.advanceTimersByTimeAsync(4_500);
+    expect([synth.spoken.length, backend.stopped.length]).toEqual([0, 0]);
+    await vi.advanceTimersByTimeAsync(1_500);
+    expect(backend.stopped).toEqual([calls[0].id]);
+    expect(synth.spoken[0].text).toBe("hello");
+    expect(state()).toMatchObject({ loading: false, problem: { message: "声音传到一半断了，换成系统语音从头重读" } });
+    calls[0].audio(1);
+    expect(FakeContext.last.sources).toHaveLength(2);
+  });
+
+  it("第一声还没到：前端不催，由 Rust 计时；停掉以后也不会再闪起来", async () => {
+    await toggle("a", "hello");
+    await vi.advanceTimersByTimeAsync(7_900);
+    expect(synth.spoken).toHaveLength(0);
+    calls[0].audio(1);
+    state().stop();
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(state()).toMatchObject({ speaking: null, loading: false, problem: null });
     expect(synth.spoken).toHaveLength(0);
   });
 
@@ -204,6 +238,39 @@ describe("长文中间的一段没取到", () => {
     expect(synth.spoken).toHaveLength(0);
   });
 
+  it("再试的那次没有回音：前面的放完几秒后就换，不等满 8 秒", async () => {
+    await startLong();
+    calls[1].fail("DeepSeek 的朗读服务正忙");
+    await vi.advanceTimersByTimeAsync(7_500); // 还剩 7 秒：1 秒后再试，接着放完
+    expect(state().loading).toBe(true);
+    expect(synth.spoken).toHaveLength(0);
+    await vi.advanceTimersByTimeAsync(4_500);
+    expect(calls).toHaveLength(3);
+    expect(synth.spoken[0].text.startsWith(calls[1].text)).toBe(true);
+    expect(state().problem?.message).toBe("DeepSeek 的朗读服务没有及时响应，后面用的是系统语音");
+  });
+
+  it("断在一段中间：说清楚这一段要重读，只重读这一段", async () => {
+    await startLong();
+    calls[1].audio(5);
+    calls[1].fail("声音传到一半断了");
+    await vi.advanceTimersByTimeAsync(13_000);
+    expect(calls).toHaveLength(2); // 已经出过声，不再试
+    expect(synth.spoken[0].text.startsWith(calls[1].text)).toBe(true);
+    expect(synth.spoken[0].text).not.toContain("sentence number 0 of");
+    expect(state().problem?.message).toBe("声音传到一半断了，换成系统语音，从这一段开头重读");
+  });
+
+  it("读到一半在设置里换成系统语音：前面的放完，接着读后面的，不从头来", async () => {
+    await startLong();
+    calls[1].done("system");
+    await flush();
+    expect(synth.spoken).toHaveLength(0);
+    await vi.advanceTimersByTimeAsync(8_000);
+    expect(synth.spoken[0].text.startsWith(calls[1].text)).toBe(true);
+    expect(state().problem).toBeNull();
+  });
+
   it("一直失败：前面的放完，剩下的交给系统语音，一句不漏也不从头来", async () => {
     await startLong();
     for (const at of [1, 2, 3]) {
@@ -255,12 +322,24 @@ describe("真人声音用不了时", () => {
     expect(state().problem).toBeNull();
   });
 
-  it("多半会念错的（只有汉字的日语）：不请求，直接用系统语音", async () => {
-    synth.voices = [{ lang: "ja-JP" }];
-    await toggle("a", "返品", "ja");
-    expect(calls).toHaveLength(0);
-    expect(synth.spoken[0]).toMatchObject({ text: "返品", lang: "ja" });
+  it("会念错的：整段看过再说原因，由 Rust 决定要不要提（没选 DeepSeek 的声音就不提）", async () => {
+    synth.voices = [{ lang: "vi-VN" }];
+    const text = `${"Hôm nay trời rất đẹp. ".repeat(40)}Giao trong 3 ngày.`;
+    await toggle("a", text, "vi");
+    expect(calls[0].text).not.toContain("3");
+    expect(calls[0].misread).toBe("DeepSeek 会把这种语言里的数字念成英文");
+    calls[0].fail(calls[0].misread ?? "");
+    await flush();
+    expect(calls).toHaveLength(1);
+    expect(synth.spoken[0]).toMatchObject({ text, lang: "vi" });
+    expect(state().problem?.message).toBe("DeepSeek 会把这种语言里的数字念成英文，这次用的是系统语音");
+
+    await toggle("b", text, "vi");
+    calls[1].done("system");
+    await vi.advanceTimersByTimeAsync(100);
     expect(state().problem).toBeNull();
+    await toggle("c", "She replied.");
+    expect(calls[2].misread).toBeNull();
   });
 
   it("DeepSeek 不会念、或选了系统语音：直接用系统语音，不提示出错", async () => {
@@ -304,7 +383,7 @@ describe("真人声音用不了时", () => {
     expect(synth.spoken).toHaveLength(0); // 收到的还在放，不能叠着念
     await vi.advanceTimersByTimeAsync(2_000);
     expect(synth.spoken[0].text).toBe("hello");
-    expect(state().problem?.message).toBe("声音传到一半断了，这次用的是系统语音");
+    expect(state().problem?.message).toBe("声音传到一半断了，换成系统语音从头重读");
   });
 
   it("声音收到了却放不出来：几秒后说明，按钮不会一直停在「正在读」", async () => {
@@ -325,6 +404,6 @@ describe("真人声音用不了时", () => {
     await toggle("a", "hello");
     expect(calls).toHaveLength(0);
     expect(synth.spoken).toHaveLength(1);
-    expect(state().problem?.message).toBe("no device，这次用的是系统语音");
+    expect(state().problem?.message).toBe("打不开声音设备，这次用的是系统语音");
   });
 });

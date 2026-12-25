@@ -13,7 +13,7 @@ vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn() }));
 
 import { api } from "./ipc";
 
-const args = { id: 7, text: "hi", lang: "en" };
+const args = { id: 7, text: "hi", lang: "en", misread: null };
 beforeEach(() => vi.useFakeTimers());
 
 describe("朗读的声音收齐了才算完", () => {

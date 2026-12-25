@@ -6,8 +6,8 @@ import { useSpeech } from "../../lib/speech";
  * 朗读按钮：点一下读，正在读时再点一下停。
  * `label` 说清楚读的是什么（给读屏和悬停提示）；`caption` 是写在图标后面的字，不给就只有图标。
  *
- * 没读成的说明默认写在按钮后面。旁边挤不下的地方（工具栏、设置里的一行）给一个 `speakId`，
- * 自己用 [`SpeakProblem`] 摆到别处：说明是读着的时候冒出来的，不能把正文往下推、把「停止」从鼠标底下挪走。
+ * 没读成的说明不写在按钮旁边：它是读着的时候冒出来的，会把正文往下推、把「停止」从鼠标底下挪走。
+ * 词卡的写在 `LookupView` 底部；阅读视图和设置给一个 `speakId`，自己用 [`SpeakProblem`] 摆。
  */
 export function SpeakButton({
   text,
@@ -42,32 +42,29 @@ export function SpeakButton({
 
   const title = active ? "停止朗读" : label;
   return (
-    <>
-      <button
-        type="button"
-        aria-label={title}
-        aria-pressed={active}
-        aria-busy={loading}
-        title={title}
-        disabled={disabled}
-        onClick={(event) => {
-          event.stopPropagation(); // 例句整块点一下是展开义项，点喇叭只朗读
-          toggle(id, text, lang, explain);
-        }}
-        className={cn(
-          "inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md border px-1.5 py-1 text-[12.5px] disabled:opacity-50",
-          active
-            ? "border-[rgba(255,107,74,0.5)] text-acc"
-            : "border-line text-muted hover:border-line-strong hover:text-paper",
-          loading && "animate-pulse", // 声音还没到：闪着，说明点上了
-          className,
-        )}
-      >
-        <SpeakerIcon active={active} />
-        {caption && <span>{active ? "停止" : caption}</span>}
-      </button>
-      {!speakId && <SpeakProblem id={id} />}
-    </>
+    <button
+      type="button"
+      aria-label={title}
+      aria-pressed={active}
+      aria-busy={loading}
+      title={title}
+      disabled={disabled}
+      onClick={(event) => {
+        event.stopPropagation(); // 例句整块点一下是展开义项，点喇叭只朗读
+        toggle(id, text, lang, explain);
+      }}
+      className={cn(
+        "inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md border px-1.5 py-1 text-[12.5px] disabled:opacity-50",
+        active
+          ? "border-[rgba(255,107,74,0.5)] text-acc"
+          : "border-line text-muted hover:border-line-strong hover:text-paper",
+        loading && "animate-pulse", // 声音还没到：闪着，说明点上了
+        className,
+      )}
+    >
+      <SpeakerIcon active={active} />
+      {caption && <span>{active ? "停止" : caption}</span>}
+    </button>
   );
 }
 

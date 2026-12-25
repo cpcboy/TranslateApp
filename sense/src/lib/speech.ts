@@ -1,14 +1,14 @@
 import { create } from "zustand";
 import { api } from "./ipc";
 import { PcmPlayer, PlaybackStalled, sleep } from "./pcmPlayer";
-import { splitForSpeech, textForDeepSeek } from "./speechText";
+import { misreadByDeepSeek, splitForSpeech, textForDeepSeek } from "./speechText";
 
 /**
- * 朗读答案。有两种声音，用哪种由 Rust 定（`commands/speech.rs`）：
+ * 朗读答案。有两种声音。能不能用 DeepSeek 由 Rust 定（`commands/speech.rs`），这段它会不会念错由 `speechText.ts` 看：
  *
- * - **DeepSeek 的真人声音**（默认）：当前服务是 DeepSeek、它又会念这种语言时用。要联网，按字数收费。
+ * - **DeepSeek 的声音**（默认）：当前服务是 DeepSeek、它又会念这种语言时用。要联网，按字数收费。
  * - **系统语音**（WebView 的 `speechSynthesis`）：在本机合成，不花钱，但机器味重。
- *   在设置里选了它、换了别的服务、DeepSeek 不会念或多半念错的，都用它；DeepSeek 出错时也用它顶上，并写明原因。
+ *   在设置里选了它、换了别的服务、DeepSeek 不会念的，都用它；DeepSeek 会念错、或者出错时也用它顶上，并写明原因。
  *   （第一次读某种语言时，macOS 可能自己去苹果那边下载一个声音文件。）
  *
  * 同一时刻只读一段：点另一个按钮就换过去，再点一次正在读的就停。
@@ -48,7 +48,7 @@ export function hasVoiceFor(tag: string, voices: ReadonlyArray<{ lang: string }>
 type SpeechState = {
   /** 正在读的那颗按钮的编号；没在读为 null */
   speaking: string | null;
-  /** 正在等第一声 */
+  /** 正在等声音：第一声还没到，或者收到的放完了、后面的还没来 */
   loading: boolean;
   /** 没读成、或换成了系统语音的原因，写在那颗按钮旁边 */
   problem: { id: string; message: string } | null;
@@ -69,8 +69,8 @@ type Turn = {
   afterSystem: boolean;
   /** 没用上 DeepSeek 的声音的原因 */
   failure: string | null;
-  /** 前面已经读过一部分，系统语音接着读后面的 */
-  resumed: boolean;
+  /** 换成系统语音时要多说的：前面已经读过一部分，或者要把听过的重读一遍 */
+  handover: "这次用的是系统语音" | "后面用的是系统语音" | "换成系统语音从头重读" | "换成系统语音，从这一段开头重读";
   explain: boolean;
 };
 
@@ -93,6 +93,9 @@ const AHEAD_SECONDS = 8;
 const TAIL_MS = 300;
 /** 长文中间的一段没取到时，隔这么久再试；最多再试两次，而且只在前面的声音还没放完时试 */
 const RETRY_MS = [1_000, 2_000];
+/** 手上的声音放完了，后面的还没来：静了这么久就让按钮重新闪起来，再静这么久就当断了 */
+const DRY_MS = 300;
+const GIVE_UP_MS = 4_000;
 
 const systemVoice = () => globalThis.speechSynthesis as SpeechSynthesis | undefined;
 /** 单测和浏览器预览里没有 Rust，只有系统语音 */
@@ -130,7 +133,7 @@ export const useSpeech = create<SpeechState>((set, get) => {
     }
 
     // 换了声音要说一声，读完了也留着：一个词一秒就读完，跟着消失就看不见了
-    const note = turn.failure ? `${turn.failure}，${turn.resumed ? "后面" : "这次"}用的是系统语音` : null;
+    const note = turn.failure ? `${turn.failure}，${turn.handover}` : null;
     const utterance = new SpeechSynthesisUtterance(content);
     // 只给语言、不指定声音，由系统挑：自己从列表里选，容易选到 Bad News、Zarvox 这类搞怪声音
     utterance.lang = tag;
@@ -150,27 +153,53 @@ export const useSpeech = create<SpeechState>((set, get) => {
     }, SWITCH_GAP_MS);
   };
 
-  /** 取一段来放。长文中间的一段（`retry`）没取到、又一声都没出时，趁前面的声音还没放完再试 */
-  const playPiece = async (turn: Turn, text: string, lang: string, retry: boolean) => {
+  /** 取一段来放。长文中间的一段（`later`）没取到、又一声都没出时，趁前面的声音还没放完再试 */
+  const playPiece = async (turn: Turn, piece: { text: string; lang: string; misread: string | null }, later: boolean) => {
     for (let tries = 0; ; tries += 1) {
       const request = (lastRequest += 1);
       turn.request = request;
       let heard = false;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      let giveUp: (reason: string) => void = () => {};
+      const silence = new Promise<never>((_, reject) => {
+        giveUp = reject;
+      });
+      /** 放完了、这一条还没回来：别让人对着「停止」听不见声音 */
+      const watch = () => {
+        clearTimeout(timer);
+        timer = setTimeout(() => {
+          if (current !== turn) return;
+          if (player.left() > 0) {
+            watch();
+            return;
+          }
+          set({ loading: true });
+          timer = setTimeout(() => {
+            api.stopSpeech(request).catch(() => {});
+            giveUp(heard ? "声音传到一半断了" : "DeepSeek 的朗读服务没有及时响应");
+          }, GIVE_UP_MS);
+        }, player.left() * 1_000 + DRY_MS);
+      };
+      if (later) watch(); // 第一段的第一声由 Rust 计时
       try {
-        return await api.speakText({ id: request, text, lang }, (pcm) => {
+        const spoken = api.speakText({ id: request, ...piece }, (pcm) => {
           // 停掉、换掉、已经报错的那一条，迟到的声音不能混进来
           if (current !== turn || turn.request !== request) return;
           heard = true;
           player.push(pcm);
+          watch();
           if (get().loading) set({ loading: false });
         });
+        return await Promise.race([spoken, silence]);
       } catch (err) {
         const wait = RETRY_MS[tries];
-        if (!retry || heard || wait === undefined || player.left() * 1_000 <= wait) throw err;
+        if (heard && current === turn) turn.handover = later ? "换成系统语音，从这一段开头重读" : "换成系统语音从头重读";
+        if (!later || heard || wait === undefined || player.left() * 1_000 <= wait) throw err;
         turn.request = null;
         await sleep(wait);
         if (current !== turn) throw err;
       } finally {
+        clearTimeout(timer);
         if (turn.request === request) turn.request = null;
       }
     }
@@ -179,22 +208,26 @@ export const useSpeech = create<SpeechState>((set, get) => {
   const readLifelike = async (turn: Turn, content: string, langCode: string) => {
     let pieces: string[] = [];
     let index = 0;
+    /** 系统语音要读的：从没读完的那一段起 */
+    const rest = () => (index > 0 ? pieces.slice(index).join(" ") : content);
     try {
-      player.open(); // 到这里还在点击的当下，没有等过任何东西
-      const text = textForDeepSeek(content, langCode);
-      if (text === null) {
-        readWithSystem(turn, content, langCode);
-        return;
+      try {
+        player.open(); // 到这里还在点击的当下，没有等过任何东西
+      } catch {
+        throw "打不开声音设备";
       }
-      pieces = splitForSpeech(text);
+      const misread = misreadByDeepSeek(content, langCode);
+      pieces = splitForSpeech(textForDeepSeek(content, langCode));
       for (; index < pieces.length; index += 1) {
         if (index > 0) await player.waitUntilLeft(AHEAD_SECONDS);
         if (current !== turn) return;
-        const { engine, reason } = await playPiece(turn, pieces[index], langCode, index > 0);
+        if (index > 0) turn.handover = "后面用的是系统语音";
+        const { engine, reason } = await playPiece(turn, { text: pieces[index], lang: langCode, misread }, index > 0);
         if (current !== turn) return;
         if (engine === "system") {
           if (turn.explain) turn.failure = reason;
-          readWithSystem(turn, content, langCode);
+          await player.waitUntilLeft(0); // 读到一半在设置里换了声音：前面的先放完
+          if (current === turn) readWithSystem(turn, rest(), langCode);
           return;
         }
       }
@@ -214,8 +247,7 @@ export const useSpeech = create<SpeechState>((set, get) => {
         await sleep(TAIL_MS);
         if (current !== turn) return;
       }
-      turn.resumed = index > 0;
-      readWithSystem(turn, index > 0 ? pieces.slice(index).join(" ") : content, langCode);
+      readWithSystem(turn, rest(), langCode);
     }
   };
 
@@ -239,7 +271,7 @@ export const useSpeech = create<SpeechState>((set, get) => {
         utterance: null,
         afterSystem: Boolean(previous?.utterance),
         failure: null,
-        resumed: false,
+        handover: "这次用的是系统语音",
         explain,
       };
       current = turn;

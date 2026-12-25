@@ -235,10 +235,11 @@ export const api = {
   /**
    * 读一段：声音一片片交给 `onAudio`，全部到齐才返回。
    * `engine` 是 `system` 表示 DeepSeek 读不了这段（没选它、没填 Key、它不会这种语言），请用系统语音。
+   * `misread`：DeepSeek 念不好这段的原因。轮到它念时不请求，直接用这句话报错；没选它的声音时不用提。
    * `id` 只增不减，`stopSpeech(id)` 停掉这一条以及更早的。
    */
   speakText: async (
-    args: { id: number; text: string; lang: string },
+    args: { id: number; text: string; lang: string; misread: string | null },
     onAudio: (pcm: ArrayBuffer) => void,
   ): Promise<SpokenBy> => {
     let received = 0;

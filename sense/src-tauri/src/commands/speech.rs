@@ -6,8 +6,10 @@
 //! 接口：`POST {主机}/v1/tools/tts`，见 <https://api-docs.deepseek.com/guides/tts>。按字数计费
 //! （2026-12-24：每 10,000 字符 0.45 美元，限时五折；一个汉字算 2 个字符），所以读过的声音留在内存里，再点不重复花钱。
 
+use std::collections::hash_map::RandomState;
 use std::collections::VecDeque;
 use std::future::{poll_fn, Future};
+use std::hash::BuildHasher;
 use std::pin::Pin;
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
@@ -39,6 +41,8 @@ const MAX_BILLED: usize = 10_000;
 const FIRST_AUDIO_TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 8 });
 /// 已经开始出声后，多久没有新数据算断了。
 const IDLE_TIMEOUT: Duration = Duration::from_secs(10);
+/// 请求结束、或被用户停掉时，已经这么久没有收到任何东西：这条连接可能已经死了。
+const QUIET_IS_SUSPECT: Duration = Duration::from_millis(if cfg!(test) { 500 } else { 2_000 });
 /// 整条请求的上限。
 const TOTAL_TIMEOUT: Duration = Duration::from_secs(90);
 
@@ -46,7 +50,7 @@ const TOTAL_TIMEOUT: Duration = Duration::from_secs(90);
 const SAMPLE_RATE: &str = "24000";
 /// 攒够 0.2 秒再推一次：接口一片最小只有几十字节，逐片推太碎。必须是偶数（一个采样两个字节）。
 const FLUSH_BYTES: usize = 9_600;
-/// 内存里最多留多少声音：约 36 分钟，一整篇长文放得下。放不下的话，按顺序重听时每一段都刚好被挤掉，全部重新花钱。
+/// 内存里最多留多少声音：约 36 分钟，中文约一万字以内。
 const CACHE_BYTES: usize = 100 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -187,7 +191,10 @@ async fn stopped(id: u64) {
 
 // ───────────────────────── 读过的声音 ─────────────────────────
 
-/// 最近读过的声音，先进先出，只留完整的。
+/// 最近读过的声音，只留完整的。
+///
+/// 放不下时，从**较早的一半里随便挑一段**丢掉，不是每次都丢最早的：按顺序重听时，最早的那段正是马上要用的，
+/// 丢了它，下一段又挤掉再下一段，全部重新花钱。只在较早的一半里挑，刚听完的那篇马上重听就不用再花钱。
 #[derive(Default)]
 struct AudioCache {
     entries: VecDeque<(String, Arc<Vec<u8>>)>,
@@ -203,12 +210,15 @@ impl AudioCache {
         if audio.len() > limit || self.get(&key).is_some() {
             return;
         }
+        while self.bytes + audio.len() > limit {
+            let older_half = self.entries.len().div_ceil(2) as u64;
+            // 标准库里现成的随机数：每个 RandomState 的种子都不一样
+            let Some(at) = RandomState::new().hash_one(0).checked_rem(older_half) else { break };
+            let Some((_, dropped)) = self.entries.remove(at as usize) else { break };
+            self.bytes -= dropped.len();
+        }
         self.bytes += audio.len();
         self.entries.push_back((key, Arc::new(audio)));
-        while self.bytes > limit {
-            let Some((_, oldest)) = self.entries.pop_front() else { break };
-            self.bytes -= oldest.len();
-        }
     }
 }
 
@@ -242,6 +252,21 @@ struct Clip {
     whole: bool,
 }
 
+/// 盯着一条请求多久没收到东西了。请求结束、或者被停掉（整个 future 丢弃）时，安静得太久就记一笔：
+/// 连接可能已经死了。不记的话，下一次查词会撞上同一条连接，干等十几秒。
+struct Quiet<'a> {
+    pool: Option<&'a str>,
+    since: Instant,
+}
+
+impl Drop for Quiet<'_> {
+    fn drop(&mut self) {
+        if let Some(base_url) = self.pool.filter(|_| self.since.elapsed() >= QUIET_IS_SUSPECT) {
+            openai_compat::mark_pool_suspect(base_url);
+        }
+    }
+}
+
 /// 请求一段声音：每攒够一点就交给 `on_audio`（总是偶数个字节），全部收完返回整段。
 /// `pool`：用的是云端共用连接池时，它的 Base URL——连接是死是活要记回去，休眠唤醒后的检查靠它。
 async fn fetch(
@@ -253,23 +278,8 @@ async fn fetch(
     text: &str,
     on_audio: &mut (dyn FnMut(&[u8]) + Send),
 ) -> Result<Clip, SpeechError> {
-    let result = fetch_clip(client, pool, url, key, voice, text, on_audio).await;
-    if let (Some(base_url), Err(SpeechError::Timeout)) = (pool, &result) {
-        openai_compat::mark_pool_suspect(base_url);
-    }
-    result
-}
-
-async fn fetch_clip(
-    client: &reqwest::Client,
-    pool: Option<&str>,
-    url: &str,
-    key: Option<&str>,
-    voice: &str,
-    text: &str,
-    on_audio: &mut (dyn FnMut(&[u8]) + Send),
-) -> Result<Clip, SpeechError> {
-    let deadline = Instant::now() + FIRST_AUDIO_TIMEOUT;
+    let mut quiet = Quiet { pool, since: Instant::now() };
+    let deadline = quiet.since + FIRST_AUDIO_TIMEOUT;
     let mut request = client
         .post(url)
         .timeout(TOTAL_TIMEOUT)
@@ -284,6 +294,7 @@ async fn fetch_clip(
     if let Some(base_url) = pool {
         openai_compat::mark_pool_healthy(base_url);
     }
+    quiet.since = Instant::now();
 
     let status = response.status();
     if !status.is_success() {
@@ -311,7 +322,9 @@ async fn fetch_clip(
             timeout(IDLE_TIMEOUT, next).await.map_err(|_| SpeechError::Interrupted)?
         };
         // 接口的约定：中途合成失败就直接断开，所以没有正常收尾的一律算断了
-        match next.transpose().map_err(|_| SpeechError::Interrupted)? {
+        let next = next.transpose().map_err(|_| SpeechError::Interrupted)?;
+        quiet.since = Instant::now();
+        match next {
             Some(frame) => {
                 if let Ok(data) = frame.into_data() {
                     audio.extend_from_slice(&data);
@@ -350,9 +363,16 @@ async fn unless_stopped<T>(id: u64, work: impl Future<Output = T>) -> Option<T> 
 
 /// 选中的声音：`stella` / `tide` / `system`。
 /// 配置读不出来就报错，不猜：猜成默认的，选了系统语音的人会被悄悄换成要花钱、要上网的那个。
+/// 界面上只说一句短的：原始报错是半句英文，还带着文件路径，点一次喇叭就冒一次。
 #[tauri::command]
 pub fn speech_voice(app: AppHandle) -> Result<&'static str, String> {
-    settings::read_value(&app).map(|doc| voice_in(&doc))
+    match settings::read_value(&app) {
+        Ok(doc) => Ok(voice_in(&doc)),
+        Err(err) => {
+            eprintln!("[sense] 读不出朗读声音的设置：{err}");
+            Err("设置文件坏了".into())
+        }
+    }
 }
 
 #[tauri::command]
@@ -365,12 +385,14 @@ pub fn set_speech_voice(app: AppHandle, voice: String) -> Result<&'static str, S
 }
 
 /// 读一段文字。声音从 `on_audio` 一片片推过去；返回 `System` 时什么都没推，请前端用系统语音读。
+/// `misread`：前端看出来 DeepSeek 念不好这段的原因（规则在 `speechText.ts`）。本来就轮不到 DeepSeek 念时不用提它。
 #[tauri::command]
 pub async fn speak_text(
     app: AppHandle,
     id: u64,
     text: String,
     lang: String,
+    misread: Option<String>,
     on_audio: Channel<InvokeResponseBody>,
 ) -> Result<SpeakResult, String> {
     let voice = speech_voice(app.clone())?;
@@ -379,6 +401,9 @@ pub async fn speak_text(
         Access::DeepSeek { url, key } => (url, key),
         Access::System(reason) => return Ok(use_system(reason)),
     };
+    if let Some(reason) = misread {
+        return Err(reason);
+    }
     if billed(&text) > MAX_BILLED {
         return Err("这一段太长了".into());
     }
@@ -509,14 +534,14 @@ mod tests {
     }
 
     #[test]
-    fn cache_drops_the_oldest_and_never_exceeds_its_limit() {
+    fn cache_never_exceeds_its_limit_and_drops_from_the_older_half() {
         let mut cache = AudioCache::default();
         cache.put("a".into(), vec![1; 4], 10);
         cache.put("b".into(), vec![2; 4], 10);
         cache.put("a".into(), vec![9; 4], 10);
         assert_eq!((cache.bytes, cache.entries.len()), (8, 2), "同一段不重复存");
         cache.put("c".into(), vec![3; 4], 10);
-        assert!(cache.get("a").is_none(), "最早的先走");
+        assert!(cache.get("a").is_none(), "一共两段，较早的一半只有它");
         assert_eq!(cache.get("c").as_deref(), Some(&vec![3; 4]));
         assert_eq!(cache.bytes, 8);
         cache.put("big".into(), vec![0; 11], 10);
@@ -714,6 +739,14 @@ mod tests {
         assert!(started.elapsed() <= FIRST_AUDIO_TIMEOUT * 2, "{:?}", started.elapsed());
     }
 
+    /// 出过声、然后一直没有新数据的请求。
+    async fn fetch_silent(pool: &str) -> Result<Clip, SpeechError> {
+        let mut reply = format!("HTTP/1.1 {PCM}\r\nTransfer-Encoding: chunked\r\n\r\n2710\r\n").into_bytes();
+        reply.extend([0; 10_000]);
+        reply.extend(b"\r\n");
+        fetch_with(reqwest::Client::builder().no_proxy(), Some(pool), &serve_raw(reply, Duration::from_secs(3))).await.0
+    }
+
     #[tokio::test]
     async fn speech_reports_whether_the_shared_connection_is_alive() {
         // 不记的话，朗读续着的那条连接休眠后死了也没人知道，下一次查词会撞上去干等
@@ -731,16 +764,53 @@ mod tests {
         let (url, _server) = serve(PCM, vec![vec![0; 100]], true);
         fetch_with(plain(), Some(BASE), &url).await.0.expect("收完了");
         assert!(uses_pool(), "有回应就是活的，记回来");
+
+        // 用户按了「停止」：请求丢掉时安静了多久，决定下一次还用不用这条连接
+        let stop_after = |millis| timeout(Duration::from_millis(millis), fetch_silent(BASE));
+        assert!(stop_after(200).await.is_err());
+        assert!(uses_pool(), "刚点就停，说明不了什么");
+        let (url, _server) = serve(PCM, vec![vec![0; 2_000]; 300], true); // 一直有数据来，至少 1.5 秒
+        assert!(timeout(Duration::from_millis(1_000), fetch_with(plain(), Some(BASE), &url)).await.is_err());
+        assert!(uses_pool(), "数据一直在来的时候停掉，连接是好的");
+        assert!(stop_after(1_100).await.is_err());
+        assert!(!uses_pool(), "已经出过声、然后一直没有新数据，这时停掉：下一次要新建连接");
+        openai_compat::mark_pool_healthy(BASE);
         assert!(!openai_compat::client_after_sleep_check("http://127.0.0.1:1/v1").1, "本机的不归这张表管");
     }
 
+    /// 按顺序读一篇：存着的不花钱，没存的要请求。返回请求了几段。一段 500 计费字符，约 2.4 MB。
+    fn read_through(cache: &mut AudioCache, name: &str, pieces: usize) -> usize {
+        let missing = |n: &usize| {
+            let key = format!("{name}{n}");
+            let miss = cache.get(&key).is_none();
+            if miss {
+                cache.put(key, vec![0; 2_400_000], CACHE_BYTES);
+            }
+            miss
+        };
+        (0..pieces).filter(missing).count()
+    }
+
     #[test]
-    fn one_long_passage_can_be_replayed_from_memory() {
-        // 译文上限约 8192 token，中文约一万字 = 20 段；一段约 5 MB
+    fn replaying_costs_nothing_when_it_fits_and_little_when_it_does_not() {
+        // 中文约一万字 = 40 段
         let mut cache = AudioCache::default();
-        for piece in 0..20 {
-            cache.put(piece.to_string(), vec![0; 5_100_000], CACHE_BYTES);
-        }
-        assert!((0..20).all(|piece| cache.get(&piece.to_string()).is_some()), "按顺序重听，一段都不该再花钱");
+        assert_eq!(read_through(&mut cache, "长文", 40), 40);
+        assert_eq!(read_through(&mut cache, "长文", 40), 0, "放得下：按顺序重听，一段都不该再花钱");
+
+        // 放满了别的，再读一篇 5000 字的，马上重听
+        assert_eq!(read_through(&mut cache, "新的", 20), 20);
+        assert_eq!(read_through(&mut cache, "新的", 20), 0, "刚读完的不在较早的一半里，不会被自己挤掉");
+
+        // 两篇各 6000 字，读完第二篇再回头听第一篇。丢最早的话，24 段全要重来
+        let again: Vec<usize> = (0..20)
+            .map(|_| {
+                let mut cache = AudioCache::default();
+                read_through(&mut cache, "甲", 24);
+                read_through(&mut cache, "乙", 24);
+                read_through(&mut cache, "甲", 24)
+            })
+            .collect();
+        assert!(again.iter().sum::<usize>() < 20 * 14, "平均应该在 8 段左右：{again:?}");
     }
 }
