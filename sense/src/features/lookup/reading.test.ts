@@ -344,6 +344,27 @@ describe("选中的文字用哪种语言念", () => {
     expect(spokenLang("Здравствуйте 你", "ru")).toBe("ru");
   });
 
+  it("外文、引号、句末标点、汉字挨个组合：引文后面是中文的读中文，外文开头的不读", () => {
+    const phrases = ["Здравствуйте, друзья", "Сім'я і кар'єра в місті", "пам’ять і свіжа м’ята", "Как дела́? Всё хорошо́", "مرحبا، كيف حالك اليوم", "สวัสดีครับ สบายดีไหม ขอบคุณมาก", "नमस्ते दुनिया आप कैसे हो शुक्रिया मित्र", "বাংলা ভাষা খুব সুন্দর এবং সহজ লাগে"]; // 都在 15 到 25 个字母之间：比汉字多，又不到 5 倍
+    const wrong: string[] = [];
+    const check = (text: string, want: string | null) => { if (spokenLang(text, null) !== want) wrong.push(text); };
+    for (const phrase of phrases) for (const end of ["", ".", "…", "！", "؟", "।", ",", "2"]) {
+      check(`${phrase}${end} 北京大学和清华`, null);
+      for (const [open, close] of ["“”", "„“", "‘’", "«»", "‹›", "「」", "（）", "()", "[]", '""', "''"]) {
+        for (const tail of ["是什么意思呢", "（表示问候的话）", "Hello是什么意思", "vs你好哪个更好", `vs${open}Hi${close}有什么区别吗`]) {
+          check(`${open}${phrase}${end}${close}${tail}`, "zh");
+          if (!tail.includes(open)) check(`${phrase}${end}${close}${tail}`, "zh"); // 只选到后半边
+        }
+        for (const gap of [" ", ":", "："]) {
+          check(`${phrase}${end}${gap}${open}北京大学和清华${close}`, null);
+          check(`${phrase}${end}${gap}${open}北京大学和清华`, null);
+          check(`${phrase}${end}${gap}${open}мир${close} 北京大学和清华`, null);
+        }
+      }
+    }
+    expect(wrong.slice(0, 10)).toEqual([]);
+  });
+
   it("很长的一串记号也不卡", () => {
     const start = performance.now();
     for (const text of ["〇".repeat(20000) + "я", "〇 × 〇 〇\n".repeat(5000) + "OK", ...["“", "„", "”", "\"", "'", "«", "(", ")", "[", "“ ", "\" "].map((mark) => mark.repeat(50000) + "привет 你好"),
