@@ -1,33 +1,13 @@
 /**
  * 阅读视图里的几条纯逻辑，单独放出来是为了能写单测（组件本身没法在 node 下跑）。
  */
+import { findWhole } from "../../lib/corrections";
 import type { LanguagePair } from "../../lib/ipc";
 import type { StudyIssue, StudyRequest } from "../../lib/studyNotes";
 
 export type Piece = string | { text: string; issue: StudyIssue };
 
-const WORD_CHAR = /[A-Za-z0-9_]/;
-
-/**
- * 找 `fragment` 在 `text` 里第一处「整词」命中的位置，找不到返回 -1。
- *
- * 整词的意思：片段两端如果是字母数字，紧挨着它的字符就不能也是字母数字。
- * 以前是裸 indexOf，一条问题（fragment 为 go）会把 good、ago、going 都画上波浪线。
- */
-export function findWhole(text: string, fragment: string): number {
-  if (!fragment) return -1;
-  const first = fragment[0];
-  const last = fragment[fragment.length - 1];
-  let at = text.indexOf(fragment);
-  while (at >= 0) {
-    const end = at + fragment.length;
-    const leftOk = at === 0 || !(WORD_CHAR.test(text[at - 1]) && WORD_CHAR.test(first));
-    const rightOk = end === text.length || !(WORD_CHAR.test(text[end]) && WORD_CHAR.test(last));
-    if (leftOk && rightOk) return at;
-    at = text.indexOf(fragment, at + 1);
-  }
-  return -1;
-}
+export { findWhole };
 
 /**
  * 把一段文字按语法问题切成「普通文字 / 被标记的片段」。

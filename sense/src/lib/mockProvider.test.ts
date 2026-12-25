@@ -138,7 +138,7 @@ describe("mock-provider 对每种请求都回对形状的数据", () => {
       expect(repaired.map((item: { i: number }) => item.i)).toEqual([0, 1, 2]);
       // 没有元素就没有「最后一项」：照常回 []；别的请求类型不受影响
       expect(await ask(system, "[]", root)).toBe("[]");
-      expect(JSON.parse(await ask(MARKERS.study, JSON.stringify({ text: "Everything is fine here.", check: true }), root)).issues).toEqual([]);
+      expect(JSON.parse(await ask(MARKERS.study, JSON.stringify({ sentences: [{ id: 1, text: "Everything is fine here." }], check: true }), root)).corrections).toEqual([]);
     } finally {
       await new Promise<void>((resolve) => glitchy.close(() => resolve()));
     }
@@ -146,7 +146,7 @@ describe("mock-provider 对每种请求都回对形状的数据", () => {
 
   it("学习笔记：check 决定挑不挑错；不是英文只回 english:false；回的东西过得了应用自己的校验", async () => {
     const study = async (text: string, check: boolean) => {
-      const raw = await ask(studyPrompt, JSON.stringify({ text, check }));
+      const raw = await ask(studyPrompt, JSON.stringify({ sentences: [{ id: 1, text }], check, words: true }));
       const parsed = parseStudyNotes(raw, { text, check });
       if (!parsed.ok) throw new Error(parsed.reason);
       return parsed.notes;

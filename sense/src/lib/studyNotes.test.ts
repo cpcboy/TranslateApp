@@ -3,6 +3,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 const ipc = vi.hoisted(() => ({ studyNotes: vi.fn() }));
 vi.mock("./ipc", () => ({ api: ipc }));
 
+import { applyEdits, createAdvice, findWhole, read } from "./corrections";
 import { combine, fetchStudyNotes, issuesWhole, parseStudyNotes, wordsWhole, type StudyNotes } from "./studyNotes";
 
 const TEXT = "He go to school yesterday and discuss about the plan.";
@@ -20,8 +21,14 @@ const word = (over: Record<string, unknown> = {}) => ({
   synonyms: ["talk about", "go over"],
   ...over,
 });
+/** 一句的改法；`corrected` 默认是照 `issues` 改出来的 */
+const fix = (issues: ReturnType<typeof issue>[] = [issue()], id = 1, text = TEXT, corrected?: string | null) => ({
+  id,
+  corrected: corrected === undefined ? issues.reduce((now, item) => now.replace(item.fragment, item.replacement), text) : corrected,
+  issues,
+});
 const reply = (over: Record<string, unknown> = {}) =>
-  JSON.stringify({ english: true, issues: [issue()], vocab: [word()], ...over });
+  JSON.stringify({ english: true, corrections: [fix()], vocab: [word()], ...over });
 const parse = (raw: string, text = TEXT, check = true): StudyNotes => {
   const parsed = parseStudyNotes(raw, { text, check });
   if (!parsed.ok) throw new Error(parsed.reason);
@@ -45,60 +52,75 @@ describe("学习笔记的校验", () => {
   });
 
   it("不是 JSON、缺字段：不合格，交给重试", () => {
-    for (const raw of ["抱歉", "", "[]", '{"english":true}', '{"issues":[]}', '{"vocab":[]}']) {
+    for (const raw of ["抱歉", "", "[]", '{"english":true}', '{"corrections":[]}', '{"vocab":[]}', '{"english":true,"issues":[],"vocab":[]}']) {
       expect(parseStudyNotes(raw, { text: TEXT, check: true }).ok, raw).toBe(false);
     }
+    // 没要词汇的，缺了那一项也算合格
+    expect(parseStudyNotes('{"english":true,"corrections":[]}', { text: TEXT, check: true }, true, false).ok).toBe(true);
   });
 
-  it("一条坏的不连累别的：略过它并记数", () => {
+  const THREE = "He go home. She like tea. They was late.";
+  const one = (id: number, fragment: string, replacement: string, corrected?: string | null) =>
+    fix([issue({ fragment, replacement })], id, ["He go home.", "She like tea.", "They was late."][id - 1], corrected);
+
+  it("一句坏的不连累别的：略过它并记数", () => {
     const notes = parse(
-      reply({ issues: [issue(), issue({ fragment: "She goed" }), issue({ explanation: "" })], vocab: [word(), { term: "plan" }] }),
+      reply({
+        corrections: [one(1, "He go", "He goes"), one(2, "nowhere", "x", null), { id: 9, corrected: "x", issues: [] }, { id: 3, corrected: "They were late.", issues: [] }],
+        vocab: [word(), { term: "plan" }],
+      }),
+      THREE,
     );
-    expect(notes.issues).toHaveLength(1);
+    expect(notes.issues.map((item) => item.fragment)).toEqual(["He go"]);
     expect(notes.vocab).toHaveLength(1);
-    expect(notes.dropped).toBe(3);
-    expect(notes.droppedIssues).toBe(2); // 剩下那条是词汇：不影响「有没有错」
+    expect(notes.dropped).toBe(4);
+    expect(notes.droppedIssues).toBe(3); // 剩下那条是词汇：不影响「有没有错」
+  });
+
+  it("按编号对上原文，不看写的先后；同一句报重了只算一次", () => {
+    const notes = parse(reply({ corrections: [one(3, "They was", "They were"), one(1, "He go", "He goes"), one(1, "He go", "He went")] }), THREE);
+    expect(notes.issues.map((item) => item.replacement)).toEqual(["He goes", "They were"]);
+    expect(notes.dropped).toBe(0);
   });
 
   it("原文是弯引号、中间换行，模型抄成普通写法：认得出来，片段换回原文的写法（波浪线要逐字对得上）", () => {
     const text = "She don\u2019t\nlikes apples.";
-    const notes = parse(reply({ issues: [issue({ fragment: "don't likes", replacement: "doesn't like" })] }), text);
+    const notes = parse(reply({ corrections: [fix([issue({ fragment: "don't likes", replacement: "doesn't like" })], 1, "She don't likes apples.")] }), text);
     expect(notes.issues[0].fragment).toBe("don\u2019t\nlikes");
     expect(notes.dropped).toBe(0);
   });
 
-  it("改了等于没改、重复的：不展示，也不算略过", () => {
-    const notes = parse(reply({ issues: [issue({ replacement: "He go" }), issue(), issue()] }));
-    expect(notes.issues).toHaveLength(1);
+  it("改了等于没改的：不展示，也不算略过", () => {
+    const notes = parse(reply({ corrections: [fix([issue({ replacement: "He go" })])] }));
+    expect(notes.issues).toEqual([]);
     expect(notes.dropped).toBe(0);
   });
 
-  it("同样的写法报了几次：只列一条、写明次数。留几条的话，波浪线会标到后面对的那句上", () => {
-    const text = "Yesterday I go to the bank.\n\nEvery day I go to the gym.";
-    const again = issue({ fragment: "I go", replacement: "I went" });
-    const notes = parse(reply({ issues: [again, again] }), text);
-    expect(notes.issues).toEqual([{ ...again, times: 2 }]);
-    expect(notes.dropped).toBe(0);
+  it("前面有同样的字、又是对的：带上左右的词，波浪线标在错的那处", () => {
+    const text = "Every day I go to the gym.\n\nYesterday I go to the bank.";
+    const notes = parse(reply({ corrections: [fix([issue({ fragment: "I go", replacement: "I went" })], 2, "Yesterday I go to the bank.")] }), text);
+    expect(notes.issues[0]).toMatchObject({ fragment: "Yesterday I go", replacement: "Yesterday I went" });
+  });
+
+  it("一模一样的错句出现了两次：只列一条、写明次数", () => {
+    const text = "He go home. He go home.";
+    const notes = parse(reply({ corrections: [fix([issue()], 1, "He go home."), fix([issue()], 2, "He go home.")] }), text);
+    expect(notes.issues).toEqual([{ ...issue(), times: 2 }]);
     expect(parse(reply()).issues[0]).not.toHaveProperty("times");
   });
 
-  it("模型列满 20 条：后面可能还有，哪怕其中有略过的、改了等于没改的、报重的；不满 20 条就不标", () => {
-    const words = Array.from({ length: 27 }, (_, index) => `wrong${index}x`);
-    const text = words.join(" ");
-    const many = words.map((fragment) => issue({ fragment }));
-    const twenty = (last: object) => parse(reply({ issues: [...many.slice(0, 19), last] }), text);
-    expect(parse(reply({ issues: many }), text).issues).toHaveLength(20);
-    expect(parse(reply({ issues: many }), text).capped).toBe(true);
-    for (const last of [many[19], issue({ fragment: "nowhere" }), issue({ fragment: "wrong20x", replacement: "wrong20x" }), many[0]]) {
-      expect(twenty(last).capped).toBe(true);
-    }
-    expect(parse(reply({ issues: many.slice(0, 19) }), text).capped).toBe(false);
-    // 不挑错的请求，模型多嘴给了 20 条也不算
-    expect(parse(reply({ issues: many }), text, false).capped).toBe(false);
+  it("模型列满 20 句：后面可能还有，哪怕其中有略过的；不满 20 句就不标", () => {
+    const text = Array.from({ length: 27 }, (_, index) => `He go to place ${index}.`).join(" ");
+    const many = Array.from({ length: 27 }, (_, index) => fix([issue()], index + 1, `He go to place ${index}.`));
+    expect(parse(reply({ corrections: many.slice(0, 20) }), text).capped).toBe(true);
+    expect(parse(reply({ corrections: [...many.slice(0, 19), fix([issue()], 99)] }), text).capped).toBe(true);
+    expect(parse(reply({ corrections: many.slice(0, 19) }), text).capped).toBe(false);
+    // 不挑错的请求，模型多嘴给了 20 句也不算
+    expect(parse(reply({ corrections: many }), text, false).capped).toBe(false);
   });
 
   describe("模型说正常写完了，JSON 却要修才读得出来", () => {
-    const full = { english: true, issues: [issue()], vocab: [word(), word({ term: "plan", synonyms: ["proposal", "scheme"] })] };
+    const full = { english: true, corrections: [fix()], vocab: [word(), word({ term: "plan", synonyms: ["proposal", "scheme"] })] };
     const finished = (raw: string) => {
       const parsed = parseStudyNotes(raw, { text: TEXT, check: true }, true);
       if (!parsed.ok) throw new Error(parsed.reason);
@@ -115,9 +137,9 @@ describe("学习笔记的校验", () => {
     });
 
     it("短句没有值得记的词、又漏了最后一个括号：找出来的错还在，不用再问", () => {
-      const notes = finished('{"english":true,"issues":[' + JSON.stringify(issue()) + '],"vocab":[]');
+      const notes = finished('{"english":true,"corrections":[' + JSON.stringify(fix()) + '],"vocab":[]');
       expect(notes).toMatchObject({ issues: [issue()], vocab: [], truncated: false });
-      expect(finished('{"english":true,"vocab":[],"issues":[' + JSON.stringify(issue()) + "]")).toMatchObject({ issues: [issue()] });
+      expect(finished('{"english":true,"vocab":[],"corrections":[' + JSON.stringify(fix()) + "]")).toMatchObject({ issues: [issue()] });
     });
 
     it("漏的不只是括号：标上没写完，不当成全的；缺了整个字段也有多少给多少", () => {
@@ -127,7 +149,7 @@ describe("学习笔记的校验", () => {
         expect(notes.truncated, raw.slice(cut - 12, cut)).toBe(true);
         expect(notes.issues).toHaveLength(1);
       }
-      expect(finished('{"english":true,"issues":[' + JSON.stringify(issue()) + "]")).toMatchObject({ truncated: true, issues: [issue()] });
+      expect(finished('{"english":true,"corrections":[' + JSON.stringify(fix()) + "]")).toMatchObject({ truncated: true, issues: [issue()] });
     });
 
     it("没写完的回复不套用：断在哪都标没写完", () => {
@@ -144,7 +166,7 @@ describe("学习笔记的校验", () => {
   });
 
   it("整段该删：replacement 是空字符串，保留", () => {
-    const notes = parse(reply({ issues: [issue({ fragment: "about", replacement: "" })] }));
+    const notes = parse(reply({ corrections: [fix([issue({ fragment: "about", replacement: "" })], 1, TEXT, TEXT.replace(" about", ""))] }));
     expect(notes.issues[0].replacement).toBe("");
   });
 
@@ -170,11 +192,11 @@ describe("学习笔记的校验", () => {
   });
 
   it("没写完：用已经完整的那几条，标上没写完；一条完整的都没有才算不合格", () => {
-    const cut = `{"english":true,"issues":[${JSON.stringify(issue())},{"fragment":"discuss ab`;
+    const cut = `{"english":true,"corrections":[${JSON.stringify(fix())},{"id":2,"corrected":"discuss ab`;
     const notes = parse(cut);
     expect(notes.issues).toHaveLength(1);
     expect(notes.truncated).toBe(true);
-    expect(parseStudyNotes('{"english":true,"issues":[{"fragm', { text: TEXT, check: true }).ok).toBe(false);
+    expect(parseStudyNotes('{"english":true,"corrections":[{"i', { text: TEXT, check: true }).ok).toBe(false);
   });
 });
 
@@ -183,32 +205,45 @@ describe("取学习笔记：重试与降级", () => {
   /** Rust 回来的样子；默认是正常写完 */
   const sent = (text: string, over: object = {}) => ({ text, finish_reason: "stop", done: true, ...over });
 
-  it("一次合格：只发一次，温度 0.3", async () => {
-    ipc.studyNotes.mockResolvedValue(sent(reply()));
-    await fetchStudyNotes(request);
-    expect(ipc.studyNotes.mock.calls).toEqual([[TEXT, true, 0.3]]);
+  /** 改好的再查一遍，没话说 */
+  const fine = sent('{"english":true,"corrections":[],"vocab":[]}');
+  const GOOD = "He went to school yesterday and discuss about the plan.";
+
+  it("一次合格：温度 0；改好的那段自己再查一遍，不再要词汇", async () => {
+    ipc.studyNotes.mockResolvedValueOnce(sent(reply())).mockResolvedValue(fine);
+    expect((await fetchStudyNotes(request)).issues).toEqual([issue()]);
+    expect(ipc.studyNotes.mock.calls).toEqual([[[TEXT], true, true, 0], [[GOOD], true, false, 0]]);
   });
 
-  it("不合格：温度降到 0.2 重试一次；还不合格就报错，不假装没有错误", async () => {
-    ipc.studyNotes.mockResolvedValueOnce(sent("抱歉")).mockResolvedValueOnce(sent(reply()));
+  it("没有错的、不挑错的：没有改法要查，只发一次；按了重试的头一次用 0.3，换个眼光看", async () => {
+    ipc.studyNotes.mockResolvedValue(sent(reply({ corrections: [] })));
+    await fetchStudyNotes(request);
+    await fetchStudyNotes({ text: TEXT, check: false });
+    await fetchStudyNotes(request, undefined, { pressed: true });
+    expect(ipc.studyNotes.mock.calls.map((call) => call.slice(1))).toEqual([[true, true, 0], [false, true, 0], [true, true, 0.3]]);
+  });
+
+  it("不合格：用温度 0.2 重试一次；还不合格就报错，不假装没有错误", async () => {
+    ipc.studyNotes.mockResolvedValueOnce(sent("抱歉")).mockResolvedValueOnce(sent(reply())).mockResolvedValue(fine);
     expect((await fetchStudyNotes(request)).issues).toHaveLength(1);
-    expect(ipc.studyNotes.mock.calls.map((call) => call[2])).toEqual([0.3, 0.2]);
+    expect(ipc.studyNotes.mock.calls.map((call) => call[3])).toEqual([0, 0.2, 0]);
 
     ipc.studyNotes.mockReset().mockResolvedValue(sent("抱歉"));
     await expect(fetchStudyNotes(request)).rejects.toThrow("不符合格式");
     expect(ipc.studyNotes).toHaveBeenCalledTimes(2);
   });
 
-  const lost = reply({ issues: [issue({ fragment: "She goed" })] });
+  const missed = [fix([issue({ fragment: "She goed" })], 1, TEXT, null)];
+  const lost = reply({ corrections: missed });
 
   it("说有错、却一条都对不上原文：再问一次；第二次找出错来就用第二次", async () => {
-    ipc.studyNotes.mockResolvedValueOnce(sent(lost)).mockResolvedValueOnce(sent(reply()));
+    ipc.studyNotes.mockResolvedValueOnce(sent(lost)).mockResolvedValueOnce(sent(reply())).mockResolvedValue(fine);
     expect((await fetchStudyNotes(request)).issues).toHaveLength(1);
   });
 
   it("第二次没找出错、说不是英文、不合格、断网：都留着第一次的，词汇还在，也不会变成「没有错误」", async () => {
     const seconds = [
-      () => Promise.resolve(sent(reply({ issues: [], vocab: [] }))),
+      () => Promise.resolve(sent(reply({ corrections: [], vocab: [] }))),
       () => Promise.resolve(sent('{"english":false}')),
       () => Promise.resolve(sent("抱歉")),
       () => Promise.reject("断网"),
@@ -223,7 +258,7 @@ describe("取学习笔记：重试与降级", () => {
   });
 
   it("只是一个重点词格式不对：不为它再花一次请求，挑不挑错都一样", async () => {
-    const bad = reply({ issues: [], vocab: [word(), { term: "plan", pos: "n" }] });
+    const bad = reply({ corrections: [], vocab: [word(), { term: "plan", pos: "n" }] });
     for (const check of [true, false]) {
       ipc.studyNotes.mockReset().mockResolvedValue(sent(bad));
       expect(await fetchStudyNotes({ text: TEXT, check })).toMatchObject({ dropped: 1, droppedIssues: 0 });
@@ -232,22 +267,22 @@ describe("取学习笔记：重试与降级", () => {
   });
 
   it("两次各取所长：错误用找得出错的那次，词汇哪次有用哪次", async () => {
-    const noWords = reply({ issues: [issue({ fragment: "She goed" })], vocab: [] });
-    const clean = reply({ issues: [], vocab: [word(), word({ term: "plan" })] });
+    const noWords = reply({ corrections: missed, vocab: [] });
+    const clean = reply({ corrections: [], vocab: [word(), word({ term: "plan" })] });
     ipc.studyNotes.mockResolvedValueOnce(sent(noWords)).mockResolvedValueOnce(sent(clean));
     const merged = await fetchStudyNotes(request);
     expect(merged.vocab.map((item) => item.term)).toEqual(["discuss", "plan"]);
     expect(merged).toMatchObject({ issues: [], droppedIssues: 1 }); // 仍然不能说「没有错误」
 
-    ipc.studyNotes.mockReset().mockResolvedValueOnce(sent(lost)).mockResolvedValueOnce(sent(reply({ vocab: [] })));
+    ipc.studyNotes.mockReset().mockResolvedValueOnce(sent(lost)).mockResolvedValueOnce(sent(reply({ vocab: [] }))).mockResolvedValue(fine);
     expect(await fetchStudyNotes(request)).toMatchObject({ issues: [issue()], vocab: [word()], dropped: 0 });
   });
 
   it("自动重试的那次词少、断在半路：第一次给的词都留着", async () => {
-    const many = reply({ issues: [issue({ fragment: "She goed" })], vocab: ["discuss", "plan", "school"].map((term) => word({ term })) });
+    const many = reply({ corrections: missed, vocab: ["discuss", "plan", "school"].map((term) => word({ term })) });
     const stub = reply({ vocab: [word()] });
     for (const second of [sent(stub), sent(stub.slice(0, -1), { finish_reason: "length" })]) {
-      ipc.studyNotes.mockReset().mockResolvedValueOnce(sent(many)).mockResolvedValueOnce(second);
+      ipc.studyNotes.mockReset().mockResolvedValueOnce(sent(many)).mockResolvedValueOnce(second).mockResolvedValue(fine);
       const merged = await fetchStudyNotes(request);
       expect(merged.issues).toEqual([issue()]);
       expect(merged.vocab.map((item) => item.term)).toEqual(["discuss", "plan", "school"]);
@@ -304,8 +339,8 @@ describe("取学习笔记：重试与降级", () => {
   });
 
   it("combine：前一份没说过有错，就用后一份的结论", () => {
-    const cut = { ...parse(reply({ issues: [] })), truncated: true };
-    expect(combine(cut, parse(reply({ issues: [] })))).toMatchObject({ issues: [], truncated: false });
+    const cut = { ...parse(reply({ corrections: [] })), truncated: true };
+    expect(combine(cut, parse(reply({ corrections: [] })))).toMatchObject({ issues: [], truncated: false });
   });
 
   it("只要词汇、模型却说不是英文：重试一次，还这么说就报错，不悄悄收起来", async () => {
@@ -315,7 +350,7 @@ describe("取学习笔记：重试与降级", () => {
   });
 
   it("有没有写完听模型服务的：stop、或只有 [DONE] 算写完；撞上限、连接提前断了不算", async () => {
-    const slip = reply({ issues: [] }).replace(/\}\]\}$/, "]}"); // 最后一个词少一个 }
+    const slip = reply({ corrections: [] }).replace(/\}\]\}$/, "]}"); // 最后一个词少一个 }
     for (const [over, truncated] of [
       [{}, false],
       [{ finish_reason: null }, false],
@@ -337,5 +372,188 @@ describe("取学习笔记：重试与降级", () => {
     ipc.studyNotes.mockResolvedValue(sent("抱歉"));
     await fetchStudyNotes(request, () => false).catch(() => {});
     expect(ipc.studyNotes).toHaveBeenCalledTimes(1);
+  });
+
+  describe("照着改完再查，不能说改错了", () => {
+    const LAZY = "She don't know it since last week. He like tea.";
+    const KNOWN = "She hasn't known it since last week. He likes tea.";
+    const agree = (fragment: string, replacement: string, id: number, text: string, explanation = "主谓一致") => fix([issue({ fragment, replacement, explanation })], id, text);
+    const half = [agree("don't know", "doesn't know", 1, "She don't know it since last week."), agree("He like", "He likes", 2, "He like tea.")];
+    const tense = [agree("doesn't know", "hasn't known", 1, "She doesn't know it since last week.", "since 配完成时")];
+    const answer = (corrections: object[], vocab: object[] = []) => sent(JSON.stringify({ english: true, corrections, vocab }));
+    /** 照界面上列的一条条改 */
+    const follow = (text: string, notes: StudyNotes, take = notes.issues.length) =>
+      notes.issues.slice(0, take).reduce((now, item) => now.replace(item.fragment, item.replacement), text);
+
+    it("改了一半的，自己再查时发现了：并成一条，直接给最后的写法", async () => {
+      ipc.studyNotes.mockResolvedValueOnce(answer(half)).mockResolvedValueOnce(answer(tense)).mockResolvedValue(fine);
+      const notes = await fetchStudyNotes({ text: LAZY, check: true });
+      expect(notes.issues.map((item) => [item.fragment, item.replacement])).toEqual([["don't know", "hasn't known"], ["He like", "He likes"]]);
+      expect(notes.issues[0].explanation).toBe("主谓一致。since 配完成时。");
+      expect(follow(LAZY, notes)).toBe(KNOWN);
+      expect(ipc.studyNotes.mock.calls.map((call) => call[0].join(" "))).toEqual([LAZY, "She doesn't know it since last week. He likes tea.", KNOWN]);
+    });
+
+    it("头一次漏了、再查时才看见的：这次就说，不留到下一次；最多再查两遍", async () => {
+      ipc.studyNotes.mockResolvedValueOnce(answer([half[0]])).mockResolvedValue(answer([half[1]]));
+      const notes = await fetchStudyNotes({ text: LAZY, check: true });
+      expect(notes.issues.map((item) => item.fragment)).toEqual(["don't know", "He like"]);
+      expect(ipc.studyNotes).toHaveBeenCalledTimes(3);
+    });
+
+    it("再查没查成（断网、不合格、说不是英文）、用户换了一篇：已经有的照样给", async () => {
+      for (const bad of [() => Promise.reject("断网"), () => Promise.resolve(sent("抱歉")), () => Promise.resolve(sent('{"english":false}'))]) {
+        ipc.studyNotes.mockReset().mockResolvedValueOnce(answer(half)).mockImplementation(bad);
+        expect((await fetchStudyNotes({ text: LAZY, check: true })).issues).toHaveLength(2);
+        expect(ipc.studyNotes).toHaveBeenCalledTimes(2);
+      }
+      ipc.studyNotes.mockReset().mockResolvedValue(answer(half));
+      expect((await fetchStudyNotes({ text: LAZY, check: true }, () => false)).issues).toHaveLength(2);
+      expect(ipc.studyNotes).toHaveBeenCalledTimes(1);
+    });
+
+    it("模型下一次偏要挑自己给的写法：全照着改了的没有错，只改了一处的只剩没改的那处，说法不变", async () => {
+      const advice = createAdvice();
+      ipc.studyNotes.mockResolvedValueOnce(answer(half)).mockResolvedValueOnce(answer(tense)).mockResolvedValue(fine);
+      const first = await fetchStudyNotes({ text: LAZY, check: true }, undefined, { advice });
+      const picky = [agree("hasn't known", "didn't know", 1, "She hasn't known it since last week."), agree("likes tea", "likes the tea", 2, "He likes tea.")];
+      for (const pressed of [false, true]) {
+        ipc.studyNotes.mockReset().mockResolvedValue(answer(picky, [word()]));
+        const again = await fetchStudyNotes({ text: follow(LAZY, first), check: true }, undefined, { advice, pressed });
+        expect(again).toMatchObject({ issues: [], droppedIssues: 0 });
+        expect(again.vocab).toHaveLength(1);
+        expect(ipc.studyNotes).toHaveBeenCalledTimes(1);
+      }
+      ipc.studyNotes.mockReset().mockResolvedValue(answer(picky.slice(0, 1)));
+      const partly = await fetchStudyNotes({ text: follow(LAZY, first, 1), check: true }, undefined, { advice });
+      expect(partly.issues).toEqual([first.issues[1]]);
+    });
+
+    it("旁边新写的句子照样查；认得的那句不受牵连", async () => {
+      const advice = createAdvice();
+      ipc.studyNotes.mockResolvedValueOnce(answer(half)).mockResolvedValueOnce(answer(tense)).mockResolvedValue(fine);
+      await fetchStudyNotes({ text: LAZY, check: true }, undefined, { advice });
+      const more = `Hi Tom. ${KNOWN} They was late.`;
+      ipc.studyNotes
+        .mockReset()
+        .mockResolvedValueOnce(answer([agree("hasn't known", "didn't know", 2, "She hasn't known it since last week."), agree("They was", "They were", 4, "They was late.")]))
+        .mockResolvedValue(answer([agree("hasn't known", "didn't know", 2, "She hasn't known it since last week.")]));
+      const notes = await fetchStudyNotes({ text: more, check: true }, undefined, { advice });
+      expect(notes.issues.map((item) => item.fragment)).toEqual(["They was"]);
+      expect(ipc.studyNotes).toHaveBeenCalledTimes(2);
+    });
+
+    it("有一句只改了一半、旁边又有新的错：自己再查的是两处都改好的样子，跟用户改完会发来的一样", async () => {
+      const advice = createAdvice();
+      ipc.studyNotes.mockResolvedValueOnce(answer(half)).mockResolvedValueOnce(answer(tense)).mockResolvedValue(fine);
+      await fetchStudyNotes({ text: LAZY, check: true }, undefined, { advice });
+      ipc.studyNotes.mockReset().mockResolvedValueOnce(answer([agree("They was", "They were", 1, "They was late.")])).mockResolvedValue(fine);
+      const notes = await fetchStudyNotes({ text: `They was late. ${LAZY}`, check: true }, undefined, { advice });
+      expect(notes.issues.map((item) => item.fragment)).toEqual(["They was", "don't know", "He like"]);
+      expect(ipc.studyNotes.mock.calls[1][0].join(" ")).toBe(`They were late. ${KNOWN}`);
+    });
+
+    it("再查时把两句连成了一句：两句并成一处，照着改完正好是查过的那段，也记得住", async () => {
+      const advice = createAdvice();
+      const text = "Although it rained. We go out yesterday.";
+      const joined = "Although it rained, we went out yesterday.";
+      ipc.studyNotes
+        .mockResolvedValueOnce(answer([fix([issue({ fragment: "rained.", replacement: "rained," })], 1, "Although it rained."), agree("We go", "We went", 2, "We go out yesterday.")]))
+        .mockResolvedValueOnce(answer([fix([issue({ fragment: "We", replacement: "we" })], 1, "Although it rained, We went out yesterday.")]))
+        .mockResolvedValue(fine);
+      const notes = await fetchStudyNotes({ text, check: true }, undefined, { advice });
+      expect(follow(text, notes)).toBe(joined);
+      ipc.studyNotes.mockReset().mockResolvedValue(answer([agree("rained, we", "rained; we", 1, joined)]));
+      expect((await fetchStudyNotes({ text: joined, check: true }, undefined, { advice })).issues).toEqual([]);
+    });
+
+    it("再查时一处改动从前一句跨到后一句：不能悄悄丢了", async () => {
+      const text = "I really really really went home. Yes.";
+      const goal = "I went home, yes.";
+      ipc.studyNotes
+        .mockResolvedValueOnce(answer([fix([issue({ fragment: "really really really went home.", replacement: "went home," })], 1, "I really really really went home.")]))
+        .mockResolvedValueOnce(answer([fix([issue({ fragment: "went home, Yes", replacement: "went home, yes" })], 1, "I went home, Yes.")]))
+        .mockResolvedValue(fine);
+      expect(follow(text, await fetchStudyNotes({ text, check: true }))).toBe(goal);
+      expect(ipc.studyNotes.mock.lastCall?.[0]).toEqual([goal]);
+    });
+
+    it("模型见什么都要挑、还会把句子拆开连上：照着改完再发来，自己改过的句子一处也不再挑", async () => {
+      let seed = 5;
+      const random = (limit: number) => (seed = (seed * 48271) % 2147483647) % limit;
+      const pick = <T,>(items: T[]) => items[random(items.length)];
+      const tidy = (value: string) => value.replace(/\s+/g, " ").replace(/ (?=[.,]|$)/g, "").trim();
+      let nags = 2;
+      let sent = 0; // 这一轮发了几次：第三次（最后一次再查）不挑，查过的那段就是最后的样子
+      let seen = "";
+      ipc.studyNotes.mockImplementation(async (sentences: string[]) => {
+        sent += 1;
+        seen = sentences.join(" ");
+        if (nags > 1 && sent === 3) return fine;
+        return answer(
+          sentences.flatMap((text, index) => {
+            const found = pick([...text.matchAll(/[A-Za-z]+[.,]?/g)]);
+            if (!found || random(nags)) return [];
+            const [word] = found;
+            const now = /\.$/.test(word) && random(2) ? word.replace(".", ",") : pick(["alpha", "beta gamma", "delta. Then", ""]) + (/[.,]$/.exec(word)?.[0] ?? "");
+            const corrected = tidy(text.slice(0, found.index) + now + text.slice(found.index + word.length));
+            return /[a-z]/i.test(corrected) ? [{ id: index + 1, corrected, issues: [issue({ fragment: word, replacement: now })] }] : [];
+          }),
+        );
+      });
+      let checked = 0;
+      for (let round = 0; round < 400; round += 1) {
+        const words = ["he", "go", "to", "the", "school", "a", "is", "very", "and", "Tom"];
+        const text = Array.from({ length: 1 + random(3) }, () => `The ${Array.from({ length: 2 + random(5) }, () => pick(words)).join(" ")}.`).join(" ");
+        const advice = createAdvice();
+        nags = 2;
+        sent = 0;
+        const first = await fetchStudyNotes({ text, check: true }, undefined, { advice });
+        if (first.issues.length === 0 || first.issues.some((item) => item.times)) continue;
+        checked += 1;
+        const places = first.issues.map((item) => ({ item, at: findWhole(text, item.fragment) })).sort((x, y) => y.at - x.at);
+        const fixed = places.reduce((now, { item, at }) => now.slice(0, at) + item.replacement + now.slice(at + item.fragment.length), text);
+        if (sent === 3) expect(tidy(fixed), JSON.stringify([text, first.issues])).toBe(tidy(seen));
+        const before = read(text);
+        const ours = read(applyEdits(before, first.edits ?? []));
+        nags = 1;
+        const again = await fetchStudyNotes({ text: fixed, check: true }, undefined, { advice });
+        // 发回来的那段里，改过的句子（和原来哪句都不一样）一个词都不许再动
+        const now = read(fixed);
+        const old = before.sentences.map((one) => before.words.slice(one.from, one.to).join(" "));
+        const touched = now.sentences
+          .filter((one) => !old.includes(now.words.slice(one.from, one.to).join(" ")) && (again.edits ?? []).some((edit) => edit.from < one.to && one.from < edit.to))
+          .map((one) => now.words.slice(one.from, one.to).join(" "));
+        expect(ours.words.join(" ")).toBe(now.words.join(" "));
+        expect(touched, JSON.stringify([text, fixed])).toEqual([]);
+      }
+      expect(checked).toBeGreaterThan(150);
+    });
+
+    it("认得的那句只改了一半，再查时又在别处挑出错来：各列各的，不重复", async () => {
+      const advice = createAdvice();
+      ipc.studyNotes.mockResolvedValueOnce(answer(half)).mockResolvedValueOnce(answer(tense)).mockResolvedValue(fine);
+      await fetchStudyNotes({ text: LAZY, check: true }, undefined, { advice });
+      const text = `They was late. ${LAZY}`;
+      ipc.studyNotes
+        .mockReset()
+        .mockResolvedValueOnce(answer([agree("They was", "They were", 1, "They was late.")]))
+        .mockResolvedValueOnce(answer([agree("were late", "were very late", 1, "They were late.")]))
+        .mockResolvedValue(fine);
+      const notes = await fetchStudyNotes({ text, check: true }, undefined, { advice });
+      expect(notes.issues.map((item) => item.fragment)).toEqual(["They was late", "don't know", "He like"]);
+      expect(ipc.studyNotes.mock.calls[2][0].join(" ")).toBe(`They were very late. ${KNOWN}`);
+    });
+
+    it("原句再发来一次：同样的话给同样的说法；按了重试才重新看", async () => {
+      const advice = createAdvice();
+      ipc.studyNotes.mockResolvedValueOnce(answer(half)).mockResolvedValueOnce(answer(tense)).mockResolvedValue(fine);
+      const first = await fetchStudyNotes({ text: LAZY, check: true }, undefined, { advice });
+      const other = [agree("don't know", "didn't know", 1, "She don't know it since last week.")];
+      ipc.studyNotes.mockReset().mockResolvedValue(answer(other));
+      expect((await fetchStudyNotes({ text: LAZY, check: true }, undefined, { advice })).issues).toEqual(first.issues);
+      ipc.studyNotes.mockReset().mockResolvedValueOnce(answer(other)).mockResolvedValue(fine);
+      expect((await fetchStudyNotes({ text: LAZY, check: true }, undefined, { advice, pressed: true })).issues[0].replacement).toBe("didn't know");
+    });
   });
 });

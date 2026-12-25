@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { after, applyEdits, compose, editsFrom, read, sentenceText, toIssues, type Advice, type Doc, type Edit, type Issue, type Range } from "./corrections";
 import { api, type StudyReply } from "./ipc";
 import { detectLang, posSchema } from "./schema";
 import { parseFinal } from "./stream";
@@ -6,6 +7,7 @@ import { parseFinal } from "./stream";
 /**
  * 学习笔记：阅读视图译完之后，从那段英文里挑出「写错的地方」和「重点词汇 + 近义词」。
  * 提示词见 system-study.txt；Rust 只转发模型原文，校验、逐条救援、重试都在这里。
+ * 改法怎么保证前后一致（照着改完再查，不会说改错了），见 corrections.ts。
  */
 
 /** 向模型要什么。`check` 为 false：这段英文是模型译出来的，只要词汇，不挑错 */
@@ -25,6 +27,13 @@ const issueSchema = z.object({
   explanation: z.string().trim().min(1).max(300),
 });
 
+/** 一句的改法：第几句、改好的整句、改了哪几处 */
+const correctionSchema = z.object({
+  id: z.coerce.number().int().min(1),
+  corrected: z.string().trim().min(1).nullable().catch(null),
+  issues: z.array(z.unknown()).catch([]),
+});
+
 const vocabSchema = z.object({
   term: z.string().trim().min(1).max(60),
   pos: posSchema,
@@ -33,7 +42,7 @@ const vocabSchema = z.object({
 });
 
 /** `times`：同一个写法、同一个改法报了不止一次时的次数（只列一条，见 parseStudyNotes） */
-export type StudyIssue = z.infer<typeof issueSchema> & { times?: number };
+export type StudyIssue = Issue & { times?: number };
 export type StudyWord = { term: string; pos: string; meaning: string; synonyms: string[] };
 
 export type StudyNotes = {
@@ -42,6 +51,8 @@ export type StudyNotes = {
   /** 模型说不是英文、Rust 却确认是：界面要说一声没检查 */
   disputed: boolean;
   issues: StudyIssue[];
+  /** `issues` 是照它列出来的：原文里哪几个词改成什么 */
+  edits?: Edit[];
   vocab: StudyWord[];
   /** 格式不对、或者片段在原文里找不到而略过的条数，错误和重点词都算 */
   dropped: number;
@@ -56,20 +67,20 @@ export type StudyNotes = {
 export type StudyParse = { ok: true; notes: StudyNotes } | { ok: false; reason: string };
 
 export const MAX_ISSUES = 20;
+/** 提示词许它最多列几句 */
+const MAX_CORRECTIONS = 20;
 const MAX_WORDS = 8;
 const MAX_SYNONYMS = 3;
 
-/** 弯引号、不换行空格、换行：模型抄原文时常写成普通的那种。一个字符换一个字符，下标不变 */
-const plain = (text: string) =>
-  text
-    .replace(/[\u2018\u2019\u02bc]/g, "'")
-    .replace(/[\u201c\u201d]/g, '"')
-    .replace(/[\u00a0\n\r\t]/g, " ");
-
-/** 片段在原文里的真实写法（标波浪线要逐字对得上）；找不到返回 null */
-function quoteFrom(text: string, fragment: string): string | null {
-  const at = plain(text).indexOf(plain(fragment));
-  return at < 0 ? null : text.slice(at, at + fragment.length);
+/** 照 `edits` 列出错误。同一句话错了几次：波浪线只标得到第一处，所以只列一条，写明报了几次 */
+function listIssues(doc: Doc, edits: Edit[]): StudyIssue[] {
+  const issues: StudyIssue[] = [];
+  for (const issue of toIssues(doc, edits)) {
+    const seen = issues.find((item) => item.fragment === issue.fragment && item.replacement === issue.replacement);
+    if (seen) seen.times = (seen.times ?? 1) + 1;
+    else issues.push(issue);
+  }
+  return issues;
 }
 
 const EMPTY: StudyNotes = {
@@ -111,8 +122,11 @@ function closeBrackets(raw: string): unknown {
   }
 }
 
-/** `finished`：模型服务说它正常写完了。写完了、只是末尾的括号不对的，内容是全的；别的修补都算没写完 */
-export function parseStudyNotes(raw: string, request: StudyRequest, finished = false): StudyParse {
+/**
+ * `finished`：模型服务说它正常写完了。写完了、只是末尾的括号不对的，内容是全的；别的修补都算没写完。
+ * `words` 为 false：没要词汇，缺了那一项也算合格。
+ */
+export function parseStudyNotes(raw: string, request: StudyRequest, finished = false, words = true): StudyParse {
   const final = parseFinal(raw);
   const closed = finished && final?.repaired !== false ? closeBrackets(raw) : undefined;
   const parsed = closed ?? final?.value;
@@ -125,33 +139,39 @@ export function parseStudyNotes(raw: string, request: StudyRequest, finished = f
   }
 
   const repaired = final?.repaired !== false;
-  const rawIssues = Array.isArray(value.issues) ? value.issues : null;
-  const rawVocab = Array.isArray(value.vocab) ? value.vocab : null;
-  const missing = !rawIssues || !rawVocab;
+  const rawFixes = Array.isArray(value.corrections) ? value.corrections : null;
+  const rawVocab = Array.isArray(value.vocab) ? value.vocab : words ? null : [];
+  const missing = !rawFixes || !rawVocab;
   // 好好的 JSON 却缺字段，是格式不对；靠修补才读出来的，有多少要多少，标上没写完
-  if (missing && !repaired) return { ok: false, reason: "缺少 issues 或 vocab" };
+  if (missing && !repaired) return { ok: false, reason: "缺少 corrections 或 vocab" };
   const truncated = missing || (repaired && closed === undefined);
 
   let droppedIssues = 0;
   let droppedWords = 0;
 
-  const issues: StudyIssue[] = [];
+  const doc = read(request.text);
+  const edits: Edit[] = [];
+  const seen = new Set<Range>();
   // 不挑错的时候模型多嘴给了几条，直接不要，也不算「略过」
-  for (const item of request.check ? (rawIssues ?? []) : []) {
-    const parsed = issueSchema.safeParse(item);
-    const fragment = parsed.success ? quoteFrom(request.text, parsed.data.fragment) : null;
-    if (!parsed.success || fragment === null) {
+  for (const item of request.check ? (rawFixes ?? []) : []) {
+    const one = correctionSchema.safeParse(item);
+    const sentence = one.success ? doc.sentences[one.data.id - 1] : undefined;
+    if (!one.success || !sentence) {
       droppedIssues += 1;
       continue;
     }
-    const issue = { ...parsed.data, fragment };
-    if (plain(issue.replacement) === plain(fragment)) continue; // 改了等于没改：不是错误
-    // 同样的写法报了几次：分不清是几处都错，还是同一处报重了（别处可能是对的）。
-    // 留几条就会把波浪线标到后面对的那句上，所以只列一条，写明报了几次
-    const seen = issues.find((item) => item.fragment === fragment && item.replacement === issue.replacement);
-    if (seen) seen.times = (seen.times ?? 1) + 1;
-    else issues.push(issue);
+    if (seen.has(sentence)) continue; // 同一句报重了
+    seen.add(sentence);
+    const listed = one.data.issues.flatMap((each) => {
+      const issue = issueSchema.safeParse(each);
+      return issue.success ? [issue.data] : [];
+    });
+    const found = editsFrom(doc, sentence, one.data.corrected, listed);
+    if (found) edits.push(...found);
+    else droppedIssues += 1;
   }
+  edits.sort((a, b) => a.from - b.from);
+  const issues = listIssues(doc, edits);
 
   const vocab: StudyWord[] = [];
   for (const item of rawVocab ?? []) {
@@ -172,11 +192,12 @@ export function parseStudyNotes(raw: string, request: StudyRequest, finished = f
       english: true,
       disputed: false,
       issues: issues.slice(0, MAX_ISSUES),
+      edits,
       vocab: vocab.slice(0, MAX_WORDS),
       dropped: droppedIssues + droppedWords,
       droppedIssues,
-      // 看模型给了几条，不看留下几条：提示词只许它列 20 条，略过一条不等于后面就没有了
-      capped: request.check && (rawIssues?.length ?? 0) >= MAX_ISSUES,
+      // 看模型给了几句，不看留下几句：提示词只许它列 20 句，略过一句不等于后面就没有了
+      capped: request.check && ((rawFixes?.length ?? 0) >= MAX_CORRECTIONS || issues.length > MAX_ISSUES),
       truncated,
     },
   };
@@ -233,26 +254,43 @@ export function combine(first: StudyNotes, second: StudyNotes, recheck = false):
 /** `stop`，或者没给原因但收到了 [DONE]：正常写完 */
 const isFinished = (reply: StudyReply) => (reply.finish_reason ? reply.finish_reason === "stop" : reply.done);
 
+/** 改好的文字最多自己再查几遍。多数一遍就没话说了，还有话说的再来一遍 */
+const RECHECKS = 2;
+
 /**
- * 取一份学习笔记。校验不过就把温度降到 0.2 重试一次，再不行就抛错（界面明说没生成）。
- * 网络错误不重试，直接抛。`isCurrent` 为 false（用户已经换了一篇）时不再发第二次请求。
+ * 取一份学习笔记。校验不过就用温度 0.2 重试一次，再不行就抛错（界面明说没生成）。
+ * 网络错误不重试，直接抛。`isCurrent` 为 false（用户已经换了一篇）时不再发后面的请求。
+ *
+ * 头一次用温度 0：同样的句子要给同样的说法。`pressed`（用户按了「重试」）才用 0.3，要的就是换个眼光再看一遍。
+ * `advice` 是以前给过的改法；照着改了的句子不再挑，这次给的也记进去。
  */
 export async function fetchStudyNotes(
   request: StudyRequest,
   isCurrent: () => boolean = () => true,
+  { advice, pressed = false }: { advice?: Advice; pressed?: boolean } = {},
 ): Promise<StudyNotes> {
-  const ask = async (temperature: number) => {
-    const reply = await api.studyNotes(request.text, request.check, temperature);
-    return parseStudyNotes(reply.text, request, isFinished(reply));
-  };
-  const first = await ask(0.3);
+  const notes = await firstLook(request, isCurrent, pressed ? 0.3 : 0);
+  if (!request.check || !notes.english) return notes;
+  return standBy(request, notes, isCurrent, advice, pressed);
+}
+
+/** 发一次、校验一次。`words` 为 false 只查写法 */
+async function ask(request: StudyRequest, temperature: number, words = true): Promise<StudyParse> {
+  const doc = read(request.text);
+  const sentences = doc.sentences.map((sentence) => sentenceText(doc, sentence));
+  const reply = await api.studyNotes(sentences, request.check, words, temperature);
+  return parseStudyNotes(reply.text, request, isFinished(reply), words);
+}
+
+async function firstLook(request: StudyRequest, isCurrent: () => boolean, temperature: number): Promise<StudyNotes> {
+  const first = await ask(request, temperature);
   if (first.ok && !allIssuesLost(first.notes)) return first.notes;
 
   // 第一次虽然不全、但有能看的（词汇）：第二次失败时退回它，好过什么都没有
   const fallback = first.ok ? first.notes : null;
   if (!isCurrent()) return fallback ?? giveUp("已经换了一篇");
   try {
-    const second = await ask(0.2);
+    const second = await ask(request, 0.2);
     if (!second.ok) return fallback ?? giveUp(`模型的回复不符合格式（${second.reason}）`);
     if (!fallback) return second.notes;
     // 说有错的那份当后一次：不能拿一句「没有错误」把它盖掉
@@ -261,6 +299,44 @@ export async function fetchStudyNotes(
     if (fallback) return fallback;
     throw err;
   }
+}
+
+const overlaps = (a: Range, b: Range) => a.from < b.to && b.from < a.to;
+
+/**
+ * 说出口之前先站得住：
+ * - 以前给过改法的句子不再重新挑，照着改了的算改好了，没改的还是那几处；
+ * - 把改好的全文自己再查一遍，用户照着改完发来的就是它。又挑出来的并进这次的改法，不留到下一次才说。
+ *   这一遍没查成（断网、格式不对）不影响已经有的，少一道保险而已。
+ */
+async function standBy(
+  request: StudyRequest,
+  notes: StudyNotes,
+  isCurrent: () => boolean,
+  advice: Advice | undefined,
+  pressed: boolean,
+): Promise<StudyNotes> {
+  const doc = read(request.text);
+  const known = advice?.recall(doc, pressed) ?? [];
+  const outside = (ranges: Range[]) => (edit: Edit) => !ranges.some((range) => overlaps(edit, range));
+  let mine = (notes.edits ?? []).filter(outside(known));
+  const all = () => [...known.flatMap((one) => one.edits), ...mine].sort((a, b) => a.from - b.from);
+
+  for (let round = 0; round < RECHECKS && mine.length > 0 && isCurrent(); round += 1) {
+    const edits = all();
+    const moved = after(edits);
+    const settled = known.map((one) => ({ from: moved(one.from), to: moved(one.to) }));
+    const again = await ask({ text: applyEdits(doc, edits), check: true }, 0, false).catch(() => null);
+    if (!again?.ok) break;
+    const more = (again.notes.edits ?? []).filter(outside(settled));
+    if (more.length === 0) break;
+    mine = compose(doc.words, edits, more).filter(outside(known));
+  }
+
+  const edits = all();
+  advice?.remember(doc, edits, !isCurrent());
+  const issues = listIssues(doc, edits);
+  return { ...notes, edits, issues: issues.slice(0, MAX_ISSUES), capped: notes.capped || issues.length > MAX_ISSUES };
 }
 
 function giveUp(reason: string): never {

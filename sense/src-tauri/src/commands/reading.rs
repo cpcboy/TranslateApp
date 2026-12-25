@@ -74,23 +74,25 @@ pub struct StudyReply {
     pub done: bool,
 }
 
-/// 学习笔记：一段英文里写错的地方（`check` 为 true 时），加上重点词汇和近义词。
+/// 学习笔记：一段英文里写错的地方（`check` 为 true 时），加上重点词汇和近义词（`words` 为 true 时）。
+/// 文字由前端拆成句子送来，模型按编号说哪一句错了（corrections.ts 靠它对上原文）。
 ///
 /// 返回模型的原文，不在这里解释：和查词一样，校验、逐条救援、重试都是前端 zod 的活（studyNotes.ts）。
 #[tauri::command]
 pub async fn study_notes(
     app: AppHandle,
-    text: String,
+    sentences: Vec<String>,
     check: bool,
+    words: bool,
     temperature: Option<f64>,
 ) -> Result<StudyReply, String> {
-    if text.trim().is_empty() {
+    if sentences.iter().all(|sentence| sentence.trim().is_empty()) {
         return Err("还没有内容".to_string());
     }
     let outcome = ask(
         &app,
         prompts::study_system(),
-        &prompts::study_message(&text, check),
+        &prompts::study_message(&sentences, check, words),
         temperature.unwrap_or(0.3),
         openai_compat::MAX_TOKENS,
     )

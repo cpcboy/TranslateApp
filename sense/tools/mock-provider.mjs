@@ -144,13 +144,19 @@ const STUDY_WORDS = [
   { term: "reply", pos: "v", meaning: "回复；答复", synonyms: ["respond", "answer"] },
 ];
 function studyAnswer(user) {
-  const { text = "", check = false } = parseJson(user, {});
+  const { sentences = [], check = false, words = true } = parseJson(user, {});
+  const text = sentences.map((sentence) => sentence.text).join(" ");
   if (/\b(je|ich|buon)\b/i.test(text)) return JSON.stringify({ english: false });
-  const words = STUDY_WORDS.filter((word) => text.toLowerCase().includes(word.term.slice(0, 5)));
+  const corrections = sentences.flatMap(({ id, text: one }) => {
+    const issues = STUDY_ISSUES.filter((issue) => one.includes(issue.fragment)).sort((a, b) => one.indexOf(a.fragment) - one.indexOf(b.fragment));
+    const corrected = issues.reduce((now, issue) => now.replace(issue.fragment, issue.replacement), one);
+    return issues.length > 0 ? [{ id, corrected, issues }] : [];
+  });
+  const vocab = STUDY_WORDS.filter((word) => text.toLowerCase().includes(word.term.slice(0, 5)));
   return JSON.stringify({
     english: true,
-    issues: check ? STUDY_ISSUES.filter((issue) => text.includes(issue.fragment)) : [],
-    vocab: words.length > 0 ? words : STUDY_WORDS.slice(0, 2),
+    corrections: check ? corrections : [],
+    vocab: !words ? [] : vocab.length > 0 ? vocab : STUDY_WORDS.slice(0, 2),
   });
 }
 

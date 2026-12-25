@@ -224,9 +224,9 @@ export const api = {
   setTranslateTarget: (target: string) => invoke<string>("set_translate_target", { target }),
   /** 这段输入会怎么译：认出的原文语言、目标语言，以及要不要走查词卡 */
   planTranslation: (text: string) => invoke<TranslationPlan>("plan_translation", { text }),
-  /** 学习笔记（挑错 + 重点词汇）：返回模型原文，校验和重试在 studyNotes.ts */
-  studyNotes: (text: string, check: boolean, temperature: number) =>
-    invoke<StudyReply>("study_notes", { text, check, temperature }),
+  /** 学习笔记（`check` 挑错、`words` 重点词汇）：文字按句子给，返回模型原文，校验和重试在 studyNotes.ts */
+  studyNotes: (sentences: string[], check: boolean, words: boolean, temperature: number) =>
+    invoke<StudyReply>("study_notes", { sentences, check, words, temperature }),
   explainWord: (term: string, context: string) =>
     invoke<WordGloss>("explain_word", { term, context }),
   speechVoice: () => invoke<SpeechVoice>("speech_voice"),

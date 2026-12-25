@@ -387,6 +387,21 @@ describe("useStudyNotes", () => {
     expect(stopped(A).study).toEqual({ status: "error", message: "断网" });
   });
 
+  it("每次都带上同一本「给过的改法」，按没按重试也说清楚；换了模型就换一本新的", async () => {
+    translated(A);
+    calls[0].ok(notes("one"));
+    await settle();
+    translated(A).retry();
+    translated(B);
+    const extras = () => lib.fetchStudyNotes.mock.calls.map((call) => call[2] as { advice: unknown; pressed: boolean });
+    expect(extras().map((extra) => extra.pressed)).toEqual([false, true, false]);
+    expect(extras()[0].advice).toBeTruthy();
+    expect(new Set(extras().map((extra) => extra.advice)).size).toBe(1);
+    forgetStudyNotes();
+    translated(A);
+    expect(extras()[3].advice).not.toBe(extras()[0].advice);
+  });
+
   it("换了模型：旧笔记作废，重新问；旧模型还在路上的回复来了也不要", async () => {
     translated(A);
     calls[0].ok(notes("old"));

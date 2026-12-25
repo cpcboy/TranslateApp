@@ -1,5 +1,6 @@
 import { useEffect, useSyncExternalStore } from "react";
 import { useLookup } from "../../lib/store";
+import { createAdvice } from "../../lib/corrections";
 import { combine, fetchStudyNotes, issuesWhole, wordsWhole, type StudyNotes, type StudyRequest } from "../../lib/studyNotes";
 
 export type StudyState =
@@ -20,6 +21,8 @@ const keyOf = (request: StudyRequest) => `${request.check ? "check" : "vocab"}\n
 const cache = new Map<string, StudyState>();
 /** 出错的、不全的、模型说不是英文的：先留着，下次译到这段文字时重新问（不是英文、又有英文译文的不问，直接从译文里挑词） */
 const redo = new Set<string>();
+/** 给过的改法：照着改完再发来，不能说改错了。只在内存里，换了模型就重新来 */
+let advice = createAdvice();
 const listeners = new Set<() => void>();
 let version = 0;
 let era = 0;
@@ -73,6 +76,7 @@ function touch(key: string) {
 /** 换了模型：旧模型的笔记不作数。还在路上的回复也不要了（`era` 对不上就丢掉） */
 export function forgetStudyNotes(): void {
   era += 1;
+  advice = createAdvice();
   cache.clear();
   redo.clear();
   notify();
@@ -124,7 +128,7 @@ function ask(request: StudyRequest, source: string, pressed = false) {
   put(key, kept ? { status: "done", notes: kept, again: "loading" } : { status: "loading" });
   // 上次确认过是英文的还算数：刚开始重新翻译、语种还没发来时点「重试」，手上没有这一条
   const known = before?.status === "done" && before.notes.disputed;
-  void fetchStudyNotes(known ? { ...request, confirmed: true } : request, wanted).then(
+  void fetchStudyNotes(known ? { ...request, confirmed: true } : request, wanted, { advice, pressed }).then(
     (notes) => {
       if (my === era) put(key, settle(kept, notes, pressed));
     },

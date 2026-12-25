@@ -83,9 +83,15 @@ pub fn study_system() -> &'static str {
     STUDY_PROMPT.trim_end()
 }
 
-/// 学习笔记的用户消息。`check` 为 false 时只要词汇：这段英文是模型译出来的，不是用户写的，没有错可挑。
-pub fn study_message(text: &str, check: bool) -> String {
-    serde_json::json!({ "text": text, "check": check }).to_string()
+/// 学习笔记的用户消息，句子从 1 编号。`check` 为 false 时只要词汇：这段英文是模型译出来的，不是用户写的，没有错可挑；
+/// `words` 为 false 时只查写法：改好的文字再查一遍，词汇已经有了。
+pub fn study_message(sentences: &[String], check: bool, words: bool) -> String {
+    let numbered: Vec<_> = sentences
+        .iter()
+        .enumerate()
+        .map(|(index, text)| serde_json::json!({ "id": index + 1, "text": text }))
+        .collect();
+    serde_json::json!({ "sentences": numbered, "check": check, "words": words }).to_string()
 }
 
 /// 用户消息就是一个 JSON 行，用 serde_json 转义。
@@ -170,36 +176,51 @@ mod tests {
     fn study_prompt_covers_mistakes_vocabulary_and_non_english_text() {
         let system = study_system();
         assert!(system.contains(r#"只输出 {"english":false}"#), "不是英文时要能说出来，不许硬挑错");
-        assert!(system.contains("check 为 false 时，issues 一律是 []"), "模型自己的译文不挑错");
+        assert!(system.contains("check 为 false 时，corrections 一律是 []"), "模型自己的译文不挑错");
+        assert!(system.contains("words 为 false 时，vocab 一律是 []"), "改好的文字再查一遍，不用再给词汇");
         assert!(system.contains("只在 check 为 true 时判断") && system.contains("check 为 false 时跳过这一步"), "应用自己译的英文里有拼音，也不能说不是英文");
         assert!(system.contains("逐字连续"), "fragment 要能在原文里原样搜到");
         for kind in ["名词单复数", "代词", "动词形式", "缺词"] {
             assert!(system.matches(kind).count() >= 2, "{kind}：既要算错误，也要说清归到 other");
         }
-        assert!(system.contains("只能出现一次"), "前面有同样的字、又是对的，波浪线就会标到对的那句上");
+        assert!(system.contains("先写 corrected") && system.contains("不能只改一半"), "一处两个错只改一个，下一次就会说自己给的改法错了");
+        assert!(system.contains("原句就必须正好变成 corrected"), "几条改法合起来要成句");
         assert!(system.contains("误报比漏报更糟"));
         assert!(system.contains("synonyms 给 1–3 个"), "重点词汇要带近义词");
-        // 示例必须是合法 JSON，而且自己守规矩：fragment 在原文里搜得到
+        // 示例必须是合法 JSON，而且自己守规矩：照着几条改法改，正好得到整句
         let line = |prefix: &str| {
             let raw = system.lines().find_map(|line| line.strip_prefix(prefix)).expect("示例必须在");
             serde_json::from_str::<serde_json::Value>(raw).expect("示例必须是合法 JSON")
         };
         let (input, output) = (line("输入："), line("输出："));
-        let text = input["text"].as_str().expect("text");
-        for issue in output["issues"].as_array().expect("issues") {
-            assert!(text.contains(issue["fragment"].as_str().expect("fragment")), "{issue}");
+        for fix in output["corrections"].as_array().expect("corrections") {
+            let sentence = input["sentences"].as_array().expect("sentences").iter().find(|item| item["id"] == fix["id"]).expect("编号要对得上");
+            let mut text = sentence["text"].as_str().expect("text").to_string();
+            for issue in fix["issues"].as_array().expect("issues") {
+                let fragment = issue["fragment"].as_str().expect("fragment");
+                assert_eq!(text.matches(fragment).count(), 1, "{issue}");
+                text = text.replacen(fragment, issue["replacement"].as_str().expect("replacement"), 1);
+            }
+            assert_eq!(text, fix["corrected"].as_str().expect("corrected"));
         }
         assert!(output["vocab"].as_array().is_some_and(|items| !items.is_empty()));
     }
 
     #[test]
     fn study_message_escapes_the_text_and_says_whether_to_check() {
-        let value: serde_json::Value =
-            serde_json::from_str(&study_message("He said \"hi\".\nBye.", true)).expect("必须是合法 JSON");
-        assert_eq!(value["text"], "He said \"hi\".\nBye.");
-        assert_eq!(value["check"], true);
-        let value: serde_json::Value = serde_json::from_str(&study_message("ok", false)).expect("合法 JSON");
-        assert_eq!(value["check"], false);
+        let message = |sentences: &[&str], check, words| -> serde_json::Value {
+            let sentences: Vec<String> = sentences.iter().map(|text| text.to_string()).collect();
+            serde_json::from_str(&study_message(&sentences, check, words)).expect("必须是合法 JSON")
+        };
+        assert_eq!(
+            message(&["He said \"hi\".", "Bye.\n"], true, false),
+            serde_json::json!({
+                "sentences": [{ "id": 1, "text": "He said \"hi\"." }, { "id": 2, "text": "Bye.\n" }],
+                "check": true,
+                "words": false,
+            })
+        );
+        assert_eq!(message(&["ok"], false, true)["check"], false);
     }
 
     #[test]
