@@ -308,6 +308,7 @@ describe("选中的文字用哪种语言念", () => {
       expect(spokenLang("会議は明日です", pane), String(pane)).toBe("ja");
       expect(spokenLang("東京タワー", pane), String(pane)).toBe("ja");
       expect(spokenLang("こんにちは", pane), String(pane)).toBe("ja");
+      expect(spokenLang("あーーー", pane), String(pane)).toBe("ja"); // 长音符不算别的文字
       expect(spokenLang("안녕하세요", pane), String(pane)).toBe("ko");
       expect(spokenLang("Привет", pane), String(pane)).toBeNull();
     }
@@ -315,6 +316,20 @@ describe("选中的文字用哪种语言念", () => {
     expect(spokenLang("会議は明日です", "ja")).toBe("ja");
     expect(spokenLang("Привет, iPhone", "ru")).toBe("ru");
     expect(spokenLang("I like すし very much.", "en")).toBe("en");
+  });
+
+  it("俄文、阿拉伯文这些为主、夹着个把汉字的不当成中文；汉字为主、引了一句外文的仍是中文", () => {
+    for (const pane of ["en", "fr", null]) {
+      for (const text of ["Здравствуйте 你", "مرحبا بالعالم 你", "Γειά σου κόσμε 你", "Здравствуйте あ", "Здравствуйте 한",
+        "Я работаю в 北京大学", "Он учится в “北京大学”", "“Здравствуйте” 你", "“Зал” 你", "请把“Привет, как дела? Всё хорошо, спасибо большое”翻译成中文"]) {
+        expect(spokenLang(text, pane), `${pane} ${text}`).toBeNull();
+      }
+      // 引文的字母比汉字多，整句仍是中文（和 lang.rs 同一条例外）
+      for (const text of ["会议 Зал", "“Привет”是什么意思", "“Здравствуйте”是什么意思", "请把\"Доброе утро друзья\"翻译成中文", "（صباح الخير يا أصدقائي）是什么意思呢"]) {
+        expect(spokenLang(text, pane), `${pane} ${text}`).toBe("zh");
+      }
+    }
+    expect(spokenLang("Здравствуйте 你", "ru")).toBe("ru");
   });
 
   it("只有标点、表情：没有字可念", () => {

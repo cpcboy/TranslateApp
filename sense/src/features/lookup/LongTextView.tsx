@@ -184,7 +184,7 @@ export function LongTextView({
     const my = ++glossSeq.current;
     const opened = { text: term, lang, data: null, error: null, x, y };
     if (context === null || term.length > LOOKUP_MAX_CHARS) {
-      if (lang) setGloss({ ...opened, lookup: false }); // 不查词、又不能读，就没有可弹的
+      setGloss(lang ? { ...opened, lookup: false } : null); // 不查词、又不能读，就没有可弹的；开着的那个也过时了
       return;
     }
     const cacheKey = `${term}\u0000${context}`;

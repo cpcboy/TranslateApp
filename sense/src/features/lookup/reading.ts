@@ -209,6 +209,10 @@ const SCRIPT_OF: Record<string, RegExp> = {
   el: /\p{Script=Greek}/gu,
 };
 
+/** 引号、书名号、括号括起来的一段（和 lang.rs 的 outside_quotes 同一批符号、同样最多看 400 字） */
+const QUOTED =
+  /“[^”]{0,400}”|‘[^’]{0,400}’|「[^」]{0,400}」|『[^』]{0,400}』|《[^》]{0,400}》|〈[^〉]{0,400}〉|（[^）]{0,400}）|\([^)]{0,400}\)|【[^】]{0,400}】|\[[^\]]{0,400}\]|"[^"]{0,400}"/gu;
+
 /**
  * 选中的这段用哪种语言念；null 是不给读：没有字可念，或者不知道是哪种语言（和「朗读原文」同一条规矩）。
  *
@@ -225,8 +229,14 @@ export function spokenLang(text: string, pane: string | null): string | null {
   const kana = count(/[\p{Script=Hiragana}\p{Script=Katakana}]/gu);
   const hangul = count(/\p{Script=Hangul}/gu);
   const cjk = count(/\p{Script=Han}/gu) + kana + hangul;
-  // 英文句子里夹一两个汉字仍算英文（和 lang.rs 认中文同一个比法）
-  const mostlyCjk = cjk > 0 && cjk * 2 >= latin;
+  // 别的文字；「ー」这种几种文字共用的字不算
+  const others = count(/(?!\p{Script=Common})\p{L}/gu) - latin - cjk;
+  // 引号外面是一句中文（只有汉字、至少 4 个）、引文不超过它的 3 倍：“Здравствуйте”是什么意思，整句仍是中文
+  const outside = text.replace(QUOTED, "").match(/\p{L}/gu) ?? [];
+  const quoting =
+    outside.length >= 4 && outside.every((ch) => /\p{Script=Han}/u.test(ch)) && letters <= outside.length * 4;
+  // 英文、俄文句子里夹一两个汉字，仍算英文、俄文（和 lang.rs 认中文同一个比法）
+  const mostlyCjk = cjk > 0 && cjk * 2 >= latin && (cjk * 2 >= others || quoting);
   const mostlyLatin = !mostlyCjk && latin * 2 >= letters;
 
   if (pane !== null && (SCRIPT_OF[pane] ? count(SCRIPT_OF[pane]) > 0 : mostlyLatin)) return pane;

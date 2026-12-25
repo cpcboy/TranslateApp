@@ -450,6 +450,23 @@ describe("朗读", () => {
     expect(written().some((item) => String(item).includes("61 个字符"))).toBe(false);
   });
 
+  it("浮层开着，只用键盘改选了一段查不了也读不了的字：旧浮层收起来，路上的释义到了也不再冒出来", async () => {
+    known = false;
+    await open();
+    let answer: (value: object) => void = () => {};
+    explainWord.mockReturnValue(new Promise((resolve) => (answer = resolve as typeof answer)));
+    await drag("source", "বাংলা");
+    const written = () => walk(tree).flatMap((element) => element.props.children as ReactNode);
+    expect(written().includes("查询中…")).toBe(true);
+    page.selection = { ...page.selection, toString: () => "ব".repeat(61) };
+    fire("keydown", { key: "D", metaKey: true, shiftKey: true, preventDefault() {} });
+    answer({ term: "বাংলা", pos: "n.", gloss: "孟加拉语", note: "" });
+    await refresh();
+    if (rt.dirty) paint();
+    expect(written().includes("查询中…")).toBe(false);
+    expect(written().includes("孟加拉语")).toBe(false);
+  });
+
   it("学习笔记里的重点词：点哪个读哪个，用英文", async () => {
     const vocab = ["put off", "deal"].map((term) => ({ term, pos: "v", meaning: "推迟", synonyms: [] }));
     lib.fetchStudyNotes.mockResolvedValue(notes({ vocab }));
