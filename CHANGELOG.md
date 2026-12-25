@@ -4,6 +4,8 @@
 
 ## [Unreleased]
 
+## [0.1.7] - 2026-12-24
+
 ### 新增 · 2026-12-24 — 朗读换成真人声音
 
 **起因**：负责人反馈「The voices are not like human, please use lifelike human voices」。
