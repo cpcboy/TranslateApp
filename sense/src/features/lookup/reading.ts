@@ -211,14 +211,35 @@ const SCRIPT_OF: Record<string, RegExp> = {
 
 const CJK_SCRIPTS = String.raw`\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}`;
 const CJK = new RegExp(`[${CJK_SCRIPTS}]`, "u");
-/** 以合上的引号、括号结尾，后面至多跟着标点、空白。`"` 和德式的 `“` 开合同形：紧跟在字后面的才是合上的 */
-const CLOSED = /(?:\S["“]|[”’»」』》〉）)】\]])[^\p{L}"“”„‘’«»「」『』《》〈〉（）()【】[\]]*$/u;
+/**
+ * 引号、括号里没有汉字、假名、谚文的一段：引文。写明不许再遇到开头的那个记号，一长串没合上的也只扫一遍。
+ * 这几条都用 `*?`：带 u 的 `[^…]*` 在 WebKit 里往回退一格要从头数一遍，几万字会卡几十秒（Node 里看不出来）
+ */
+const QUOTED = new RegExp(
+  ["“ ”", "„ “”", "‘ ’", "« »", "‹ ›", "「 」", "『 』", "《 》", "〈 〉", "（ ）", "( )", "【 】", "[ \\]", '" "', "' '"]
+    .map((pair) => pair.split(" "))
+    .map(([open, close]) => `[${open}][^${open}${close}${CJK_SCRIPTS}]*?[${close}]`)
+    .join("|"),
+  "gu",
+);
+/** 去掉引文以后还成对的，里面有汉字：只去掉记号，免得把开头的那个当成引文的后半边 */
+const WRAPPED = /"([^"]*?)"|'([^']*?)'|“([^“”]*?)”/gu;
+/** 合上的引号、括号。`"`、`'` 和德式的 `“` 开合同形，紧跟在字后面的才是合上的 */
+const CLOSING = /(?:\S["'“]|[”’»›」』》〉）)】\]])(?!\p{L})/u;
 /** 拉丁字母、汉字、假名、谚文以外的字母，一种文字一条，最后一条是没列出的；「ー」这种几种文字共用的字不算 */
 const FOREIGN_SCRIPTS = ["Cyrillic", "Arabic", "Hebrew", "Thai", "Devanagari", "Greek"].map((name) => String.raw`\p{Script=${name}}`);
 const FOREIGN = [
   ...FOREIGN_SCRIPTS.map((script) => new RegExp(String.raw`(?=${script})\p{L}`, "gu")),
   new RegExp(String.raw`(?![\p{Script=Common}\p{Script=Latin}${CJK_SCRIPTS}${FOREIGN_SCRIPTS.join("")}])\p{L}`, "gu"),
 ];
+
+/** 第一个汉字之前、引文以外有没有外文：有，整句就是外文，不过夹着汉字（Я работаю в 北京大学） */
+function opensForeign(text: string): boolean {
+  const plain = text.replace(QUOTED, "").replace(WRAPPED, "$1$2$3");
+  // 成对的都去掉了还有合上的，就是只选到后半边的引文：只看最后一个合上的后面。
+  const rest = plain.slice(0, Math.max(0, plain.search(CJK))).split(CLOSING).pop() ?? "";
+  return FOREIGN.some((script) => rest.match(script));
+}
 
 /**
  * 选中的这段用哪种语言念；null 是不给读：没有字可念，或者不知道是哪种语言（和「朗读原文」同一条规矩）。
@@ -238,12 +259,9 @@ export function spokenLang(text: string, pane: string | null): string | null {
   const cjk = count(/\p{Script=Han}/gu) + kana + hangul;
   // 别的文字里最多的那一种有多少（和 lang.rs 一样各比各的，不加在一起）
   const foreign = Math.max(...FOREIGN.map(count));
-  // 第一个汉字之前就有外文，又不是引文：整句是外文，不过夹着汉字（Я работаю в 北京大学）
-  const head = text.slice(0, Math.max(0, text.search(CJK)));
-  const foreignFirst = FOREIGN.some((script) => head.match(script)) && !CLOSED.test(head);
   // 外文字母比汉字多（汉字 ×2，和 lang.rs 认中文同一个比法）也可能是中文句子：“Здравствуйте”是什么意思、我们去看Красная площадь。
   // 只有外文开头的、只夹一个汉字的、外文多出太多的，才不当成中文
-  const mostlyCjk = cjk > 0 && cjk * 2 >= latin && (cjk * 2 >= foreign || (!foreignFirst && cjk > 1 && foreign <= cjk * 5));
+  const mostlyCjk = cjk > 0 && cjk * 2 >= latin && (cjk * 2 >= foreign || (cjk > 1 && foreign <= cjk * 5 && !opensForeign(text)));
   const mostlyLatin = !mostlyCjk && latin * 2 >= letters;
 
   if (pane !== null && (SCRIPT_OF[pane] ? count(SCRIPT_OF[pane]) > 0 : mostlyLatin)) return pane;
