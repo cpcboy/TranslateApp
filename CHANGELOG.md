@@ -4,6 +4,8 @@
 
 ## [Unreleased]
 
+## [0.1.8] - 2026-12-25
+
 ### 新增 · 2026-12-25 — 原文、选中的词句、重点词汇都能朗读
 
 **起因**：负责人要求「make the original text and selected vocabulary or sentences readable aloud」。原来阅读视图只有译文能读。
