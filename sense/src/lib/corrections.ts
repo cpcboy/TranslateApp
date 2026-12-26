@@ -492,32 +492,26 @@ function match({ words, edits }: Entry, doc: Doc, start: number, end: number): K
   const marks = (word: string, mark: RegExp) => mark.exec(plain(word))?.[0] ?? "";
   /**
    * 没照着改的那处：句首句末的引号、标点照用户现在写的。补了句号、加了引号再发来，不能又叫人删掉。
-   * 只有改动没碰它们、去掉它们还剩个词的才照搬；改的就是句末标点的，照改的来。别的说不准，返回 null，重新查。
+   * 只有改动没碰它们、去掉它们还剩个词的才照搬；改的就是句末标点、又没牵扯引号的，照改的来。
+   * 别的说不准，返回 null，重新查。不管 `level`，看的都是整串标点：."、). 只看最后那个引号会拼错。
    */
   const dress = (old: string[], now: string[], at: number, level: number): string[] | null => {
-    if (level === 0) return now;
+    const [first, last] = [doc.words[at], doc.words[at + old.length - 1]];
+    const [opens, closes] = [level > 0 && at === start, level > 0 && at + old.length === end];
+    if (now.length === 0) return (opens && marks(first, head)) || (closes && marks(last, tail(2))) ? null : now;
     const out = [...now];
-    if (at === start) {
-      const [was, is] = [marks(old[0], head), marks(doc.words[at], head)];
-      if (was !== is && out.length === 0 && is) return null;
-      if (was !== is && out.length > 0) {
-        const rest = marks(out[0], head) === was ? out[0].slice(was.length) : "";
-        if (!rest) return null;
-        out[0] = doc.words[at].slice(0, is.length) + rest;
-      }
+    if (opens && marks(first, head) !== marks(old[0], head)) {
+      const was = marks(old[0], head);
+      if (marks(out[0], head) !== was) return null;
+      out[0] = first.slice(0, marks(first, head).length) + out[0].slice(was.length);
     }
-    if (at + old.length === end) {
-      const [last, tip] = [doc.words[end - 1], out.length - 1];
-      const [was, is] = [marks(old[old.length - 1], tail(level)), marks(last, tail(level))];
-      if (was !== is && out.length === 0 && marks(last, tail(2))) return null;
-      if (was !== is && out.length > 0) {
-        const want = marks(out[tip], tail(level));
-        const rest = out[tip].slice(0, out[tip].length - want.length);
-        if (want === was ? !rest : /["')\]]/.test(was + is + want)) return null;
-        if (want === was) out[tip] = rest + last.slice(last.length - is.length);
-      }
+    if (closes && marks(last, tail(2)) !== marks(old[old.length - 1], tail(2))) {
+      const tip = out.length - 1;
+      const [was, want, is] = [old[old.length - 1], out[tip], last].map((word) => marks(word, tail(2)));
+      if (want !== was && /["'()[\]]/.test(was + want + is)) return null;
+      if (want === was) out[tip] = out[tip].slice(0, out[tip].length - was.length) + last.slice(last.length - is.length);
     }
-    return out;
+    return out.every((word) => /[\p{L}\p{N}]/u.test(word)) || out.every((word, index) => word === now[index]) ? out : null;
   };
   const alike = (a: string[], b: string[], at: number, level: number) =>
     a.length === b.length && a.every((word, index) => strip(word, at + index, level) === strip(b[index], at + index, level));

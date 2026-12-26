@@ -352,8 +352,7 @@ describe("给过的改法记着", () => {
     it("改的就是句末的标点：没改的不会因为加了引号、少了句号就当成改了", () => {
       const ask = [edit(2, 3, "ok?")];
       for (const now of ["Are you ok", "Are you ok.", "Are you ok!"]) expect(rest("Are you ok.", ask, now), now).toEqual(["ok?"]);
-      expect(rest("Are you ok.", ask, '"Are you ok."')).toEqual(['ok?"']);
-      expect(rest("Are you ok.", ask, '"Are you ok!"')).toBeNull(); // 又换了标点又加了引号，说不准该写成什么：重新查
+      for (const now of ['"Are you ok."', '"Are you ok!"']) expect(rest("Are you ok.", ask, now), now).toBeNull(); // 又牵扯引号，说不准该写成什么：重新查
       for (const now of ['"Are you ok?"', "Are you ok?"]) expect(rest("Are you ok.", ask, now), now).toEqual([]);
     });
 
@@ -384,6 +383,36 @@ describe("给过的改法记着", () => {
       expect(rest("I like it really.", [edit(3, 4, ".")], "I like it really")).toBeNull();
       expect(rest('"Very good.', [edit(0, 1, '"')], "Very good.")).toBeNull();
       expect(rest('Hello," he said.', [edit(0, 1, '"Hello,"')], '(Hello," he said.)')).toBeNull(); // 改的就是引号，又换了括号
+    });
+
+    it("当初的、改成的、现在的引号标点挨个组合：没动过照当初说的；改动没碰就照现在的；都动了又牵扯引号的，不认", () => {
+      const opens = ["", '"', "(", '("'];
+      const closes = ["", ".", "?", "!", '"', '."', '".', ")", ").", ".)", '?"', '!")'];
+      const quoted = (...all: string[]) => /["()]/.test(all.join(""));
+      /** 该说成什么；null 是不认 */
+      const should = (was: string, want: string, is: string) => (was === is ? want : want === was ? is : quoted(was, want, is) ? null : want);
+      const every = (marks: string[], check: (was: string, want: string, is: string) => void) =>
+        marks.forEach((was) => marks.forEach((want) => marks.forEach((is) => check(was, want, is))));
+      every(closes, (was, want, is) => {
+        const now = should(was, want, is);
+        const label = JSON.stringify([was, want, is]);
+        expect(rest(`We like apple${was}`, [edit(2, 3, `apples${want}`)], `We like apple${is}`), label).toEqual(now === null ? null : [`apples${now}`]);
+        // 照着改了的，引号标点怎么动都认得
+        expect(rest(`We like apple${was}`, [edit(2, 3, `apples${want}`)], `We like apples${is}`), label).toEqual([]);
+      });
+      every(opens, (was, want, is) => {
+        const now = should(was, want, is);
+        const left = rest(`${was}Apple is good.`, [edit(0, 1, `${want}Apples`)], `${is}Apple is good.`);
+        expect(left, JSON.stringify([was, want, is])).toEqual(now === null ? null : [`${now}Apples`]);
+      });
+      // 整个词该删的：只有和当初一样、或者什么标点都不带了，才照删
+      for (const was of closes) for (const is of closes) expect(rest(`We like it too${was}`, [edit(3, 4)], `We like it too${is}`), was + is).toEqual(was === is || !is ? [""] : null);
+      for (const was of opens) for (const is of opens) expect(rest(`${was}Well, I like it.`, [edit(0, 1)], `${is}Well, I like it.`), was + is).toEqual(was === is || !is ? [""] : null);
+      // 一句就一个词，两头都算
+      for (const [was, want, is, now] of [["Go.", "Went.", '"Go!"', '"Went!"'], ["Actually.", ".", '"Actually.', null], ["(Wait", "(", "(Wait.", null]] as const) {
+        expect(rest(was, [edit(0, 1, want)], is), is).toEqual(now === null ? null : [now]);
+      }
+      expect(rest('"Actually.', [edit(0, 1)], "Actually.")).toBeNull();
     });
 
     it("随便怎么改几处、再随便动句首句末的引号标点：照剩下的改完，正好是全改好的那句，引号标点一个不丢", { timeout: 60_000 }, () => {
