@@ -32,6 +32,9 @@ export const MARKERS = {
   explain: "你是词典。根据上下文解释", // commands/reading.rs
 };
 
+/** 长文续译的 user 提示词标记（与 commands/longtext.rs 的 CONTINUE_PROMPT 对应）。 */
+export const LONG_CONTINUE_MARKER = "因为输出长度限制中断了";
+
 /**
  * 认出请求类型和翻译目标语言，只用于日志：无 Key 的端到端验证里，靠它看见「发给模型的提示词里目标语言是什么」。
  * 长文和截屏提示词把目标写成「翻译成{语言名}」，语言名就是 lang.rs 语言表里的中文名。
@@ -167,14 +170,24 @@ const chineseEntry = (word, bad) => ({
   pronunciation: { ipa: null, pinyin: "zhōng wén" },
 });
 
+/** 长文的假译文：逐行加前缀并保留空行。 */
+function mockTranslateLong(text) {
+  return String(text)
+    .split("\n")
+    .map((line) => (line.trim() ? `【译】${line}` : line))
+    .join("\n");
+}
+
 /**
  * 按请求类型算出整段要回的文本。`drop`：截屏翻译的回复里故意漏掉这些编号，测「部分没译成」的降级。
  * `unclosedLast`：截屏翻译的回复里最后一项少一个 `}`、换行接 `]`——真实模型偶尔这样写，译文本身是完整的。
  * 这里**每个**回复（补问也一样）都这样写，比真实模型狠得多：它是用来看最坏情形的。
  */
 function answerFor(body, bad, untranslated = false, drop = [], unclosedLast = false, badStudy = false) {
-  const system = body.messages?.[0]?.content ?? "";
-  const user = body.messages?.[1]?.content ?? "";
+  const messages = Array.isArray(body.messages) ? body.messages : [];
+  const system = messages[0]?.content ?? "";
+  const lastUser = [...messages].reverse().find((msg) => msg?.role === "user")?.content ?? messages[1]?.content ?? "";
+  const user = messages[1]?.content ?? "";
 
   if (system.includes(MARKERS.capture)) {
     // 截屏翻译：user 是 [{"i":编号,"t":原文}…]，按编号回 [{"i":编号,"t":译文}…]（块两头的上下文也照样回，应用会丢掉）
@@ -187,11 +200,20 @@ function answerFor(body, bad, untranslated = false, drop = [], unclosedLast = fa
     return unclosedLast && reply.endsWith("}]") ? `${reply.slice(0, -2)}\n]` : reply;
   }
   if (system.includes(MARKERS.longText)) {
-    // 长文翻译：user 就是整篇原文，保留分段，回纯文本
-    return String(user)
-      .split("\n")
-      .map((line) => (line.trim() ? `【译】${line}` : line))
-      .join("\n");
+    // 续译请求：[system, user(整块原文), assistant(已输出部分), user(CONTINUE_PROMPT)]
+    if (
+      String(lastUser).includes(LONG_CONTINUE_MARKER) &&
+      messages.length >= 4 &&
+      messages[messages.length - 3]?.role === "user" &&
+      messages[messages.length - 2]?.role === "assistant"
+    ) {
+      const full = mockTranslateLong(messages[messages.length - 3].content ?? "");
+      const already = String(messages[messages.length - 2].content ?? "");
+      if (full.startsWith(already)) return full.slice(already.length);
+      return "";
+    }
+    // 分块长文翻译携带了前文上下文时，最后一条 user 才是当前要翻译的块
+    return mockTranslateLong(lastUser);
   }
   if (system.includes(MARKERS.study)) return badStudy ? "抱歉，我不能回答。" : studyAnswer(user);
   if (system.includes(MARKERS.explain)) {
@@ -230,6 +252,7 @@ export function createMock({
   drop = [],
   unclosedLast = false,
   badStudy = false,
+  longLimit = 0,
   log: logFile = "/tmp/sense-mock-requests.log",
 } = {}) {
   const log = (line) => {
@@ -257,6 +280,7 @@ export function createMock({
     req.on("end", () => {
       // 把请求体的关键开关记下来：验证「关思考」到底有没有发出去
       let source = "";
+      let hitLength = false;
       const body = parseJson(Buffer.concat(chunks).toString("utf8"), null);
       if (body) {
         const thinking =
@@ -267,6 +291,10 @@ export function createMock({
         const { task, target } = describeRequest(body);
         log(`  > task=${task} target=${target ?? "-"}`);
         source = answerFor(body, bad, untranslated, drop, unclosedLast, badStudy);
+        if (task === "longText" && longLimit > 0 && [...source].length > longLimit) {
+          source = [...source].slice(0, longLimit).join("");
+          hitLength = true;
+        }
       } else {
         log("  > body 解析失败");
         source = answerFor({}, bad, untranslated, drop, unclosedLast);
@@ -281,6 +309,11 @@ export function createMock({
       const timer = setInterval(() => {
         if (cursor >= source.length) {
           clearInterval(timer);
+          if (hitLength) {
+            res.write(`data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: "length" }] })}\n\n`);
+          } else if (body && describeRequest(body).task === "longText") {
+            res.write(`data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: "stop" }] })}\n\n`);
+          }
           res.write("data: [DONE]\n\n");
           res.end();
           return;
@@ -338,9 +371,10 @@ if (isMain) {
   const drop = parseDrop(process.env.DROP);
   const unclosedLast = process.env.UNCLOSED_LAST === "1";
   const badStudy = process.env.BAD_STUDY === "1";
-  createMock({ delay, bad, untranslated, drop, unclosedLast, badStudy, log: process.env.LOG ?? "/tmp/sense-mock-requests.log" }).listen(port, "127.0.0.1", () => {
+  const longLimit = Number(process.env.LONG_LIMIT ?? 0);
+  createMock({ delay, bad, untranslated, drop, unclosedLast, badStudy, longLimit, log: process.env.LOG ?? "/tmp/sense-mock-requests.log" }).listen(port, "127.0.0.1", () => {
     console.log(
-      `[mock] listening on http://127.0.0.1:${port}/v1  (bad=${bad}, untranslated=${untranslated}, drop=[${drop}], unclosedLast=${unclosedLast}, delay=${delay}ms)`,
+      `[mock] listening on http://127.0.0.1:${port}/v1  (bad=${bad}, untranslated=${untranslated}, drop=[${drop}], unclosedLast=${unclosedLast}, longLimit=${longLimit}, delay=${delay}ms)`,
     );
   });
 }

@@ -109,27 +109,48 @@ impl ChatError {
 /// 截断一次就得整条重来，那才是真的慢。
 pub const MAX_TOKENS: u32 = 4096;
 
-/// 组装请求体。`stream` 恒为 true：卡片靠增量渲染。
+/// 对话消息（`build_body_messages` 使用）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChatMessage {
+    pub role: &'static str,
+    pub content: String,
+}
+
+impl ChatMessage {
+    pub fn system(content: impl Into<String>) -> Self {
+        Self { role: "system", content: content.into() }
+    }
+
+    pub fn user(content: impl Into<String>) -> Self {
+        Self { role: "user", content: content.into() }
+    }
+
+    pub fn assistant(content: impl Into<String>) -> Self {
+        Self { role: "assistant", content: content.into() }
+    }
+}
+
+/// 组装多轮对话请求体。`stream` 恒为 true：卡片与长文都靠增量渲染。
 ///
 /// `reasoning` 是「关掉思考」的 provider 专属字段，直接并进顶层：
 /// DeepSeek 的 `thinking`、DashScope 的 `enable_thinking` 都是顶层键。
-pub fn build_body(
+pub fn build_body_messages(
     model: &str,
-    system: &str,
-    user: &str,
+    messages: &[ChatMessage],
     temperature: f64,
     reasoning: Option<&Value>,
     max_tokens: u32,
 ) -> Value {
+    let serialized: Vec<Value> = messages
+        .iter()
+        .map(|msg| json!({ "role": msg.role, "content": msg.content }))
+        .collect();
     let mut body = json!({
         "model": model,
         "temperature": temperature,
         "max_tokens": max_tokens,
         "stream": true,
-        "messages": [
-            { "role": "system", "content": system },
-            { "role": "user", "content": user }
-        ]
+        "messages": serialized
     });
 
     if let (Some(extra), Some(target)) = (reasoning, body.as_object_mut()) {
@@ -141,6 +162,24 @@ pub fn build_body(
     }
 
     body
+}
+
+/// 组装单轮请求体（system + user），保留给查词、截屏、学习笔记等调用方。
+pub fn build_body(
+    model: &str,
+    system: &str,
+    user: &str,
+    temperature: f64,
+    reasoning: Option<&Value>,
+    max_tokens: u32,
+) -> Value {
+    build_body_messages(
+        model,
+        &[ChatMessage::system(system), ChatMessage::user(user)],
+        temperature,
+        reasoning,
+        max_tokens,
+    )
 }
 
 /// 只认真正的 HTTP 400。流里那种 `{"error":...}` 事件不算——
@@ -308,6 +347,7 @@ fn headers_timeout_for(base_url: &str) -> Duration {
     }
 }
 
+#[cfg(test)]
 pub async fn stream_chat(
     client: &reqwest::Client,
     provider: &Provider,
@@ -325,6 +365,7 @@ pub async fn stream_chat(
         on_delta,
         cancel,
         timeout,
+        false,
     )
     .await
 }
@@ -370,6 +411,7 @@ async fn stream_chat_with_headers_timeout(
     on_delta: &mut (dyn FnMut(&str) + Send),
     cancel: Option<CancelCheck<'_>>,
     headers_timeout: Duration,
+    allow_empty: bool,
 ) -> Result<ChatOutcome, ChatError> {
     let is_cloud = !crate::is_loopback(&provider.base_url);
     stream_chat_with_options(
@@ -381,6 +423,7 @@ async fn stream_chat_with_headers_timeout(
         cancel,
         is_cloud,
         headers_timeout,
+        allow_empty,
     )
     .await
 }
@@ -394,6 +437,7 @@ async fn stream_chat_with_options(
     cancel: Option<CancelCheck<'_>>,
     is_cloud: bool,
     headers_timeout: Duration,
+    allow_empty: bool,
 ) -> Result<ChatOutcome, ChatError> {
     let url = format!(
         "{}/chat/completions",
@@ -582,8 +626,10 @@ async fn stream_chat_with_options(
         }
     }
 
-    // 用户在第一个字之前就点了停止：这是「已停止」，不是「模型返回了空内容」
-    if text.trim().is_empty() && !cancelled {
+    // 用户在第一个字之前就点了停止：这是「已停止」，不是「模型返回了空内容」。
+    // 续译场景（allow_empty = true）需要把真实的 finish_reason 和 done 原样交给调用方判定：
+    // 只有明确的 finish_reason == "stop" 才算译完，未收到 [DONE] 的空流必须按不完整上报，绝不假装成功。
+    if !allow_empty && text.trim().is_empty() && !cancelled {
         // 一个字都没有，但服务端给了结束原因（比如 content_filter）：把原因说出来
         return Err(match finish_reason.as_deref() {
             Some(reason) if reason != "stop" => {
@@ -689,16 +735,76 @@ pub async fn stream_chat_adaptive(
     on_delta: &mut (dyn FnMut(&str) + Send),
     cancel: Option<CancelCheck<'_>>,
 ) -> Result<ChatOutcome, ChatError> {
+    stream_chat_adaptive_inner(client, provider, api_key, body, reasoning, on_delta, cancel, false)
+        .await
+}
+
+/// 同 [`stream_chat_adaptive`]，但允许返回空正文（保留真实的 `finish_reason` 与 `done`）。
+/// 给长文续译使用：区分「上一轮刚好译到最后一字，续译明确返回 stop」与「连接提前关闭 / 未确认是否译完」。
+pub async fn stream_chat_adaptive_allow_empty(
+    client: &reqwest::Client,
+    provider: &Provider,
+    api_key: Option<&str>,
+    body: &Value,
+    reasoning: Option<&Value>,
+    on_delta: &mut (dyn FnMut(&str) + Send),
+    cancel: Option<CancelCheck<'_>>,
+) -> Result<ChatOutcome, ChatError> {
+    stream_chat_adaptive_inner(client, provider, api_key, body, reasoning, on_delta, cancel, true)
+        .await
+}
+
+async fn stream_chat_adaptive_inner(
+    client: &reqwest::Client,
+    provider: &Provider,
+    api_key: Option<&str>,
+    body: &Value,
+    reasoning: Option<&Value>,
+    on_delta: &mut (dyn FnMut(&str) + Send),
+    cancel: Option<CancelCheck<'_>>,
+    allow_empty: bool,
+) -> Result<ChatOutcome, ChatError> {
+    let timeout = headers_timeout_for(&provider.base_url);
     let Some(extra) = reasoning else {
-        return stream_chat(client, provider, api_key, body, on_delta, cancel).await;
+        return stream_chat_with_headers_timeout(
+            client,
+            provider,
+            api_key,
+            body,
+            on_delta,
+            cancel,
+            timeout,
+            allow_empty,
+        )
+        .await;
     };
 
     if reasoning_rejected_before(provider) {
         let plain = without_reasoning(body, extra);
-        return stream_chat(client, provider, api_key, &plain, on_delta, cancel).await;
+        return stream_chat_with_headers_timeout(
+            client,
+            provider,
+            api_key,
+            &plain,
+            on_delta,
+            cancel,
+            timeout,
+            allow_empty,
+        )
+        .await;
     }
 
-    let first = stream_chat(client, provider, api_key, body, on_delta, cancel).await;
+    let first = stream_chat_with_headers_timeout(
+        client,
+        provider,
+        api_key,
+        body,
+        on_delta,
+        cancel,
+        timeout,
+        allow_empty,
+    )
+    .await;
     match first {
         // 用户在这一来一回的 400 期间点了停止：不重发，也不报「请求被拒绝」，按「已停止」返回（和 stream_chat 的约定一致）
         Err(err) if is_bad_request(&err) && cancel.is_some_and(|stopped| stopped()) => Ok(ChatOutcome {
@@ -714,7 +820,17 @@ pub async fn stream_chat_adaptive(
         Err(err) if is_bad_request(&err) => {
             eprintln!("[sense] provider 返回 HTTP 400，去掉关思考字段重试一次");
             let plain = without_reasoning(body, extra);
-            let retried = stream_chat(client, provider, api_key, &plain, on_delta, cancel).await;
+            let retried = stream_chat_with_headers_timeout(
+                client,
+                provider,
+                api_key,
+                &plain,
+                on_delta,
+                cancel,
+                timeout,
+                allow_empty,
+            )
+            .await;
             if retried.is_ok() && looks_like_reasoning_rejection(&err, extra) {
                 remember_reasoning_rejected(provider);
             }
@@ -815,6 +931,31 @@ mod tests {
         let body = build_body("deepseek-flash", "sys", "user", 0.3, Some(&extra), MAX_TOKENS);
         assert_eq!(body["thinking"]["type"], json!("disabled"));
         assert_eq!(body["model"], json!("deepseek-flash"), "不能把原有字段冲掉");
+    }
+
+    #[test]
+    fn build_body_messages_preserves_multi_turn_order_and_roles() {
+        let extra = json!({ "thinking": { "type": "disabled" } });
+        let body = build_body_messages(
+            "m",
+            &[
+                ChatMessage::system("sys"),
+                ChatMessage::user("p1"),
+                ChatMessage::assistant("t1"),
+                ChatMessage::user("p2"),
+            ],
+            0.3,
+            Some(&extra),
+            8192,
+        );
+        let msgs = body["messages"].as_array().expect("messages 数组");
+        assert_eq!(msgs.len(), 4);
+        assert_eq!(msgs[0], json!({ "role": "system", "content": "sys" }));
+        assert_eq!(msgs[1], json!({ "role": "user", "content": "p1" }));
+        assert_eq!(msgs[2], json!({ "role": "assistant", "content": "t1" }));
+        assert_eq!(msgs[3], json!({ "role": "user", "content": "p2" }));
+        assert_eq!(body["max_tokens"], json!(8192));
+        assert_eq!(body["thinking"]["type"], json!("disabled"));
     }
 
     #[test]
@@ -1268,6 +1409,7 @@ mod tests {
             &mut |_| {},
             None,
             Duration::from_millis(80),
+            false,
         )
         .await
         .expect_err("等响应头超时后绝不能自动重发 POST");
@@ -1283,6 +1425,7 @@ mod tests {
             &mut |_| {},
             None,
             Duration::from_millis(600),
+            false,
         )
         .await
         .expect("慢响应头在单一时限内应一次成功");
@@ -1423,6 +1566,7 @@ mod tests {
             None,
             true,
             Duration::from_millis(120),
+            false,
         )
         .await;
         assert!(matches!(result, Err(ChatError::Timeout(_))), "云端等待响应头超时应直接报错：{result:?}");
@@ -1448,6 +1592,7 @@ mod tests {
             None,
             true,
             Duration::from_secs(2),
+            false,
         )
         .await;
         assert!(matches!(result, Err(ChatError::Network(_))), "连接失败应返回 Network：{result:?}");

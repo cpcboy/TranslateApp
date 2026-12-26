@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { createMock, describeRequest, EN_SECTION, MARKERS, parseDrop, ZH_SECTION, type MockServer } from "../../tools/mock-provider.mjs";
+import { createMock, describeRequest, EN_SECTION, LONG_CONTINUE_MARKER, MARKERS, parseDrop, ZH_SECTION, type MockServer } from "../../tools/mock-provider.mjs";
 import { parseStudyNotes } from "./studyNotes";
 // 用 Vite 的 ?raw 读 Rust 源码：不引入 Node 类型依赖
 import captureRs from "../../src-tauri/src/capture.rs?raw";
@@ -19,6 +19,7 @@ describe("mock-provider 与 Rust 里的提示词保持同步", () => {
   it("每个标记都出现在对应的 Rust 源码里", () => {
     expect(captureRs).toContain(MARKERS.capture);
     expect(longtextRs).toContain(MARKERS.longText);
+    expect(longtextRs).toContain(LONG_CONTINUE_MARKER);
     expect(studyPrompt).toContain(MARKERS.study);
     expect(readingRs).toContain(MARKERS.explain);
   });
@@ -174,6 +175,52 @@ describe("mock-provider 对每种请求都回对形状的数据", () => {
     expect(out).not.toBe("[]");
     expect(out.split("\n")).toHaveLength(3);
     expect(out).toContain("【译】First paragraph.");
+  });
+
+  it("长文翻译（多轮上下文 / 续译 + LONG_LIMIT）：按最后一条 user 翻译，续译补齐剩余部分", async () => {
+    const limited = createMock({ delay: 1, longLimit: 13, log: null });
+    await new Promise<void>((resolve) => limited.listen(0, "127.0.0.1", resolve));
+    const address = limited.address();
+    const root = `http://127.0.0.1:${typeof address === "object" && address ? address.port : 0}/v1`;
+    const askMessages = async (messages: Array<{ role: string; content: string }>) => {
+      const response = await fetch(`${root}/chat/completions`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ model: "mock", stream: true, messages }),
+      });
+      let text = "";
+      let finishReason: string | null = null;
+      for (const line of (await response.text()).split("\n")) {
+        if (!line.startsWith("data: ") || line.includes("[DONE]")) continue;
+        const parsed = JSON.parse(line.slice(6));
+        text += parsed.choices?.[0]?.delta?.content ?? "";
+        if (parsed.choices?.[0]?.finish_reason) finishReason = parsed.choices[0].finish_reason;
+      }
+      return { text, finishReason };
+    };
+    try {
+      const system = `${MARKERS.longText}中文。`;
+      // 多轮上下文：只翻最后一条 user
+      const chunk2 = await askMessages([
+        { role: "system", content: system },
+        { role: "user", content: "Prev chunk" },
+        { role: "assistant", content: "【译】Prev chunk" },
+        { role: "user", content: "Next chunk!" },
+      ]);
+      expect(chunk2.text).toBe("【译】Next chunk");
+      expect(chunk2.finishReason).toBe("length");
+      // 续译：返回剩余部分
+      const cont = await askMessages([
+        { role: "system", content: system },
+        { role: "user", content: "Next chunk!" },
+        { role: "assistant", content: chunk2.text },
+        { role: "user", content: `请继续，${LONG_CONTINUE_MARKER}` },
+      ]);
+      expect(cont.text).toBe("!");
+      expect(cont.finishReason).toBe("stop");
+    } finally {
+      await new Promise<void>((resolve) => limited.close(() => resolve()));
+    }
   });
 
   it("划词解析：回带 gloss 的对象，词取自请求", async () => {

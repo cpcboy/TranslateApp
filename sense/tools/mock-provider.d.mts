@@ -6,6 +6,9 @@ export const MARKERS: {
   explain: string;
 };
 
+/** 长文续译的 user 提示词标记（与 commands/longtext.rs 的 CONTINUE_PROMPT 对应） */
+export const LONG_CONTINUE_MARKER: string;
+
 /** 认出请求类型和翻译目标语言（长文、截屏提示词里的「翻译成{语言名}」）；只用于日志 */
 export function describeRequest(body: { messages?: Array<{ content?: string }> } | null | undefined): {
   task: "capture" | "longText" | "study" | "explain" | "word";
@@ -37,5 +40,7 @@ export function createMock(options?: {
   unclosedLast?: boolean;
   /** 学习笔记的回复不是 JSON，测「没有生成」 */
   badStudy?: boolean;
+  /** 长文单次响应最多回这么多字符，超出按 finish_reason=length 截断，测自动续译 */
+  longLimit?: number;
   log?: string | null;
 }): MockServer;
