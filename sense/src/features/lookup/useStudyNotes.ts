@@ -23,6 +23,8 @@ const cache = new Map<string, StudyState>();
 const redo = new Set<string>();
 /** 给过的改法：照着改完再发来，不能说改错了。只在内存里，换了模型就重新来 */
 let advice = createAdvice();
+/** 重新看全了、回来时界面上却是别的一篇：等翻回去看到它，没再提的才算没错 */
+const unseen = new WeakSet<StudyNotes>();
 const listeners = new Set<() => void>();
 let version = 0;
 let era = 0;
@@ -142,7 +144,10 @@ function ask(request: StudyRequest, source: string, pressed = false) {
       if (my !== era) return;
       const state = settle(kept, notes, pressed);
       // 界面用的是这次列的、又列全了，才能说没再提的都没错
-      keep(request, state.notes, !wanted(), fresh && state.notes.edits === notes.edits && issuesWhole(notes) && !notes.capped);
+      const cleared = fresh && state.notes.edits === notes.edits && issuesWhole(notes) && !notes.capped;
+      const late = !wanted();
+      if (late && cleared) unseen.add(state.notes);
+      keep(request, state.notes, late, !late && cleared);
       put(key, state);
     },
     (err) => {
@@ -191,7 +196,8 @@ export function useStudyNotes(
   const state = cache.get(keyOf(shown)) ?? null;
   // 换到一段以前查过的：正在重新翻译时也已经摆出来了，不等译完
   useEffect(() => {
-    if (state?.status === "done") keep(shown, state.notes);
+    const held = cache.get(keyOf(shown));
+    if (held?.status === "done") keep(shown, held.notes, false, unseen.delete(held.notes));
   }, [keyOf(shown)]);
   return {
     // 上一次的报错说的是上一次的事，正在重新翻译时不留着；停了、断网了还是要说，不能悄悄没了

@@ -139,15 +139,17 @@ describe("学习笔记：记着的和界面上最后列的是同一份", () => {
 
   it("没看全的（断在半路、列满了 20 句、说不是英文）：没提到的不等于没有错，以前说的还算数", async () => {
     const know: Fix = [1, "don't know", "hasn't known"];
-    const more = Array.from({ length: 21 }, (_, index) => `He go home on day ${index}.`);
-    const many = more.slice(1).map((_, index): Fix => [index + 2, "He go", "He goes"]);
-    for (const reply of [{ fixes: many.slice(0, 2), cut: true }, { fixes: many }, { fixes: [], english: false }]) {
+    const more = Array.from({ length: 21 }, (_, index) => `Tom${index} go home.`);
+    const many = more.slice(1).map((_, index): Fix => [index + 2, `Tom${index} go`, `Tom${index} goes`]);
+    // 界面原来那份全不全、这次的采没采纳，都一样
+    const replies: Reply[] = [{ fixes: many.slice(0, 2), cut: true }, { fixes: many }, { fixes: [], english: false }];
+    for (const [first, reply] of [{ fixes: [] }, { fixes: many.slice(0, 1), cut: true }].flatMap((one: Reply) => replies.map((two) => [one, two]))) {
       forgetStudyNotes();
       script({ fixes: [know] });
       await submit("She don't know it since last week.");
       const text = ["She don't know it since last week.", ...more].join(" ");
-      script();
-      expect(listed(await submit(text))).toEqual([know.slice(1)]);
+      script(first);
+      expect(listed(await submit(text))).toContainEqual(know.slice(1));
       script(reply);
       await retry(text);
       script();
@@ -219,6 +221,55 @@ describe("学习笔记：记着的和界面上最后列的是同一份", () => {
     expect(listed(await submit("I like tea. I like tea. He goes home."))).toContainEqual(like.slice(1));
   });
 
+  it("按了重试、没等回来就换了一篇：别处还按老的说；翻回来看到误报没了，才算去掉", async () => {
+    const [go, are]: Fix[] = [[1, "He go", "He goes"], [2, "She are", "She is"]];
+    const text = "He go home. She are nice.";
+    for (const back of [false, true]) {
+      forgetStudyNotes();
+      script({ fixes: [go, are] });
+      await submit(text);
+      script({ fixes: [are] });
+      render(text, false).retry();
+      useLookup.setState({ longSource: "另一篇", longText: "" });
+      render("另一篇", true);
+      await settled();
+      script();
+      if (back) expect(listed(await submit(text))).toEqual([are.slice(1)]);
+      script({ fixes: [go] });
+      expect(listed(await submit("He go home. She is nice."))).toEqual(back ? [] : [go.slice(1)]);
+    }
+  });
+
+  it("翻回以前那段，那段没列出来的不等于没错：别处后来说它有错的，照说", async () => {
+    const [text, has]: [string, Fix] = ["He go home. I has a dog.", [2, "I has", "I have"]];
+    const go: Fix = [1, "He go", "He goes"];
+    const leave = async () => {
+      useLookup.setState({ longSource: "另一篇", longText: "" });
+      render("另一篇", true);
+      await settled();
+    };
+    const ways = [
+      async () => void (await submit(text)),
+      async () => void (await submit(text), await retry(text)),
+      async () => void (await submit(text), render(text, false).retry(), await leave(), await submit(text)),
+      async () => {
+        useLookup.setState({ longSource: text, longText: "译文" });
+        render(text, false);
+        await leave();
+      },
+    ];
+    for (const way of ways) {
+      forgetStudyNotes();
+      ipc.studyNotes.mockReset().mockImplementation(async (sentences: string[]) => answer(sentences, { fixes: sentences[0] === "He go home." ? [go] : [] }));
+      await way();
+      script({ fixes: [has] });
+      expect(listed(await submit("Hi. I has a dog."))).toEqual([has.slice(1)]);
+      script();
+      expect(listed(await submit(text))).toEqual([go.slice(1)]);
+      expect(listed(await submit("Oh. I has a dog."))).toEqual([has.slice(1)]);
+    }
+  });
+
   it("断网以后点重试是再问一次，不是重新看：以前给过的说法不变", async () => {
     const [know, home]: Fix[] = [[1, "don't know", "hasn't known"], [2, "He go", "He goes"]];
     script({ fixes: [know, home] });
@@ -259,6 +310,7 @@ describe("学习笔记：记着的和界面上最后列的是同一份", () => {
     };
     /** 这一轮模型动不动标点：把两句连上、把一句拆开 */
     let marks = false;
+    let splits = 0;
     ipc.studyNotes.mockReset().mockImplementation(async (sentences: string[]) => {
       if (random(9) === 0) throw new Error("断网");
       const fixes = sentences.flatMap((text, index): Fix[] => {
@@ -266,7 +318,7 @@ describe("学习笔记：记着的和界面上最后列的是同一份", () => {
         const end = parts[parts.length - 1];
         if (random(2)) return [];
         if (marks && random(2) && index + 1 < sentences.length && end.endsWith(".")) return [[index + 1, end, end.replace(".", ",")]];
-        return parts.length < 3 ? [] : [[index + 1, pick(parts.slice(1, -1)), pick(["alpha", "beta gamma", marks ? "delta. Then" : "delta"])]];
+        return parts.length < 3 ? [] : [[index + 1, pick(parts.slice(1, -1)), pick(["alpha", "beta gamma", marks ? `delta${(splits += 1)}. Then` : "delta"])]];
       });
       return answer(sentences, { fixes, cut: random(4) === 0 });
     });
@@ -306,7 +358,14 @@ describe("学习笔记：记着的和界面上最后列的是同一份", () => {
         if (!now || action === 0) {
           log.push("重试");
           const old = now;
-          now = await retry(text).catch(() => null);
+          if (random(3) === 0) {
+            log.push("没等回来就换了一篇，再翻回来");
+            render(text, false).retry();
+            useLookup.setState({ longSource: "另一篇", longText: "" });
+            render("另一篇", true);
+            await settled();
+            now = await submit(text).catch(() => null);
+          } else now = await retry(text).catch(() => null);
           if (!old) same();
           else if (!marks && now && now.edits !== old.edits && !now.truncated && now.droppedIssues === 0) {
             // 翻回原文按重试，可能给出更严的改法：别处照老改法改好的，算只改了一部分
