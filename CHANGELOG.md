@@ -6,6 +6,14 @@
 
 ## [0.1.10] - 2026-12-25
 
+### 正式发布 · 2026-12-25 — GitHub Release `v0.1.10`
+
+- 经负责人当次明确授权（「Publish v0.1.10」）。把 `a2a60af..e50396a` 快进推送到 `origin/main`（未用 `--force`），再用 `release.sh --notes-file dist-release/notes-v0.1.10.md --publish --yes` 发布 **`v0.1.10`（Latest）**：`https://github.com/cpcboy/TranslateApp/releases/tag/v0.1.10`（标签指向 `e50396a`，发布时间 `2026-12-26T04:22:22Z`）。
+- 发布前的检查，对象都是 `e50396a`：独立终检关口（`neon-gate-engine`，Gemini 4 Neon / Extra High）**PASS**，无阻断；`code-reviewer`（同一引擎）对最后一处改动 NO_BLOCKERS。在这之前关口拦下 3 次、复检拦下 4 次，都是学习笔记的问题，逐条重现、改掉才发（见下面一条）。
+- 关口留下的 1 条存疑，没有改：错误超过 20 处时，没列出来的那些也记着；把后半段单独贴出来，会照当时查过的改法列，不重新查。
+- 发布脚本内 Vitest 1131 用例、`tsc`、`cargo test --locked` 479 用例全过；两种芯片签名、验签通过；线上 `latest.json`（HTTP 200，版本 0.1.10）和两个安装包下载回来再验签通过。`SENSE_0.1.10_aarch64.app.tar.gz` 6,954,988 字节 / SHA-256 `eb95d641...`；`SENSE_0.1.10_x64.app.tar.gz` 7,630,186 字节 / SHA-256 `dad2dbe2...`。
+- 没验证：真 Tauri 窗口、别的模型、真机从旧版自动升级到 0.1.10 的过程（第一个两位数的补丁号；更新器按版本号大小比，0.1.10 大于 0.1.9）；最后几处改动之后没有在真模型上重跑。
+
 ### 修复 · 2026-12-25 — 照着学习笔记的改法改完，再查不会又说改错了
 
 **起因**：负责人报告「I revise the original text according to the example it provides, send it to it for translation again, and then it says the grammar I changed is wrong」。学习笔记上线时没有用 DeepSeek 跑过，这次补上了。
