@@ -29,21 +29,21 @@ const SINGLE_SHOT_EST_LIMIT: usize = 3_600;
 /// 超过单次阈值时，每块的目标估算输出 token 数（预留 3 倍以上余量，降低首字延迟与截断概率）。
 const CHUNK_TARGET_EST_TOKENS: usize = 2_400;
 
-/// 带给下一块的滑动上下文字符上限（控制输入长度，兼顾连贯性与小上下文模型兼容）。
-const CONTEXT_MAX_SOURCE_CHARS: usize = 1_200;
-const CONTEXT_MAX_TRANSLATION_CHARS: usize = 1_600;
-/// 段落数对不上时，整块都不大就直接带整块作为上下文，确保语义一一对应。
-const CONTEXT_WHOLE_SOURCE_CHARS: usize = 1_600;
-const CONTEXT_WHOLE_TRANSLATION_CHARS: usize = 2_200;
+/// 带给下一块的滑动上下文估算 token 上限（按估算 token 而非对称字符数，适配中英 3.5–4.5× 字符比）。
+/// 段落/单行对齐裁剪时，上下文原文 + 译文合计不超过 `CONTEXT_TAIL_MAX_TOKENS`；
+/// 退回携带整块时（保证 100% 语义对齐），合计不超过 `CONTEXT_WHOLE_MAX_TOKENS`，超出则宁可不带也不拼错位样本。
+const CONTEXT_TAIL_MAX_TOKENS: usize = 1_600;
+const CONTEXT_WHOLE_MAX_TOKENS: usize = 5_000;
 
 /// 单块命中 `finish_reason = "length"` 时的最大自动续译轮次，防止失控死循环。
 const MAX_CONTINUATIONS_PER_CHUNK: usize = 5;
 
-/// 接缝去重窗口（字符数）：看上一轮结尾最多 64 个字符是否被模型在续译开头复读。
-const SEAM_DEDUP_WINDOW: usize = 64;
-/// 接缝去重最小命中长度：CJK/非 ASCII 至少 4 字，纯 ASCII 至少 8 字符，避免误删合法短词。
-const SEAM_MIN_NON_ASCII_CHARS: usize = 4;
-const SEAM_MIN_ASCII_CHARS: usize = 8;
+/// 接缝去重窗口（字符数）：覆盖英文整句从头重说（约 40–50 词），非复读首片即透传、零额外延迟。
+const SEAM_DEDUP_WINDOW: usize = 320;
+/// 接缝去重最小命中长度：CJK 字符（汉字/假名/谚文）至少 4 字，其余文字与标点至少 8 字符，
+/// 避免带弯引号/重音字母的 4 字符西文短词被误删。
+const SEAM_MIN_CJK_CHARS: usize = 4;
+const SEAM_MIN_NON_CJK_CHARS: usize = 8;
 
 /// 续译指令。`tools/mock-provider.mjs` 靠其中的 `"因为输出长度限制中断了"` 识别续译请求。
 const CONTINUE_PROMPT: &str = "上面这段译文因为输出长度限制中断了。请紧接上面已输出的最后一个字继续翻译原文剩余部分，保持一致的术语、风格和段落格式。不要重复已经输出的任何内容，不要加解释、省略号或额外标记，只输出剩余译文。";
@@ -209,6 +209,49 @@ fn estimate_output_tokens(text: &str, target: &Lang) -> usize {
     milli_to_tokens(str_milli_tokens(text, target_density(target)))
 }
 
+/// 粗略估算一段文本自身的 token 数（用于控制上下文对体积，与翻译方向无关）。
+fn approx_self_tokens(text: &str) -> usize {
+    let milli: u64 = text
+        .chars()
+        .map(|ch| {
+            if is_han(ch) {
+                1_200
+            } else if is_kana_or_hangul(ch) {
+                1_000
+            } else if matches!(ch, ' ' | '\t' | '\n' | '\r') {
+                150
+            } else if ch.is_ascii() {
+                280
+            } else {
+                600
+            }
+        })
+        .sum();
+    milli_to_tokens(milli)
+}
+
+/// 判断一个片段是否是**单个**完整闭合的 Markdown 围栏代码块（首行开围栏、中间未提前闭合、末行闭围栏）。
+fn is_complete_fenced_block(text: &str) -> bool {
+    let lines: Vec<&str> = text.lines().collect();
+    if lines.len() < 2 {
+        return false;
+    }
+    let Some((open_char, open_len, _)) = parse_fence_line(lines[0]) else {
+        return false;
+    };
+    for &mid in &lines[1..lines.len() - 1] {
+        if let Some((c, n, only_ws)) = parse_fence_line(mid) {
+            if c == open_char && n >= open_len && only_ws {
+                return false;
+            }
+        }
+    }
+    parse_fence_line(lines[lines.len() - 1])
+        .is_some_and(|(close_char, close_len, only_ws)| {
+            close_char == open_char && close_len >= open_len && only_ws
+        })
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Chunk {
     text: String,
@@ -222,9 +265,13 @@ struct Segment<'a> {
     sep_after: &'a str,
 }
 
-/// 检查一行是否是 Markdown 代码围栏开/关标记（``` 或 ~~~，至少 3 个）。
+/// 检查一行是否是 Markdown 代码围栏开/关标记（CommonMark §4.4/§4.5：至多 3 个前导 ASCII 空格 + 至少 3 个 ` 或 ~）。
 fn parse_fence_line(line: &str) -> Option<(char, usize, bool)> {
-    let trimmed = line.trim_start_matches([' ', '\t']);
+    let leading_spaces = line.bytes().take_while(|&b| b == b' ').count();
+    if leading_spaces > 3 {
+        return None;
+    }
+    let trimmed = &line[leading_spaces..];
     let first = trimmed.chars().next()?;
     if first != '`' && first != '~' {
         return None;
@@ -599,13 +646,15 @@ fn split_by_chars(text: &str, density: TargetDensity, target_milli: u64) -> Vec<
     out
 }
 
-/// 递归下钻，保证每个原子片段的估算输出都不超过 `target_milli`（单字符本身超过除外），且完整保留外层 `trailing_sep`。
+/// 递归下钻，保证每个原子片段的估算输出都不超过 `target_milli`（完整围栏代码块允许放宽到
+/// `single_limit_milli` 避免从中间劈开未闭合的 ```；单字符本身超过除外），且完整保留外层 `trailing_sep`。
 fn break_into_atomic<'a>(
     text: &'a str,
     trailing_sep: &'a str,
     level: u8,
     density: TargetDensity,
     target_milli: u64,
+    single_limit_milli: u64,
     out: &mut Vec<Segment<'a>>,
 ) {
     if text.is_empty() {
@@ -616,7 +665,10 @@ fn break_into_atomic<'a>(
         return;
     }
 
-    if str_milli_tokens(text, density) <= target_milli {
+    let text_milli = str_milli_tokens(text, density);
+    if text_milli <= target_milli
+        || (level <= 1 && text_milli <= single_limit_milli && is_complete_fenced_block(text))
+    {
         out.push(Segment { text, sep_after: trailing_sep });
         return;
     }
@@ -638,7 +690,15 @@ fn break_into_atomic<'a>(
     };
 
     if parts.len() <= 1 {
-        break_into_atomic(text, trailing_sep, level + 1, density, target_milli, out);
+        break_into_atomic(
+            text,
+            trailing_sep,
+            level + 1,
+            density,
+            target_milli,
+            single_limit_milli,
+            out,
+        );
         return;
     }
 
@@ -651,10 +711,21 @@ fn break_into_atomic<'a>(
         } else {
             seg.sep_after
         };
-        if str_milli_tokens(seg.text, density) <= target_milli {
+        let seg_milli = str_milli_tokens(seg.text, density);
+        if seg_milli <= target_milli
+            || (level == 0 && seg_milli <= single_limit_milli && is_complete_fenced_block(seg.text))
+        {
             out.push(Segment { text: seg.text, sep_after: sep });
         } else {
-            break_into_atomic(seg.text, sep, level + 1, density, target_milli, out);
+            break_into_atomic(
+                seg.text,
+                sep,
+                level + 1,
+                density,
+                target_milli,
+                single_limit_milli,
+                out,
+            );
         }
     }
 }
@@ -682,10 +753,18 @@ fn split_for_translation(
     }
 
     let density = target_density(target);
-
     let target_milli = (chunk_target as u64).max(1) * 1_000;
+    let single_limit_milli = (single_shot_limit as u64).max(chunk_target as u64).max(1) * 1_000;
     let mut atomic = Vec::new();
-    break_into_atomic(source, "", 0, density, target_milli, &mut atomic);
+    break_into_atomic(
+        source,
+        "",
+        0,
+        density,
+        target_milli,
+        single_limit_milli,
+        &mut atomic,
+    );
 
     // 贪心打包：O(N) 增量累加毫 token
     let mut chunks: Vec<(Chunk, u64)> = Vec::new();
@@ -741,14 +820,14 @@ fn split_for_translation(
     }
 
     // 合并过小的尾巴：避免最后 1–2 行单独发一次请求，只要合并后仍在安全单次阈值内
-    let single_limit_milli = (single_shot_limit as u64) * 1_000;
+    let merge_limit_milli = (single_shot_limit as u64) * 1_000;
     let tiny_tail_milli = target_milli / 4;
     if chunks.len() >= 2 {
         let last_milli = chunks[chunks.len() - 1].1;
         let prev_idx = chunks.len() - 2;
         let sep_milli = str_milli_tokens(&chunks[prev_idx].0.sep_after, density);
         if last_milli < tiny_tail_milli
-            && chunks[prev_idx].1 + sep_milli + last_milli <= single_limit_milli
+            && chunks[prev_idx].1 + sep_milli + last_milli <= merge_limit_milli
         {
             let (last_chunk, _) = chunks.pop().expect("len >= 2");
             let prev = &mut chunks[prev_idx].0;
@@ -772,43 +851,51 @@ fn non_empty_paragraphs(text: &str) -> Vec<&str> {
         .collect()
 }
 
-/// 取末尾不超过 `max_chars` 的片段，尽量对齐到段落 / 换行 / 空格边界。
-fn tail_window(text: &str, max_chars: usize) -> String {
-    let trimmed = text.trim();
-    let total = trimmed.chars().count();
-    if total <= max_chars {
-        return trimmed.to_string();
-    }
-    let skip = total - max_chars;
-    let byte_start = trimmed
-        .char_indices()
-        .nth(skip)
-        .map(|(idx, _)| idx)
-        .unwrap_or(0);
-    let raw = &trimmed[byte_start..];
-    // 尽量向前落到段落或换行起点（只要不会把上下文缩得过短）
-    if let Some(pos) = raw.find("\n\n") {
-        let candidate = raw[pos + 2..].trim_start();
-        if candidate.chars().count() >= max_chars / 3 {
-            return candidate.to_string();
-        }
-    }
-    if let Some(pos) = raw.find('\n') {
-        let candidate = raw[pos + 1..].trim_start();
-        if candidate.chars().count() >= max_chars / 2 {
-            return candidate.to_string();
-        }
-    }
-    if let Some(pos) = raw.find(' ') {
-        let candidate = raw[pos + 1..].trim_start();
-        if candidate.chars().count() >= max_chars * 3 / 4 {
-            return candidate.to_string();
-        }
-    }
-    raw.to_string()
+/// 按单行换行切成非空行（兼容微信/钉钉/PDF 粘贴里常见的单 `\n` 换行）。
+fn non_empty_lines(text: &str) -> Vec<&str> {
+    text.lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect()
 }
 
-/// 从上一块的「原文 + 译文」中提取对齐的尾部上下文，传给下一块保持术语与指代连贯。
+/// 从一一对应的等长单元数组末尾截取若干单元，使合计 token 控制在 `tail_max` 内；
+/// 若连最后 1 个单元本身都超出 `tail_max` 但仍在 `whole_max` 内，仍完整保留该单元以保持 1:1 语义对齐。
+fn take_aligned_tail(
+    src_units: &[&str],
+    dst_units: &[&str],
+    joiner: &str,
+    tail_max: usize,
+    whole_max: usize,
+) -> Option<(String, String)> {
+    if src_units.len() < 2 || src_units.len() != dst_units.len() {
+        return None;
+    }
+    let mut take = 0usize;
+    let mut combined_tokens = 0usize;
+    for idx in (0..src_units.len()).rev() {
+        let unit_tokens = approx_self_tokens(src_units[idx]) + approx_self_tokens(dst_units[idx]);
+        if take > 0 && combined_tokens + unit_tokens > tail_max {
+            break;
+        }
+        take += 1;
+        combined_tokens += unit_tokens;
+    }
+    if combined_tokens > whole_max {
+        return None;
+    }
+    let start = src_units.len() - take;
+    Some((src_units[start..].join(joiner), dst_units[start..].join(joiner)))
+}
+
+/// 从上一块的「原文 + 译文」中提取**严格语义对齐**的尾部上下文，传给下一块保持术语与指代连贯。
+///
+/// 不变量：绝不用独立字符窗口把原文和译文切成不对应的两截（在中英 3.5–4.5× 字符比下，
+/// 独立截尾会造出「译文跳过前半段 / 译文凭空多写 4 倍」的坏 1-shot 示范）：
+/// 1. 优先按等数空行段落对齐取末尾（单段本身超限时再尝试对最后一段按单行对齐）；
+/// 2. 其次按等数单 `\n` 非空行对齐取末尾；
+/// 3. 再次若整块原文 + 译文合计仍在 `CONTEXT_WHOLE_MAX_TOKENS` 内，直接带整块（100% 一一对应）；
+/// 4. 实在无法干净对齐且体积过大时返回 `None`，宁可不带上下文也不传错位示范。
 fn aligned_context_pair(prev_source: &str, prev_translation: &str) -> Option<(String, String)> {
     let src = prev_source.trim();
     let dst = prev_translation.trim();
@@ -818,50 +905,48 @@ fn aligned_context_pair(prev_source: &str, prev_translation: &str) -> Option<(St
 
     let src_paras = non_empty_paragraphs(src);
     let dst_paras = non_empty_paragraphs(dst);
-    if !src_paras.is_empty() && src_paras.len() == dst_paras.len() {
-        let mut take = 0usize;
-        let mut src_len = 0usize;
-        let mut dst_len = 0usize;
-        for idx in (0..src_paras.len()).rev() {
-            let s_chars = src_paras[idx].chars().count();
-            let d_chars = dst_paras[idx].chars().count();
-            let sep_extra = if take > 0 { 2 } else { 0 };
-            if take > 0
-                && (src_len + sep_extra + s_chars > CONTEXT_MAX_SOURCE_CHARS
-                    || dst_len + sep_extra + d_chars > CONTEXT_MAX_TRANSLATION_CHARS)
-            {
-                break;
-            }
-            take += 1;
-            src_len += sep_extra + s_chars;
-            dst_len += sep_extra + d_chars;
+    if src_paras.len() >= 2 && src_paras.len() == dst_paras.len() {
+        if let Some(pair) = take_aligned_tail(
+            &src_paras,
+            &dst_paras,
+            "\n\n",
+            CONTEXT_TAIL_MAX_TOKENS,
+            CONTEXT_WHOLE_MAX_TOKENS,
+        ) {
+            return Some(pair);
         }
-        let start = src_paras.len() - take;
-        let joined_src = src_paras[start..].join("\n\n");
-        let joined_dst = dst_paras[start..].join("\n\n");
-        // 单段本身超长时退回到尾部窗口，避免把超长单段整段塞进上下文
-        if joined_src.chars().count() <= CONTEXT_WHOLE_SOURCE_CHARS
-            && joined_dst.chars().count() <= CONTEXT_WHOLE_TRANSLATION_CHARS
-        {
-            return Some((joined_src, joined_dst));
+        // 最后一段本身过大：尝试对最后一段内部按单行对齐取尾
+        let last_src = src_paras[src_paras.len() - 1];
+        let last_dst = dst_paras[dst_paras.len() - 1];
+        if let Some(pair) = take_aligned_tail(
+            &non_empty_lines(last_src),
+            &non_empty_lines(last_dst),
+            "\n",
+            CONTEXT_TAIL_MAX_TOKENS,
+            CONTEXT_WHOLE_MAX_TOKENS,
+        ) {
+            return Some(pair);
         }
-        return Some((
-            tail_window(&joined_src, CONTEXT_MAX_SOURCE_CHARS),
-            tail_window(&joined_dst, CONTEXT_MAX_TRANSLATION_CHARS),
-        ));
     }
 
-    // 段落数不同但整块本身不大：带整块，确保语义严格对应
-    if src.chars().count() <= CONTEXT_WHOLE_SOURCE_CHARS
-        && dst.chars().count() <= CONTEXT_WHOLE_TRANSLATION_CHARS
-    {
+    let src_lines = non_empty_lines(src);
+    let dst_lines = non_empty_lines(dst);
+    if let Some(pair) = take_aligned_tail(
+        &src_lines,
+        &dst_lines,
+        "\n",
+        CONTEXT_TAIL_MAX_TOKENS,
+        CONTEXT_WHOLE_MAX_TOKENS,
+    ) {
+        return Some(pair);
+    }
+
+    // 段落/行数对不上（或只有单段），但整块原文 + 译文仍在预算内：整块传入，严格一一对应
+    if approx_self_tokens(src) + approx_self_tokens(dst) <= CONTEXT_WHOLE_MAX_TOKENS {
         return Some((src.to_string(), dst.to_string()));
     }
 
-    Some((
-        tail_window(src, CONTEXT_MAX_SOURCE_CHARS),
-        tail_window(dst, CONTEXT_MAX_TRANSLATION_CHARS),
-    ))
+    None
 }
 
 fn build_chunk_messages(
@@ -1031,10 +1116,12 @@ impl<F: FnMut(&str)> StreamJoiner<F> {
     }
 }
 
-/// 续译接缝去重器：当模型续译开头复读了上一轮结尾的一小段（>= 4 个非 ASCII 字或 >= 8 个 ASCII 字符）
+/// 续译接缝去重器：当模型续译开头复读了上一轮结尾的一小段（>= 4 个 CJK 字符或 >= 8 个其它字符）
 /// 时流式剥除重复部分，其余情况首片即透传、零额外延迟。
 struct SeamDeduplicator {
     tail: Vec<char>,
+    /// `tail` 在 `prev_text` 中截取前紧邻的字符（用于区分 `tail[0]` 是行首还是被截断的行中）。
+    char_before_tail: Option<char>,
     buf: Vec<char>,
     resolved: bool,
 }
@@ -1043,22 +1130,23 @@ impl SeamDeduplicator {
     fn new(prev_text: &str) -> Self {
         let chars: Vec<char> = prev_text.chars().collect();
         let start = chars.len().saturating_sub(SEAM_DEDUP_WINDOW);
+        let char_before_tail = if start > 0 { Some(chars[start - 1]) } else { None };
         let tail = chars[start..].to_vec();
         let resolved = tail.is_empty();
         Self {
             tail,
+            char_before_tail,
             buf: Vec::new(),
             resolved,
         }
     }
 
     fn meets_threshold(slice: &[char]) -> bool {
-        let has_non_ascii = slice.iter().any(|c| !c.is_ascii());
-        if has_non_ascii {
-            slice.len() >= SEAM_MIN_NON_ASCII_CHARS
-        } else {
-            slice.len() >= SEAM_MIN_ASCII_CHARS
-        }
+        let cjk_count = slice
+            .iter()
+            .filter(|&&c| is_han(c) || is_kana_or_hangul(c))
+            .count();
+        cjk_count >= SEAM_MIN_CJK_CHARS || slice.len() >= SEAM_MIN_NON_CJK_CHARS
     }
 
     fn probe_start(&self) -> usize {
@@ -1077,14 +1165,36 @@ impl SeamDeduplicator {
         }
     }
 
+    fn skipped_newline(&self, start: usize) -> bool {
+        start > 0 && matches!(self.buf.first(), Some('\n' | '\r'))
+    }
+
+    /// 如果续译开头跳过了单个 `\n`（或 `\r\n`），但命中的后缀恰好占满上一轮的整条末行
+    /// （如 `"第一章 概述"` 后接新行 `"\n第一章 概述与背景"`），则它是合法新行共享前缀而非行中复读，绝不吞掉 `\n`。
+    fn suffix_allowed(&self, suffix_start: usize, skipped_nl: bool) -> bool {
+        if !skipped_nl {
+            return true;
+        }
+        let starts_at_line_start = if suffix_start == 0 {
+            self.char_before_tail.is_none() || self.char_before_tail == Some('\n')
+        } else {
+            self.tail[suffix_start - 1] == '\n'
+        };
+        !starts_at_line_start
+    }
+
     fn could_extend(&self) -> bool {
         let start = self.probe_start();
+        let skipped_nl = self.skipped_newline(start);
         let probe = &self.buf[start..];
         if probe.is_empty() {
             // 只收到单个前导空格或换行，多等一片看后面是不是复读
             return true;
         }
         for i in 0..self.tail.len() {
+            if !self.suffix_allowed(i, skipped_nl) {
+                continue;
+            }
             let suffix = &self.tail[i..];
             if probe.len() < suffix.len() && suffix.starts_with(probe) {
                 return true;
@@ -1096,9 +1206,13 @@ impl SeamDeduplicator {
     fn resolve_buffer(&mut self) -> String {
         self.resolved = true;
         let start = self.probe_start();
+        let skipped_nl = self.skipped_newline(start);
         let probe = &self.buf[start..];
         let mut best_len = 0usize;
         for i in 0..self.tail.len() {
+            if !self.suffix_allowed(i, skipped_nl) {
+                continue;
+            }
             let suffix = &self.tail[i..];
             if suffix.len() > best_len
                 && Self::meets_threshold(suffix)
@@ -1673,6 +1787,95 @@ mod tests {
     }
 
     #[test]
+    fn aligned_context_handles_zh_en_4x_ratio_single_newline_and_mismatched_paragraphs_without_skew() {
+        // 1) 中→英单 \n 换行（15 行，~1500 汉字 → ~6000 英文字符，4× 字符比）：必须按行 1:1 对齐，不能把中文留 80%、英文截成 25%
+        let src_lines: Vec<String> = (1..=15)
+            .map(|i| format!("第{i}条：{}", "在大型分布式系统运维与发布流程中严格记录审计日志并确保可回滚。".repeat(3)))
+            .collect();
+        let dst_lines: Vec<String> = (1..=15)
+            .map(|i| format!("Item {i}: {}", "In large-scale distributed operations and release pipelines, strictly record audit logs and guarantee safe rollback paths. ".repeat(3)))
+            .collect();
+        let (s_zh_en, d_zh_en) = aligned_context_pair(&src_lines.join("\n"), &dst_lines.join("\n"))
+            .expect("等行单换行必须按行对齐");
+        let s_out = non_empty_lines(&s_zh_en);
+        let d_out = non_empty_lines(&d_zh_en);
+        assert_eq!(s_out.len(), d_out.len(), "中→英单换行上下文行数必须严格 1:1 对齐");
+        assert!(s_out.len() >= 2 && s_out.len() < 15, "应按 token 预算裁到末尾若干行，实际 {}", s_out.len());
+        // 首尾行号必须完全对应
+        let first_src_id = s_out[0].split('条').next().unwrap().trim_start_matches('第');
+        let first_dst_id = d_out[0].split(':').next().unwrap().trim_start_matches("Item ");
+        assert_eq!(first_src_id, first_dst_id, "上下文首行必须语义对齐：src={first_src_id}, dst={first_dst_id}");
+        assert!(s_out.last().unwrap().starts_with("第15条："));
+        assert!(d_out.last().unwrap().starts_with("Item 15: "));
+
+        // 2) 英→中单 \n 换行（20 行，~6800 英文字符 → ~1900 汉字）：同样 1:1 按行对齐
+        let en_src: Vec<String> = (1..=20)
+            .map(|i| format!("Line {i}: {}", "Reliable engineering teams validate every deployment path with repeatable automated checks and clear rollback steps. ".repeat(3)))
+            .collect();
+        let zh_dst: Vec<String> = (1..=20)
+            .map(|i| format!("第{i}行：{}", "可靠的工程团队用可重复自动化检查和清晰回滚步骤验证每次发布。".repeat(3)))
+            .collect();
+        let (s_en_zh, d_en_zh) = aligned_context_pair(&en_src.join("\n"), &zh_dst.join("\n"))
+            .expect("英→中单换行必须按行对齐");
+        assert_eq!(non_empty_lines(&s_en_zh).len(), non_empty_lines(&d_en_zh).len());
+        let first_en = non_empty_lines(&s_en_zh)[0].split(':').next().unwrap().trim_start_matches("Line ");
+        let first_zh = non_empty_lines(&d_en_zh)[0].split('行').next().unwrap().trim_start_matches('第');
+        assert_eq!(first_en, first_zh, "英→中上下文首行必须语义对齐");
+
+        // 3) 单段 550 汉字 → 2350 英文字符（无换行）：必须整块完整传入，绝不能把英文砍成后 68%
+        let one_zh = "这是一段没有换行的连续中文说明文字，用于验证单段中译英上下文不会错位。".repeat(16); // ~576 汉字
+        let one_en = "This is a continuous English translation paragraph without line breaks used to verify context alignment. ".repeat(23); // ~2392 字符
+        let (s_whole, d_whole) = aligned_context_pair(&one_zh, &one_en).expect("中等单段应整块传入");
+        assert_eq!(s_whole, one_zh.trim(), "原文应完整保留");
+        assert_eq!(d_whole, one_en.trim(), "译文应完整保留，不能被独立截尾砍掉前半段");
+
+        // 4) 段落数不匹配但整块仍在预算内（模型合并了两段）：整块传入保持 100% 对齐
+        let mis_src = format!("{}\n\n{}", "中文第一段内容。".repeat(30), "中文第二段内容。".repeat(30));
+        let mis_dst = "Merged English translation covering both Chinese paragraphs completely. ".repeat(25);
+        let (s_mis, d_mis) = aligned_context_pair(&mis_src, &mis_dst).expect("整块预算内应整块传入");
+        assert_eq!(s_mis, mis_src.trim());
+        assert_eq!(d_mis, mis_dst.trim());
+
+        // 5) 极端超大且无法对齐的对（超过 CONTEXT_WHOLE_MAX_TOKENS）：宁可返回 None 也不造错位 1-shot
+        let huge_src = "超长无换行段落内容测试。".repeat(3000);
+        let huge_dst = "Very long single translated paragraph with no line breaks at all. ".repeat(3000);
+        assert_eq!(
+            aligned_context_pair(&huge_src, &huge_dst),
+            None,
+            "无法对齐且超预算时应省略上下文而非传错位切片"
+        );
+    }
+
+    #[test]
+    fn complete_fenced_code_block_between_chunk_target_and_single_shot_limit_stays_intact() {
+        let zh = lang::lang_by_code("zh").unwrap();
+        let fence = format!("```rust\n{}```", "let value = compute_metric(input);\n".repeat(4));
+        let outro = "Outro paragraph with enough words to stay in its own chunk after the code block.";
+        let source = format!("Intro text before code.\n\n{fence}\n\n{outro}");
+        // chunk_target = 35 < fence(~55 tok) <= single_shot_limit = 70：整篇超过 single_shot_limit 会切块，但代码块整体保留在一块中
+        let chunks = split_for_translation(&source, zh, 70, 35);
+        assert_eq!(reconstruct(&chunks), source);
+        assert!(chunks.len() >= 2);
+        let code_chunk = chunks.iter().find(|c| c.text.contains("```rust")).expect("应有含代码块的块");
+        assert!(
+            code_chunk.text.contains(&fence),
+            "安全上限内的完整围栏代码块不应被劈开：{code_chunk:?}"
+        );
+
+        // 含 4 空格或 Tab 缩进字面 ``` 的围栏代码块（CommonMark 非围栏）：不能被误判成提前闭合
+        let nested = "```markdown\nExample:\n    ```\n\n\t```\nMore code line.\n```";
+        assert!(is_complete_fenced_block(nested));
+        let nested_src = format!("Intro.\n\n{nested}\n\nOutro paragraph with enough words to stay separate.");
+        let nested_chunks = split_for_translation(&nested_src, zh, 80, 28);
+        assert_eq!(reconstruct(&nested_chunks), nested_src);
+        let nested_chunk = nested_chunks.iter().find(|c| c.text.contains("```markdown")).expect("含嵌套代码块");
+        assert!(
+            nested_chunk.text.contains(nested),
+            "4 空格 / Tab 缩进的字面 ``` 不应截断围栏代码块：{nested_chunk:?}"
+        );
+    }
+
+    #[test]
     fn stream_joiner_normalizes_boundary_newlines_and_matches_deltas_exactly() {
         let zh = lang::lang_by_code("zh").unwrap();
         let en = lang::lang_by_code("en").unwrap();
@@ -1778,6 +1981,43 @@ mod tests {
         }
         dedup_heading.finish(|c| out_heading.push_str(c));
         assert_eq!(out_heading, "\n\n短标题内容继续展开。");
+
+        // 1) 长英文句从头重说（> 100 字符）：320 字符窗口能完整剥除复读
+        let interrupted_sentence = "When the distributed translation pipeline splits a long document across multiple sequential requests, it carefully preserves";
+        let prev_en = format!("Earlier paragraph completed cleanly. {interrupted_sentence}");
+        let mut dedup_long = SeamDeduplicator::new(&prev_en);
+        let mut out_long = String::new();
+        let cont = format!("{interrupted_sentence} terminology and register across chunk boundaries.");
+        for chunk in cont.as_bytes().chunks(13) {
+            dedup_long.push(std::str::from_utf8(chunk).unwrap(), |c| out_long.push_str(c));
+        }
+        dedup_long.finish(|c| out_long.push_str(c));
+        assert_eq!(out_long, " terminology and register across chunk boundaries.");
+
+        // 2) 新行共享上一整行的标题/前缀（"第一章 概述" + "\n第一章 概述与背景"）：不能吞掉 \n 把两行焊在一起
+        for prev_line in ["第一章 概述", "前言介绍。\n第一章 概述"] {
+            let mut dedup_line = SeamDeduplicator::new(prev_line);
+            let mut out_line = String::new();
+            for ch in "\n第一章 概述与背景".chars() {
+                let s = ch.to_string();
+                dedup_line.push(&s, |c| out_line.push_str(c));
+            }
+            dedup_line.finish(|c| out_line.push_str(c));
+            assert_eq!(out_line, "\n第一章 概述与背景", "整行标题后接新行不得误吞换行：{prev_line:?}");
+        }
+
+        // 3) 4 字符西文/带弯引号词（"it’s"、"café"、"прив"）不属于 CJK，不得按 4 字符阈值误删
+        for (prev_txt, next_txt) in [
+            ("She said it’s", "it’s fine now."),
+            ("Un petit café", "café au lait."),
+            ("Сказал прив", "привет всем."),
+        ] {
+            let mut dedup_non_cjk = SeamDeduplicator::new(prev_txt);
+            let mut out_non_cjk = String::new();
+            dedup_non_cjk.push(next_txt, |c| out_non_cjk.push_str(c));
+            dedup_non_cjk.finish(|c| out_non_cjk.push_str(c));
+            assert_eq!(out_non_cjk, next_txt, "非 CJK 4 字符不应触发去重：{prev_txt:?}");
+        }
     }
 
     #[test]

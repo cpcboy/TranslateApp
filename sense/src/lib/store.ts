@@ -141,7 +141,7 @@ export const useLookup = create<LookupState>((set, get) => ({
     }
 
     try {
-      // 整篇一次送：切块会丢上下文，译文会和原文意思有偏
+      // 长文由 Rust 侧按阈值决定单次发送或按段分块并带入对齐多轮上下文（见 commands/longtext.rs）
       const result = await api.translateText(text, requestId);
       if (my !== epoch) return;
       flush();

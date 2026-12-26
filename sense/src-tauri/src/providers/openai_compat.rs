@@ -654,6 +654,8 @@ async fn stream_chat_with_options(
 /// 记住「这家网关不认关思考字段」的 `(base_url|model, 记录时间)`：之后直接不带，省掉每次一个 400 的往返。
 /// 带 TTL 过期与自愈清除，避免一次瞬时网关 400 把常驻数天的应用永久锁在开思考模式。
 static NO_REASONING: Mutex<Vec<(String, Instant)>> = Mutex::new(Vec::new());
+/// 记住「这个 model 拒收超过 4096 的 max_tokens」的 `(base_url|model, 记录时间)`：之后长文直接钳在 4096（靠自动分块/续译兜底），省掉每次 400 往返。
+static MAX_TOKENS_CAP_4096: Mutex<Vec<(String, Instant)>> = Mutex::new(Vec::new());
 
 fn reasoning_key(provider: &Provider) -> String {
     format!("{}|{}", provider.base_url, provider.model)
@@ -677,6 +679,67 @@ fn remember_reasoning_rejected(provider: &Provider) {
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     known.retain(|(k, ts)| k != &key && now.duration_since(*ts) < NO_REASONING_TTL);
     known.push((key, now));
+}
+
+fn max_tokens_capped_before(provider: &Provider) -> bool {
+    let key = reasoning_key(provider);
+    let now = Instant::now();
+    let mut known = MAX_TOKENS_CAP_4096
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    known.retain(|(_, ts)| now.duration_since(*ts) < NO_REASONING_TTL);
+    known.iter().any(|(k, _)| k == &key)
+}
+
+fn remember_max_tokens_capped(provider: &Provider) {
+    let key = reasoning_key(provider);
+    let now = Instant::now();
+    let mut known = MAX_TOKENS_CAP_4096
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    known.retain(|(k, ts)| k != &key && now.duration_since(*ts) < NO_REASONING_TTL);
+    known.push((key, now));
+}
+
+/// 判断 400 错误体是否是在拒收过大的 `max_tokens`（例如模型输出上限为 4096 而请求传了 8192）。
+/// 明确排除上下文窗口 / 输入长度超限报错，避免把长 prompt 导致的 400 误记成 4096 输出上限污染后续请求。
+fn looks_like_max_tokens_rejection(err: &ChatError) -> bool {
+    let ChatError::BadRequest(detail) = err else {
+        return false;
+    };
+    let lower = detail.to_ascii_lowercase();
+    if [
+        "context length",
+        "context_length",
+        "context window",
+        "context_window",
+        "context limit",
+        "in the messages",
+        "input tokens",
+        "prompt tokens",
+        "input length",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw))
+    {
+        return false;
+    }
+    ["max_tokens", "max_completion_tokens", "max_output_tokens"]
+        .iter()
+        .any(|kw| lower.contains(kw))
+}
+
+/// 如果请求体的 `max_tokens` 超过 `MAX_TOKENS`（4096），返回钳到 4096 的副本；否则返回 None。
+fn with_max_tokens_capped(body: &Value) -> Option<Value> {
+    let current = body.get("max_tokens").and_then(Value::as_u64)?;
+    if current <= u64::from(MAX_TOKENS) {
+        return None;
+    }
+    let mut capped = body.clone();
+    if let Some(target) = capped.as_object_mut() {
+        target.insert("max_tokens".to_string(), json!(MAX_TOKENS));
+    }
+    Some(capped)
 }
 
 /// 判断 400 错误体是否像「不认关思考字段」；不能用 `"invalid"` 这类泛词，否则常见 JSON 报错（如 `invalid_request_error`）也会被误记成拒收思考字段。
@@ -754,6 +817,19 @@ pub async fn stream_chat_adaptive_allow_empty(
         .await
 }
 
+fn cancelled_outcome() -> ChatOutcome {
+    ChatOutcome {
+        text: String::new(),
+        first_delta_ms: 0,
+        total_ms: 0,
+        finish_reason: None,
+        chunks: 0,
+        reasoning_chunks: 0,
+        done: false,
+        cancelled: true,
+    }
+}
+
 async fn stream_chat_adaptive_inner(
     client: &reqwest::Client,
     provider: &Provider,
@@ -765,79 +841,191 @@ async fn stream_chat_adaptive_inner(
     allow_empty: bool,
 ) -> Result<ChatOutcome, ChatError> {
     let timeout = headers_timeout_for(&provider.base_url);
-    let Some(extra) = reasoning else {
-        return stream_chat_with_headers_timeout(
-            client,
-            provider,
-            api_key,
-            body,
-            on_delta,
-            cancel,
-            timeout,
-            allow_empty,
-        )
-        .await;
-    };
 
-    if reasoning_rejected_before(provider) {
-        let plain = without_reasoning(body, extra);
-        return stream_chat_with_headers_timeout(
-            client,
-            provider,
-            api_key,
-            &plain,
-            on_delta,
-            cancel,
-            timeout,
-            allow_empty,
-        )
-        .await;
+    // 预先套用已记住的两项网关降级（去掉关思考字段、把 >4096 的 max_tokens 钳到 4096）
+    let mut current_body = body.clone();
+    let mut can_strip_reasoning = false;
+    if let Some(extra) = reasoning {
+        if reasoning_rejected_before(provider) {
+            current_body = without_reasoning(&current_body, extra);
+        } else {
+            can_strip_reasoning = true;
+        }
+    }
+    let mut can_cap_max_tokens = current_body
+        .get("max_tokens")
+        .and_then(Value::as_u64)
+        .is_some_and(|n| n > u64::from(MAX_TOKENS));
+    if can_cap_max_tokens && max_tokens_capped_before(provider) {
+        if let Some(capped) = with_max_tokens_capped(&current_body) {
+            current_body = capped;
+            can_cap_max_tokens = false;
+        }
     }
 
-    let first = stream_chat_with_headers_timeout(
+    // 最多两次 HTTP 400 降级重试（分别针对 max_tokens 上限与关思考字段）
+    let attempt = stream_chat_with_headers_timeout(
         client,
         provider,
         api_key,
-        body,
+        &current_body,
         on_delta,
         cancel,
         timeout,
         allow_empty,
     )
     .await;
-    match first {
-        // 用户在这一来一回的 400 期间点了停止：不重发，也不报「请求被拒绝」，按「已停止」返回（和 stream_chat 的约定一致）
-        Err(err) if is_bad_request(&err) && cancel.is_some_and(|stopped| stopped()) => Ok(ChatOutcome {
-            text: String::new(),
-            first_delta_ms: 0,
-            total_ms: 0,
-            finish_reason: None,
-            chunks: 0,
-            reasoning_chunks: 0,
-            done: false,
-            cancelled: true,
-        }),
-        Err(err) if is_bad_request(&err) => {
-            eprintln!("[sense] provider 返回 HTTP 400，去掉关思考字段重试一次");
-            let plain = without_reasoning(body, extra);
-            let retried = stream_chat_with_headers_timeout(
+
+    let Err(err) = attempt else {
+        return attempt;
+    };
+    if !is_bad_request(&err) {
+        return Err(err);
+    }
+    // 用户在这一来一回的 400 期间点了停止：不重发，也不报「请求被拒绝」，按「已停止」返回
+    if cancel.is_some_and(|stopped| stopped()) {
+        return Ok(cancelled_outcome());
+    }
+
+    // 优先识别明确的 max_tokens 拒收（例如 4096 上限模型拒收 8192）
+    if can_cap_max_tokens && looks_like_max_tokens_rejection(&err) {
+        if let Some(capped) = with_max_tokens_capped(&current_body) {
+            eprintln!("[sense] provider 返回 HTTP 400（max_tokens 超限），降为 {MAX_TOKENS} 重试一次");
+            current_body = capped;
+            let next = stream_chat_with_headers_timeout(
                 client,
                 provider,
                 api_key,
-                &plain,
+                &current_body,
                 on_delta,
                 cancel,
                 timeout,
                 allow_empty,
             )
             .await;
-            if retried.is_ok() && looks_like_reasoning_rejection(&err, extra) {
-                remember_reasoning_rejected(provider);
-            }
-            retried
+            return match next {
+                Ok(ok) => {
+                    if !ok.cancelled && !cancel.is_some_and(|stopped| stopped()) {
+                        remember_max_tokens_capped(provider);
+                    }
+                    Ok(ok)
+                }
+                Err(_) if cancel.is_some_and(|stopped| stopped()) => Ok(cancelled_outcome()),
+                // 若换完 max_tokens 后网关又因不认关思考字段回 400，继续走关思考降级
+                Err(err2)
+                    if is_bad_request(&err2)
+                        && can_strip_reasoning
+                        && !looks_like_max_tokens_rejection(&err2) =>
+                {
+                    if let Some(extra) = reasoning {
+                        eprintln!("[sense] provider 仍返回 HTTP 400，去掉关思考字段再试一次");
+                        current_body = without_reasoning(&current_body, extra);
+                        let final_try = stream_chat_with_headers_timeout(
+                            client,
+                            provider,
+                            api_key,
+                            &current_body,
+                            on_delta,
+                            cancel,
+                            timeout,
+                            allow_empty,
+                        )
+                        .await;
+                        match final_try {
+                            Ok(ok) => {
+                                if !ok.cancelled && !cancel.is_some_and(|stopped| stopped()) {
+                                    remember_max_tokens_capped(provider);
+                                    if looks_like_reasoning_rejection(&err2, extra) {
+                                        remember_reasoning_rejected(provider);
+                                    }
+                                }
+                                Ok(ok)
+                            }
+                            Err(_) if cancel.is_some_and(|stopped| stopped()) => {
+                                Ok(cancelled_outcome())
+                            }
+                            other => other,
+                        }
+                    } else {
+                        Err(err2)
+                    }
+                }
+                other => other,
+            };
         }
-        other => other,
     }
+
+    if can_strip_reasoning {
+        if let Some(extra) = reasoning {
+            eprintln!("[sense] provider 返回 HTTP 400，去掉关思考字段重试一次");
+            current_body = without_reasoning(&current_body, extra);
+            let retried = stream_chat_with_headers_timeout(
+                client,
+                provider,
+                api_key,
+                &current_body,
+                on_delta,
+                cancel,
+                timeout,
+                allow_empty,
+            )
+            .await;
+            return match retried {
+                Ok(ok) => {
+                    if !ok.cancelled
+                        && !cancel.is_some_and(|stopped| stopped())
+                        && looks_like_reasoning_rejection(&err, extra)
+                    {
+                        remember_reasoning_rejected(provider);
+                    }
+                    Ok(ok)
+                }
+                Err(_) if cancel.is_some_and(|stopped| stopped()) => Ok(cancelled_outcome()),
+                // 若去掉关思考字段后网关才报 max_tokens 超限，继续走 max_tokens 降级
+                Err(err2)
+                    if is_bad_request(&err2)
+                        && can_cap_max_tokens
+                        && looks_like_max_tokens_rejection(&err2) =>
+                {
+                    if let Some(capped) = with_max_tokens_capped(&current_body) {
+                        eprintln!("[sense] provider 返回 HTTP 400（max_tokens 超限），降为 {MAX_TOKENS} 再试一次");
+                        current_body = capped;
+                        let final_try = stream_chat_with_headers_timeout(
+                            client,
+                            provider,
+                            api_key,
+                            &current_body,
+                            on_delta,
+                            cancel,
+                            timeout,
+                            allow_empty,
+                        )
+                        .await;
+                        match final_try {
+                            Ok(ok) => {
+                                if !ok.cancelled && !cancel.is_some_and(|stopped| stopped()) {
+                                    remember_max_tokens_capped(provider);
+                                    if looks_like_reasoning_rejection(&err, extra) {
+                                        remember_reasoning_rejected(provider);
+                                    }
+                                }
+                                Ok(ok)
+                            }
+                            Err(_) if cancel.is_some_and(|stopped| stopped()) => {
+                                Ok(cancelled_outcome())
+                            }
+                            other => other,
+                        }
+                    } else {
+                        Err(err2)
+                    }
+                }
+                other => other,
+            };
+        }
+    }
+
+    Err(err)
 }
 
 /// 把服务端返回的详情压成一行、限长：不把整页 HTML 塞进卡片。
@@ -1597,5 +1785,150 @@ mod tests {
         .await;
         assert!(matches!(result, Err(ChatError::Network(_))), "连接失败应返回 Network：{result:?}");
         assert!(should_bypass_pool(&provider.base_url), "is_connect 失败重试后应标记连接池 suspect");
+    }
+
+    #[tokio::test]
+    async fn max_tokens_400_clamps_8192_to_4096_and_remembers_for_next_call() {
+        use std::io::Write;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("绑定端口");
+        let port = listener.local_addr().expect("取端口").port();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen_bg = seen.clone();
+        std::thread::spawn(move || {
+            for _ in 0..3 {
+                let Ok((mut socket, _)) = listener.accept() else { break };
+                let req = read_request_text(&mut socket);
+                seen_bg.lock().unwrap().push(req.clone());
+                let resp = if req.contains("\"max_tokens\":8192") {
+                    let body = "{\"error\":{\"message\":\"Invalid max_tokens value, valid range is [1, 4096]\"}}";
+                    format!(
+                        "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                        body.len()
+                    )
+                } else {
+                    let payload = "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\ndata: [DONE]\n\n";
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{payload}",
+                        payload.len()
+                    )
+                };
+                let _ = socket.write_all(resp.as_bytes());
+                let _ = socket.flush();
+            }
+        });
+
+        let provider = test_provider(&format!("http://127.0.0.1:{port}/v1"));
+        let client = reqwest::Client::builder().no_proxy().build().expect("构建客户端");
+        let body = build_body("m-4k", "sys", "user", 0.3, None, 8192);
+
+        let first = stream_chat_adaptive(&client, &provider, None, &body, None, &mut |_| {}, None)
+            .await
+            .expect("8192 被 400 拒收后应降为 4096 重试成功");
+        assert_eq!(first.text, "ok");
+
+        // 第二次调用应直接记住 4096 上限，不再发 8192
+        let second = stream_chat_adaptive(&client, &provider, None, &body, None, &mut |_| {}, None)
+            .await
+            .expect("第二次直接发 4096 一次成功");
+        assert_eq!(second.text, "ok");
+
+        let reqs = seen.lock().unwrap();
+        assert_eq!(reqs.len(), 3, "首次 8192→400 + 4096→200，第二次直接 4096→200");
+        assert!(reqs[0].contains("\"max_tokens\":8192"));
+        assert!(reqs[1].contains("\"max_tokens\":4096"));
+        assert!(reqs[2].contains("\"max_tokens\":4096"));
+    }
+
+    #[tokio::test]
+    async fn gateway_rejecting_both_reasoning_and_8192_max_tokens_recovers_and_caches_both() {
+        use std::io::Write;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("绑定端口");
+        let port = listener.local_addr().expect("取端口").port();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen_bg = seen.clone();
+        std::thread::spawn(move || {
+            for _ in 0..4 {
+                let Ok((mut socket, _)) = listener.accept() else { break };
+                let req = read_request_text(&mut socket);
+                seen_bg.lock().unwrap().push(req.clone());
+                let resp = if req.contains("\"thinking\"") {
+                    let body = "{\"error\":{\"message\":\"unknown field: thinking\"}}";
+                    format!(
+                        "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                        body.len()
+                    )
+                } else if req.contains("\"max_tokens\":8192") {
+                    let body = "{\"error\":{\"message\":\"max_tokens exceeds model limit 4096\"}}";
+                    format!(
+                        "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                        body.len()
+                    )
+                } else {
+                    let payload = "data: {\"choices\":[{\"delta\":{\"content\":\"both-ok\"}}]}\n\ndata: [DONE]\n\n";
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{payload}",
+                        payload.len()
+                    )
+                };
+                let _ = socket.write_all(resp.as_bytes());
+                let _ = socket.flush();
+            }
+        });
+
+        let provider = test_provider(&format!("http://127.0.0.1:{port}/v1"));
+        let extra = thinking_off();
+        let client = reqwest::Client::builder().no_proxy().build().expect("构建客户端");
+        let body = build_body("m-strict", "sys", "user", 0.3, Some(&extra), 8192);
+
+        let first = stream_chat_adaptive(&client, &provider, None, &body, Some(&extra), &mut |_| {}, None)
+            .await
+            .expect("同时拒收 thinking 与 8192 时应依次降级成功");
+        assert_eq!(first.text, "both-ok");
+
+        let second = stream_chat_adaptive(&client, &provider, None, &body, Some(&extra), &mut |_| {}, None)
+            .await
+            .expect("第二次两项降级均已缓存，一次成功");
+        assert_eq!(second.text, "both-ok");
+
+        let reqs = seen.lock().unwrap();
+        assert_eq!(reqs.len(), 4);
+        assert!(reqs[3].contains("\"max_tokens\":4096") && !reqs[3].contains("\"thinking\""));
+    }
+
+    #[tokio::test]
+    async fn context_length_400_is_not_misclassified_as_4096_max_tokens_cap() {
+        use std::io::Write;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("绑定端口");
+        let port = listener.local_addr().expect("取端口").port();
+        let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits_bg = hits.clone();
+        std::thread::spawn(move || {
+            for _ in 0..2 {
+                let Ok((mut socket, _)) = listener.accept() else { break };
+                let _ = read_request_text(&mut socket);
+                hits_bg.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let body = "{\"error\":{\"message\":\"'max_tokens' or 'max_completion_tokens' is too large: 8192. This model's maximum context length is 32768 tokens. However, you requested 34192 tokens (26000 in the messages, 8192 in the completion).\"}}";
+                let resp = format!(
+                    "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(resp.as_bytes());
+                let _ = socket.flush();
+            }
+        });
+
+        let provider = test_provider(&format!("http://127.0.0.1:{port}/v1"));
+        let client = reqwest::Client::builder().no_proxy().build().expect("构建客户端");
+        let body = build_body("m-32k", "sys", "user", 0.3, None, 8192);
+
+        let err = stream_chat_adaptive(&client, &provider, None, &body, None, &mut |_| {}, None)
+            .await
+            .expect_err("上下文超限 400 不应被当成 4096 输出上限重发");
+        assert!(matches!(err, ChatError::BadRequest(_)));
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(
+            !max_tokens_capped_before(&provider),
+            "上下文超限绝不能污染 MAX_TOKENS_CAP_4096 缓存"
+        );
     }
 }
