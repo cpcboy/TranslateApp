@@ -1,6 +1,6 @@
 import { useEffect, useSyncExternalStore } from "react";
 import { useLookup } from "../../lib/store";
-import { createAdvice, read } from "../../lib/corrections";
+import { createAdvice, read, type Edit } from "../../lib/corrections";
 import { combine, fetchStudyNotes, issuesWhole, wordsWhole, type StudyNotes, type StudyRequest } from "../../lib/studyNotes";
 
 export type StudyState =
@@ -23,8 +23,8 @@ const cache = new Map<string, StudyState>();
 const redo = new Set<string>();
 /** 给过的改法：照着改完再发来，不能说改错了。只在内存里，换了模型就重新来 */
 let advice = createAdvice();
-/** 重新看全了、回来时界面上却是别的一篇：等翻回去看到它，没再提的才算没错 */
-const unseen = new WeakSet<StudyNotes>();
+/** 重新看全了、回来时界面上却是别的一篇：等翻回去看到它，没再提的才算没错。存的是重新看之前列的几处 */
+const unseen = new WeakMap<StudyNotes, Edit[]>();
 const listeners = new Set<() => void>();
 let version = 0;
 let era = 0;
@@ -86,10 +86,10 @@ export function forgetStudyNotes(): void {
 
 /**
  * 界面上列的是哪份，就记哪份：没被采纳的不能记（记了，下次就按没给用户看过的说法来），翻回以前查过的那段，又以当时列的为准。
- * `late`：回复到的时候界面上已经是别的一篇。`fresh`：是重新看全了的一份，没再提的就是没错
+ * `late`：回复到的时候界面上已经是别的一篇。`before`：这份是重新看全了的，以前列的这几处里没再提的就是没错
  */
-function keep(request: StudyRequest, notes: StudyNotes, late = false, fresh = false) {
-  if (request.check) advice.remember(read(request.text), notes.edits ?? [], late, fresh);
+function keep(request: StudyRequest, notes: StudyNotes, late = false, before?: Edit[]) {
+  if (request.check) advice.remember(read(request.text), notes.edits ?? [], late, before);
 }
 
 /** 手上有笔记时又问来一份：怎么合见 combine；有一部分还是原来的，说明为什么 */
@@ -144,10 +144,10 @@ function ask(request: StudyRequest, source: string, pressed = false) {
       if (my !== era) return;
       const state = settle(kept, notes, pressed);
       // 界面用的是这次列的、又列全了，才能说没再提的都没错
-      const cleared = fresh && state.notes.edits === notes.edits && issuesWhole(notes) && !notes.capped;
+      const before = fresh && state.notes.edits === notes.edits && issuesWhole(notes) && !notes.capped ? kept?.edits : undefined;
       const late = !wanted();
-      if (late && cleared) unseen.add(state.notes);
-      keep(request, state.notes, late, !late && cleared);
+      if (late && before) unseen.set(state.notes, before);
+      keep(request, state.notes, late, late ? undefined : before);
       put(key, state);
     },
     (err) => {
@@ -197,7 +197,9 @@ export function useStudyNotes(
   // 换到一段以前查过的：正在重新翻译时也已经摆出来了，不等译完
   useEffect(() => {
     const held = cache.get(keyOf(shown));
-    if (held?.status === "done") keep(shown, held.notes, false, unseen.delete(held.notes));
+    if (held?.status !== "done") return;
+    keep(shown, held.notes, false, unseen.get(held.notes));
+    unseen.delete(held.notes);
   }, [keyOf(shown)]);
   return {
     // 上一次的报错说的是上一次的事，正在重新翻译时不留着；停了、断网了还是要说，不能悄悄没了

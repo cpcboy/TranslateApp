@@ -252,6 +252,7 @@ describe("学习笔记：记着的和界面上最后列的是同一份", () => {
       async () => void (await submit(text)),
       async () => void (await submit(text), await retry(text)),
       async () => void (await submit(text), render(text, false).retry(), await leave(), await submit(text)),
+      async () => void (await submit(text), render(text, false).retry(), await leave()),
       async () => {
         useLookup.setState({ longSource: text, longText: "译文" });
         render(text, false);
@@ -268,6 +269,15 @@ describe("学习笔记：记着的和界面上最后列的是同一份", () => {
       expect(listed(await submit(text))).toEqual([go.slice(1)]);
       expect(listed(await submit("Oh. I has a dog."))).toEqual([has.slice(1)]);
     }
+  });
+
+  it("还没改、先补了句号又接着写：剩下的改法不叫人把句号删掉", async () => {
+    script({ fixes: [[1, "apple", "apples"]] });
+    await submit("I like apple");
+    script({ fixes: [[2, "He go", "He goes"]] });
+    const now = await submit("I like apple. He go home.");
+    expect(listed(now)).toEqual([["apple", "apples"], ["He go", "He goes"]]);
+    expect(ipc.studyNotes.mock.lastCall?.[0]).toEqual(["I like apples.", "He goes home."]);
   });
 
   it("断网以后点重试是再问一次，不是重新看：以前给过的说法不变", async () => {
@@ -358,6 +368,7 @@ describe("学习笔记：记着的和界面上最后列的是同一份", () => {
         if (!now || action === 0) {
           log.push("重试");
           const old = now;
+          const listedNow = old ? view(text, old).filter((one) => one.edits.length > 0).map((one) => one.text) : [];
           if (random(3) === 0) {
             log.push("没等回来就换了一篇，再翻回来");
             render(text, false).retry();
@@ -373,7 +384,7 @@ describe("学习笔记：记着的和界面上最后列的是同一份", () => {
             for (const [one, say] of last) if (say === fixed && !here.includes(one)) last.delete(one);
             for (const one of view(text, now)) {
               if (last.get(one.text) === fixed) expect(one.say, JSON.stringify([...log, text], null, 1)).toEqual([]);
-              else if (last.has(one.text)) last.set(one.text, one.say);
+              else if (listedNow.includes(one.text)) last.set(one.text, one.say);
             }
           }
           continue;

@@ -336,23 +336,95 @@ describe("给过的改法记着", () => {
       const text = '"Actually, he likes it."';
       expect(rest(text, [edit(0, 1)], '"he likes it."')).toEqual([]);
       expect(rest(text, [edit(0, 1), edit(1, 2, "He")], '"He likes it."')).toEqual([]);
-      expect(rest(text, [edit(0, 1), edit(1, 2, "He")], '"he likes it."')).toEqual(["He"]);
+      expect(rest(text, [edit(0, 1), edit(1, 2, "He")], '"he likes it."')).toEqual(['"He']);
       expect(rest("Actually, I like it.", [edit(0, 1)], '"I like it."')).toEqual([]);
     });
 
     it("删的是最后几个词：句号留在前一个词上也认得", () => {
       const back = [edit(1, 2, "returned"), edit(2, 3)];
       expect(rest("I return back.", back, "I returned.")).toEqual([]);
-      expect(rest("I return back.", back, "I return.")).toEqual(["returned"]);
+      expect(rest("I return back.", back, "I return.")).toEqual(["returned."]);
       const much = [edit(3, 5), edit(5, 6)];
       expect(rest("I like it very much too.", much, "I like it.")).toEqual([]);
-      expect(rest("I like it very much too.", much, "I like it very much.")).toEqual([""]);
+      expect(rest("I like it very much too.", much, "I like it very much.")).toBeNull(); // 照着删，句号就没了：重新查
     });
 
     it("改的就是句末的标点：没改的不会因为加了引号、少了句号就当成改了", () => {
       const ask = [edit(2, 3, "ok?")];
-      for (const now of ['"Are you ok."', "Are you ok", "Are you ok."]) expect(rest("Are you ok.", ask, now), now).toEqual(["ok?"]);
+      for (const now of ["Are you ok", "Are you ok.", "Are you ok!"]) expect(rest("Are you ok.", ask, now), now).toEqual(["ok?"]);
+      expect(rest("Are you ok.", ask, '"Are you ok."')).toEqual(['ok?"']);
+      expect(rest("Are you ok.", ask, '"Are you ok!"')).toBeNull(); // 又换了标点又加了引号，说不准该写成什么：重新查
       for (const now of ['"Are you ok?"', "Are you ok?"]) expect(rest("Are you ok.", ask, now), now).toEqual([]);
+    });
+
+    it("没改的那处，句首句末的引号、标点照现在写的：补了句号、加了引号，照着改完还在", () => {
+      const listed = (old: string, edits: Edit[], now: string) => {
+        const [advice, doc] = [createAdvice(), read(now)];
+        advice.remember(read(old), edits);
+        const left = advice.recall(doc).flatMap((item) => item.edits);
+        return [...pairs(toIssues(doc, left)), applyEdits(doc, left)];
+      };
+      const apple = [edit(2, 3, "apples")];
+      expect(listed("I like apple", apple, "I like apple. It is good.")).toEqual([["apple", "apples"], "I like apples. It is good."]);
+      expect(listed("I like apple", apple, "“I like apple.”")).toEqual([["apple", "apples"], "“I like apples.”"]);
+      expect(listed("I like apple.", [edit(2, 3, "apples.")], "I like apple!")).toEqual([["apple", "apples"], "I like apples!"]);
+      expect(listed("I like apple.", [edit(2, 3, "apples.")], "I like apple")).toEqual([["apple", "apples"], "I like apples"]);
+      expect(listed("I like apple.", [edit(2, 3, "many", "apples.")], "(I like apple.)")).toEqual([["apple", "many apples"], "(I like many apples.)"]);
+      expect(listed("He go home.", [edit(0, 2, "He", "goes")], '"He go home."')).toEqual([["He go", "He goes"], '"He goes home."']);
+      expect(listed('"He go home."', [edit(0, 2, '"He', "goes")], "He go home.")).toEqual([["He go", "He goes"], "He goes home."]);
+      expect(listed("Go.", [edit(0, 1, "Went.")], '"Go!"')).toEqual([["Go", "Went"], '"Went!"']);
+      // 该删的词带着刚补上的句号、刚加的引号：照着删就没了，重新查
+      expect(rest("I like it really", [edit(3, 4)], "I like it really.")).toBeNull();
+      expect(rest("Well, I like it.", [edit(0, 1)], '"Well, I like it."')).toBeNull();
+      expect(rest("I like it really", [edit(3, 4)], "I like it really")).toEqual([""]);
+    });
+
+    it("随便怎么改几处、再随便动句首句末的引号标点：照剩下的改完，正好是全改好的那句，引号标点一个不丢", () => {
+      const [SEED, ROUNDS] = [7, 3000];
+      let seed = SEED;
+      const random = (limit: number) => (seed = (seed * 48271) % 2147483647) % limit;
+      const pick = <T,>(items: T[]) => items[random(items.length)];
+      const names = ["He", "Go", "To", "School", "Very", "Tom", "Don't", "It"]; // 都大写：后面的一句不管从哪个词开始都断得开
+      let known = 0;
+      for (let round = 0; round < ROUNDS; round += 1) {
+        const size = 3 + random(5);
+        const core = Array.from({ length: size }, (_, index) => `${pick(names)}${index}`);
+        const edits: Edit[] = [];
+        for (let at = 0; at < size; at += 1) {
+          if (random(3)) continue;
+          const to = Math.min(size, at + 1 + random(2));
+          edits.push(edit(at, to, ...Array.from({ length: random(3) }, () => `New${random(1000)}`)));
+          at = to;
+        }
+        if (edits.length === 0) continue;
+        type Dress = [open: string, close: string];
+        const straight = (value: string) => value.replace(/[“”]/g, '"'); // 弯的直的不算出入
+        const looks: Dress[] = [["", "."], ["", ""], ["", "!"], ['"', '."'], ["“", "”"], ["(", ".)"], ['"', '"'], ["", "?!"]];
+        const wear = (words: string[], [open, close]: Dress) => (words.length === 0 ? "" : `${open}${words.join(" ")}${close}`);
+        const done = (list: Edit[]) => applyEdits(read(core.join(" ")), list).split(" ").filter(Boolean);
+        const [then, now] = [pick(looks), pick(looks)];
+        const full = done(edits);
+        if (full.length === 0) continue;
+        // 记着的那句带着当时的引号标点：头尾的词要是改了，改成的词也带着；头尾的词整个删了的，另有用例
+        const old = read(wear(core, then));
+        const kept = edits.map((one) => {
+          const words = [...one.words];
+          if (one.from === 0 && words.length > 0) words[0] = then[0] + words[0];
+          if (one.to === size && words.length > 0) words[words.length - 1] += then[1];
+          return { ...one, words };
+        });
+        if (edits.some((one) => one.words.length === 0 && (one.from === 0 || one.to === size))) continue;
+        const some = edits.filter(() => random(2));
+        const doc = read(`${pick(["", "Hi Tom. "])}${wear(done(some), now)}${pick(["", "\nBye now."])}`);
+        const advice = createAdvice();
+        advice.remember(old, kept);
+        const left = advice.recall(doc).flatMap((one) => one.edits);
+        const label = JSON.stringify([old.text, kept.map((one) => [one.from, one.to, one.words]), doc.text]);
+        expect(left.length, label).toBe(edits.length - some.length);
+        expect(straight(applyEdits(doc, left)), label).toContain(straight(wear(full, now)));
+        known += 1;
+      }
+      expect(known).toBeGreaterThan(ROUNDS / 3);
     });
 
     it("句子中间的标点不能有出入：拆成两句的不是同一句，没删的不算删了", () => {

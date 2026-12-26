@@ -426,9 +426,9 @@ export type Known = Range & { edits: Edit[] };
 export type Advice = {
   /**
    * `edits` 是界面上列的那份。`late`：用户已经换了一篇，同一句有更新的说法，就不抢在它前面。
-   * `fresh`：用户要求重新看了一遍、也看全了：以前说有错、这次没说的句子记成没错，下次不再提。
+   * `before`：用户要求重新看之前，界面上列的几处。这次看全了：以前列了、这次没列的句子记成没错，下次不再提。
    */
-  remember: (doc: Doc, edits: Edit[], late?: boolean, fresh?: boolean) => void;
+  remember: (doc: Doc, edits: Edit[], late?: boolean, before?: Edit[]) => void;
   /** `fresh`：一处都还没照着改的不算（用户要求重新看一遍） */
   recall: (doc: Doc, fresh?: boolean) => Known[];
 };
@@ -480,12 +480,41 @@ function headsOf(words: string[], edits: Edit[]): Set<string> {
  */
 function match({ words, edits }: Entry, doc: Doc, start: number, end: number): Known | null {
   const failed = new Set<string>();
+  const head = /^["'([]+/;
+  const tail = (level: number) => (level > 1 ? /[.!?\u2026\u3002\uff01\uff1f"')\]]+$/ : /["')\]]+$/);
   /** `level`：0 一字不差，1 不管句首句末的引号，2 连句末的标点也不管 */
   const strip = (word: string, at: number, level: number) => {
     let out = plain(word);
-    if (level > 0 && at === start) out = out.replace(/^["'([]+/, "");
-    if (level > 0 && at + 1 === end) out = out.replace(level > 1 ? /[.!?\u2026\u3002\uff01\uff1f"')\]]+$/ : /["')\]]+$/, "");
+    if (level > 0 && at === start) out = out.replace(head, "");
+    if (level > 0 && at + 1 === end) out = out.replace(tail(level), "");
     return out || plain(word);
+  };
+  /**
+   * 没照着改的那处：句首句末的引号、标点照用户现在写的。补了句号、加了引号再发来，不能又叫人删掉。
+   * 改的就是标点的，照改的来。这样会弄丢引号、标点的（整个词该删、又带着新补的句号）返回 null，重新查。
+   */
+  const dress = (old: string[], now: string[], at: number, level: number): string[] | null => {
+    const out = [...now];
+    const size = (word: string | undefined, mark: RegExp) => mark.exec(plain(word ?? ""))?.[0].length ?? 0;
+    const last = old.length - 1;
+    if (level > 0 && at === start) {
+      const [was, is, want] = [old[0], doc.words[at], out[0]].map((word) => (word ?? "").slice(0, size(word, head)));
+      if (plain(was) !== plain(is)) {
+        if (out.length === 0 ? is.length > was.length : plain(want) !== plain(was)) return null;
+        if (out.length > 0) out[0] = is + out[0].slice(want.length);
+      }
+    }
+    if (level > 0 && at + old.length === end) {
+      const tip = out.length - 1;
+      const cut = (word: string | undefined) => (word ?? "").slice((word ?? "").length - size(word, tail(level)));
+      const [was, is, want] = [cut(old[last]), cut(doc.words[at + last]), cut(out[tip])];
+      if (plain(was) !== plain(is)) {
+        if (out.length === 0) return is.length > was.length ? null : out;
+        if (plain(want) === plain(was)) out[tip] = out[tip].slice(0, out[tip].length - want.length) + is;
+        else if (/["')\]]/.test(plain(was + is + want))) return null;
+      }
+    }
+    return out;
   };
   const alike = (a: string[], b: string[], at: number, level: number) =>
     a.length === b.length && a.every((word, index) => strip(word, at + index, level) === strip(b[index], at + index, level));
@@ -509,7 +538,9 @@ function match({ words, edits }: Entry, doc: Doc, start: number, end: number): K
             if (!fits(option, here, level)) continue;
             // 改的就是这一档不管的东西（. 改成 ?）：看不出改没改，算没改
             if (option !== old && level > 0 && alike(old, option, here, level)) continue;
-            const more = option === old ? [...left, { ...edit, from: here, to: here + old.length }] : left;
+            const now = option === old ? dress(old, edit.words, here, level) : [];
+            if (!now) continue;
+            const more = option === old ? [...left, { ...edit, from: here, to: here + old.length, words: now }] : left;
             const done = walk(index + 1, here + option.length, more);
             if (done) return done;
           }
@@ -524,11 +555,10 @@ function match({ words, edits }: Entry, doc: Doc, start: number, end: number): K
 
 export function createAdvice(): Advice {
   let kept = new Map<string, Entry>();
-  const advice: Advice = {
-    remember(doc, all, late = false, fresh = false) {
+  return {
+    remember(doc, all, late = false, before = []) {
       const told = bySentence(doc, all);
-      const old = fresh ? advice.recall(doc).filter((one) => one.edits.length > 0) : [];
-      const cleared = doc.sentences.filter((one) => overlaps(one, old) && !overlaps(one, told)).map((one) => ({ ...one, edits: [] }));
+      const cleared = doc.sentences.filter((one) => overlaps(one, before) && !overlaps(one, told)).map((one) => ({ ...one, edits: [] }));
       // 没错的先记：同一句写了两遍、只列了一遍的，以列出来的为准
       for (const { from, to, edits } of [...cleared, ...told]) {
         const words = doc.words.slice(from, to);
@@ -577,5 +607,4 @@ export function createAdvice(): Advice {
       return found.sort((a, b) => a.from - b.from);
     },
   };
-  return advice;
 }
