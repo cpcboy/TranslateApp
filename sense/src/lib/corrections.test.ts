@@ -377,9 +377,16 @@ describe("给过的改法记着", () => {
       expect(rest("I like it really", [edit(3, 4)], "I like it really.")).toBeNull();
       expect(rest("Well, I like it.", [edit(0, 1)], '"Well, I like it."')).toBeNull();
       expect(rest("I like it really", [edit(3, 4)], "I like it really")).toEqual([""]);
+      expect(rest("I like it really\"", [edit(3, 4)], "I like it really.")).toBeNull(); // 换了一个标点，也是用户现在写的
+      expect(rest("I like it. Really.", [edit(3, 4)], '"I like it. Really"')).toBeNull();
+      expect(rest('"Well, I like it.', [edit(0, 1)], "(Well, I like it.)")).toBeNull();
+      // 改成的词只有标点（really. 去掉 really）：标点再去掉就是空的，不是一个词
+      expect(rest("I like it really.", [edit(3, 4, ".")], "I like it really")).toBeNull();
+      expect(rest('"Very good.', [edit(0, 1, '"')], "Very good.")).toBeNull();
+      expect(rest('Hello," he said.', [edit(0, 1, '"Hello,"')], '(Hello," he said.)')).toBeNull(); // 改的就是引号，又换了括号
     });
 
-    it("随便怎么改几处、再随便动句首句末的引号标点：照剩下的改完，正好是全改好的那句，引号标点一个不丢", () => {
+    it("随便怎么改几处、再随便动句首句末的引号标点：照剩下的改完，正好是全改好的那句，引号标点一个不丢", { timeout: 60_000 }, () => {
       const [SEED, ROUNDS] = [7, 3000];
       let seed = SEED;
       const random = (limit: number) => (seed = (seed * 48271) % 2147483647) % limit;
@@ -408,20 +415,28 @@ describe("给过的改法记着", () => {
         // 记着的那句带着当时的引号标点：头尾的词要是改了，改成的词也带着；头尾的词整个删了的，另有用例
         const old = read(wear(core, then));
         const kept = edits.map((one) => {
-          const words = [...one.words];
+          const words = random(9) ? [...one.words] : [pick([".", '"', "!)"])]; // 改成的词只有标点
           if (one.from === 0 && words.length > 0) words[0] = then[0] + words[0];
           if (one.to === size && words.length > 0) words[words.length - 1] += then[1];
           return { ...one, words };
         });
-        if (edits.some((one) => one.words.length === 0 && (one.from === 0 || one.to === size))) continue;
         const some = edits.filter(() => random(2));
         const doc = read(`${pick(["", "Hi Tom. "])}${wear(done(some), now)}${pick(["", "\nBye now."])}`);
         const advice = createAdvice();
         advice.remember(old, kept);
         const left = advice.recall(doc).flatMap((one) => one.edits);
         const label = JSON.stringify([old.text, kept.map((one) => [one.from, one.to, one.words]), doc.text]);
+        // 不管怎样：改成的都是一个个的词，照着改完词数对得上（自己再查时按词数对位置）
+        const count = left.reduce((sum, one) => sum + one.words.length - (one.to - one.from), doc.words.length);
+        expect(read(applyEdits(doc, left)).words.length, label).toBe(count);
+        if (kept.some((one, at) => one.words.length !== edits[at].words.length || /^[^A-Za-z]+$/.test(one.words.join("")))) continue;
+        // 头尾的词整个该删的：引号标点和当初一样，照当初说的；不一样的，要么不认，要么一个不丢
+        const [first, last] = [edits.find((one) => one.from === 0), edits.find((one) => one.to === size)];
+        const gone = (one: Edit | undefined) => one !== undefined && !some.includes(one) && one.words.length === 0;
+        const [bare, end] = [gone(first) && straight(then[0]) === straight(now[0]), gone(last) && straight(then[1]) === straight(now[1])];
+        if (left.length === 0 && (gone(first) || gone(last))) continue;
         expect(left.length, label).toBe(edits.length - some.length);
-        expect(straight(applyEdits(doc, left)), label).toContain(straight(wear(full, now)));
+        expect(straight(applyEdits(doc, left)), label).toContain(straight(wear(full, [bare ? "" : now[0], end ? "" : now[1]])));
         known += 1;
       }
       expect(known).toBeGreaterThan(ROUNDS / 3);

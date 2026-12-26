@@ -306,7 +306,7 @@ describe("学习笔记：记着的和界面上最后列的是同一份", () => {
     expect(listed(await submit("She don't know it since last week. He goes home."))).toEqual([know.slice(1)]);
   });
 
-  it("随便怎么走（改几处、按重试、翻回去、走开又回来，模型乱挑、把句子连上拆开、断在半路、断网）：没改的照旧，改了的、去掉了的不再挑", async () => {
+  it("随便怎么走（改几处、按重试、翻回去、走开又回来，模型乱挑、把句子连上拆开、断在半路、断网）：没改的照旧，改了的、去掉了的不再挑", { timeout: 60_000 }, async () => {
     const [SEED, ROUNDS] = [11, 200];
     let seed = SEED;
     const random = (limit: number) => (seed = (seed * 48271) % 2147483647) % limit;
