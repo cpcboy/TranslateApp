@@ -4,6 +4,20 @@
 
 ## [Unreleased]
 
+### 修复 · 2026-12-26 — 长文分块上下文对齐、接缝去重与 4K 上限网关兜底加固
+
+**起因**：独立复核指出 `68c6515` 存在 1 项 P1 缺陷（单 `\n` 换行、超长单段或段落数不匹配时，`aligned_context_pair` 用独立字符窗口 `1200 / 1600` 分别截尾，在中英 3.5–4.5× 字符比下会造出严重错位的 1-shot 上下文示范）及 3 项 P2 边界缺口。
+
+**改了什么**
+- **严格对齐的滑动上下文（P1，`sense/src-tauri/src/commands/longtext.rs`）**：去掉会造出错位切片的独立字符截尾 `tail_window`，改为按估算自身 token 预算（`CONTEXT_TAIL_MAX_TOKENS = 1600`、`CONTEXT_WHOLE_MAX_TOKENS = 5000`）四级对齐：① 等数 `\n\n` 空行段落（末段过大时再尝试按末段内单 `\n` 行对齐）→ ② 等数单 `\n` 非空行（覆盖微信/钉钉/PDF 常见粘贴）→ ③ 预算内整块原文 + 译文完整传入（100% 语义对应）→ ④ 实在超预算且无法干净对齐则返回 `None`，绝不传错位示范。
+- **续译接缝去重加固（P2，`sense/src-tauri/src/commands/longtext.rs`）**：`SEAM_DEDUP_WINDOW` 从 `64` 提至 `320` 字符以覆盖英文整句从头重说；新增 `suffix_allowed` 保护，避免 `"第一章 概述"` 后接新行 `"\n第一章 概述与背景"` 时误吞 `\n`；`meets_threshold` 改为统计真实 CJK 字符（汉字/假名/谚文 ≥ 4，其余 ≥ 8），不再把带弯引号/重音字母的 4 字符西文短词误判为 CJK。
+- **4K `max_tokens` 网关 400 兜底（P2，`sense/src-tauri/src/providers/openai_compat.rs`）**：对拒收 `max_tokens: 8192` 的 4096 上限网关自动降为 `4096` 重试并按 `base_url|model` 缓存 15 分钟（`MAX_TOKENS_CAP_4096`），与 `reasoning` 400 兜底可任意顺序配合；明确排除上下文窗口/输入长度超限 400 防误缓存，取消中的重试不写缓存且统一返回取消结果。
+- **围栏代码块完整保留与注释清理（P2，`longtext.rs`、`store.ts`）**：`parse_fence_line` 改为遵守 CommonMark 0–3 个 ASCII 空格缩进（不再把代码块内 4 空格/Tab 缩进的字面 ```` ``` ```` 误判为闭合）；完整围栏代码块在 `SINGLE_SHOT_EST_LIMIT`（3600 token）内不被劈成未闭合半截；同步更新 `sense/src/lib/store.ts` 里的旧注释。
+
+**Review 与验证**：独立对抗复核（`code-reviewer`，Gemini 4 Neon / Extra High）两轮：第一轮指出 1 条 P1（`looks_like_max_tokens_rejection` 可能误伤上下文超限 400 污染 `MAX_TOKENS_CAP_4096`）与 2 条 P2（取消重试写缓存/露错、`parse_fence_line` 0–3 空格缩进），全部修复并补单测后第二轮 **NO_BLOCKERS**；独立质检（`verifier`）在隔离副本两轮均 7/7 **PASS**：`npm run typecheck`、`npm test`（45 文件 / 1132 用例）、`npm run build`、`cargo check --lib`（0 警告）、`cargo test`（507 用例，含 `longtext` 31、`openai_compat` 24）。
+
+**回滚**：`git revert 972b35a`（无数据迁移）。
+
 ### 修复 · 2026-12-26 — 长文翻译自动分块与截断续译，不再触到输出上限
 
 **起因**：负责人报告长文翻译会触发「译文触到输出上限，最后一段可能不完整。可以选中剩余部分再翻一次。」（`finish_reason = "length"`）。
