@@ -4,6 +4,8 @@
 
 ## [Unreleased]
 
+## [0.1.10] - 2026-12-25
+
 ### 修复 · 2026-12-25 — 照着学习笔记的改法改完，再查不会又说改错了
 
 **起因**：负责人报告「I revise the original text according to the example it provides, send it to it for translation again, and then it says the grammar I changed is wrong」。学习笔记上线时没有用 DeepSeek 跑过，这次补上了。
