@@ -6,6 +6,14 @@
 
 ## [0.1.11] - 2026-12-26
 
+### 正式发布 · 2026-12-26 — GitHub Release `v0.1.11`
+
+- 经负责人当次明确授权（「push and publish」）。把 `db2676c..ffab8d8` 快进推送到 `origin/main`（未用 `--force`），在干净临时 worktree 内以 `release.sh --notes-file dist-release/notes-v0.1.11.md --publish --yes` 发布 **`v0.1.11`（Latest）**：`https://github.com/cpcboy/TranslateApp/releases/tag/v0.1.11`（标签指向 `ffab8d8`，发布时间 `2026-12-26T18:00:05Z`）。
+- 发布前终检（对象均为版本号升至 `0.1.11` 后的同一提交 `ffab8d8`）：独立跨模型终检（`code-reviewer`，Gemini 4 Neon / Extra High）**PASS / NO_BLOCKERS**；独立质检（`verifier`，隔离克隆）8/8 **PASS**（五处版本声明一致、更新说明与 `CHANGELOG.md` 事实核对、`tauri.conf.json` 安全开关、`tsc`、Vitest 1132、`cargo check --lib --offline --locked` 0 警告、`cargo test --offline --locked` 507）。
+- 发布脚本内 `tsc --noEmit`、Vitest 45 文件 / 1132 用例、`cargo test --locked` 507 用例全过；`darwin-aarch64`（`arm64`，`sense-ocr` minOS `13.0`）与 `darwin-x86_64`（`x86_64`，`sense-ocr` minOS `13.0`）双架构均以 `SENSE Dev`（`9F6C3A9CDDC20D25411694388609F1D87B3EA4F0`）签名并绑定版本 `0.1.11` 用更新私钥签名验签通过；线上 `latest.json`（版本 `0.1.11`）和两个安装包下载回来用应用内置公钥复验通过。`SENSE_0.1.11_aarch64.app.tar.gz` 6,981,269 字节 / SHA-256 `43aa35b8b534ee8dca4459a137f1a2f82d31e5f392a6e724e32d730d8654e702`；`SENSE_0.1.11_x64.app.tar.gz` 7,662,081 字节 / SHA-256 `ce0ed24e0e04af3c27c89378c040d147967e5a20565da6fba531b3bd503b4032`。
+- 同步将本机 `/Applications/SENSE.app` 更新为此次发布的 `0.1.11` 签名 `aarch64` 包（旧包备份于 `~/cpcsoft/SENSE-app-backups/SENSE-0.1.10-before-v0.1.11.app`），`codesign --verify --deep --strict` 通过、版本号 `0.1.11`、进程存活。
+- 没验证：真实远端 `deepseek-flash` 超长文实测（未擅自动用生产 Key 计费）、真机从 `0.1.10` 自动更新到 `0.1.11` 的过程。
+
 ### 修复 · 2026-12-26 — 长文分块上下文对齐、接缝去重与 4K 上限网关兜底加固
 
 **起因**：独立复核指出 `68c6515` 存在 1 项 P1 缺陷（单 `\n` 换行、超长单段或段落数不匹配时，`aligned_context_pair` 用独立字符窗口 `1200 / 1600` 分别截尾，在中英 3.5–4.5× 字符比下会造出严重错位的 1-shot 上下文示范）及 3 项 P2 边界缺口。
