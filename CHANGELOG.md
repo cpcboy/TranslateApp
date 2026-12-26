@@ -4,6 +4,27 @@
 
 ## [Unreleased]
 
+### 修复 · 2026-12-26 — 长文翻译自动分块与截断续译，不再触到输出上限
+
+**起因**：负责人报告长文翻译会触发「译文触到输出上限，最后一段可能不完整。可以选中剩余部分再翻一次。」（`finish_reason = "length"`）。
+
+**根因**：`sense/src-tauri/src/commands/longtext.rs` 以前整篇一次发、`max_tokens = 8192`（与 DeepSeek 非思考模式等主流接口上限一致）；一旦文章较长、中译英膨胀明显、或所用模型（如本地 Ollama）自身输出上限更低，单次输出超过上限就会被截断。
+
+**改了什么**
+- **按段无损分块 + 滑动多轮上下文**（`sense/src-tauri/src/commands/longtext.rs`、`sense/src-tauri/src/providers/openai_compat.rs`）：
+  - 短中篇（保守估算输出 ≤ 3600 token）保持整篇单次发送，系统提示词与请求体逐字节不变，零额外开销。
+  - 更长的文本按「空行（尽量不拆开 Markdown 围栏代码块）→ 换行 → 句末标点（保护小数、版本号与常见缩写）→ 子句 / 空格 → UTF-8 字符边界」层级无损切块，目标每块约 2400 token，极短尾段在安全阈值内自动合并。
+  - 从第 2 块起，按标准多轮 `user` / `assistant` 对携带前一块末尾对齐的「原文 + 译文」上下文（受字符上限约束），保持术语、人名、指代与风格前后一致；每块仍经 `sense://longtext-delta` 全程流式推送，`StreamJoiner` 规整块间换行并保证所有增量拼合结果与终值 `LongTextResult.text` 逐字节一致，且块间分隔符只在下一块真正吐出内容前发出（停止或出错不留悬空空行）。
+- **截断自动续译兜底**：即使单块仍命中 `finish_reason = "length"`（例如低上限本地模型或极端语种膨胀），自动发起多轮续译（每块上限 5 轮），经 `SeamDeduplicator` 实时剥离接缝处模型偶发的复读词句（CJK ≥ 4 字 / 纯 ASCII ≥ 8 字符，保护合法新段落 `\n\n` 与正常短词，出错断流前也会刷出缓冲中的非重复前缀），并加退化死复读检测（`is_degenerate_repetition`）防空耗。
+- **绝不假装成功**：`openai_compat::stream_chat_adaptive_allow_empty` 向续译层保留真实的 `finish_reason` 与 `done`——只有明确 `finish_reason = "stop"` 的空续译才视作上一轮正好译到结尾；未收到 `[DONE]` 的提前断流按 `incomplete` 上报；无 `stop` 的空 `[DONE]`、续译耗尽或停滞则如实上报 `truncated = true` 并停止后续分块，绝不跳过缺失中段。
+- **开发用 mock 同步**（`sense/tools/mock-provider.mjs` / `mock-provider.d.mts` / `mockProvider.test.ts`）：支持多轮上下文取最后一条 `user`、识别续译指令（`LONG_CONTINUE_MARKER`），新增 `LONG_LIMIT` 环境变量模拟单次输出上限截断，并由 `mockProvider.test.ts` 锁定标记同步。
+
+**影响面**：仅长文翻译后端请求链路与本地 mock 工具；前端 `LongTextView` / `store.ts` / IPC 协议与 `SENSE-v1.0/spec/` 契约均未改动，无新增依赖，无数据迁移。
+
+**Review 与验证**：独立对抗复核（`code-reviewer`，Gemini 4 Neon / Extra High）两轮：第一轮指出 1 条 P1（续译 `Err(ChatError::Empty)` 会伪造 `stop/done`，在提前空断流时违反「不许假装成功」）及 4 条可改进 P2（未 trim 尾部换行、`SeamDeduplicator` `\n\n` 标题碰撞与出错前冲刷、测试覆盖），全部修复后第二轮 **NO_BLOCKERS**；独立质检（`verifier`）在隔离副本实跑 7/7 全绿：`npm run typecheck`、`npm test`（45 文件 / 1132 用例）、`npm run build`、`cargo check --lib`（0 警告）、`cargo test`（502 用例，含 29 个 `longtext` 单测与本地假 SSE 集成用例）。
+
+**回滚**：`git revert 68c6515`（无数据迁移）。
+
 ## [0.1.10] - 2026-12-25
 
 ### 正式发布 · 2026-12-25 — GitHub Release `v0.1.10`
