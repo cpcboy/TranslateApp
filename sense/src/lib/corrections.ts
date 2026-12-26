@@ -6,7 +6,7 @@
  * 两条改法合在一起不成句（sells … has sold … since 2015）。现在以整句为准：
  * - 模型给出改好的整句，几条改法合起来必须正好等于它，对不上就按整句重新比出来（editsFrom）；
  * - 改好的句子自己再查一遍，又挑出来的并进原来那条（compose）；
- * - 给过的改法记着，用户照着改了的句子不再挑（createAdvice）。
+ * - 给过的改法记着，用户照着改了的句子不再挑（createAdvice）。记的就是界面上最后列的那份（useStudyNotes 的 keep）。
  *
  * 位置一律按「第几个词」算，词就是空白隔开的一串字（标点跟着它挨着的词）。不按第几个字符算：
  * 删一个逗号、I'm 改成 I am、空格多一个少一个，按字符算处处要猜空格归谁，猜错就把两个词粘在一起。
@@ -424,8 +424,11 @@ export type Known = Range & { edits: Edit[] };
 
 /** 给过的改法。照着改了的句子（全改了、只改了几处）都认得，剩下没改的还是那几条，不再重新挑 */
 export type Advice = {
-  /** `late`：回复到的时候用户已经换了一篇。同一句有更新的说法，就不抢在它前面 */
-  remember: (doc: Doc, edits: Edit[], late?: boolean) => void;
+  /**
+   * `edits` 是界面上列的那份。`late`：用户已经换了一篇，同一句有更新的说法，就不抢在它前面。
+   * `fresh`：用户要求重新看了一遍、也看全了：以前说有错、这次没说的句子记成没错，下次不再提。
+   */
+  remember: (doc: Doc, edits: Edit[], late?: boolean, fresh?: boolean) => void;
   /** `fresh`：一处都还没照着改的不算（用户要求重新看一遍） */
   recall: (doc: Doc, fresh?: boolean) => Known[];
 };
@@ -450,6 +453,8 @@ function bySentence(doc: Doc, edits: Edit[]): Known[] {
     .map((group) => ({ ...group, edits: edits.filter((edit) => group.from <= edit.from && edit.to <= group.to) }))
     .filter((group) => group.edits.length > 0);
 }
+
+const overlaps = (one: Range, others: Range[]) => others.some((other) => one.from < other.to && other.from < one.to);
 
 /** 一句里的词和改动的几处，位置从这句第一个词数起。`heads`：改没改都算上，这句可能以哪几个词开头 */
 type Entry = { words: string[]; edits: Edit[]; heads: Set<string> };
@@ -519,9 +524,13 @@ function match({ words, edits }: Entry, doc: Doc, start: number, end: number): K
 
 export function createAdvice(): Advice {
   let kept = new Map<string, Entry>();
-  return {
-    remember(doc, all, late = false) {
-      for (const { from, to, edits } of bySentence(doc, all)) {
+  const advice: Advice = {
+    remember(doc, all, late = false, fresh = false) {
+      const told = bySentence(doc, all);
+      const old = fresh ? advice.recall(doc).filter((one) => one.edits.length > 0) : [];
+      const cleared = doc.sentences.filter((one) => overlaps(one, old) && !overlaps(one, told)).map((one) => ({ ...one, edits: [] }));
+      // 没错的先记：同一句写了两遍、只列了一遍的，以列出来的为准
+      for (const { from, to, edits } of [...cleared, ...told]) {
         const words = doc.words.slice(from, to);
         const own = edits.map((edit) => ({ ...edit, from: edit.from - from, to: edit.to - from }));
         const key = plain(`${words.join(" ")}\n${changed(words, own).join(" ")}`);
@@ -568,4 +577,5 @@ export function createAdvice(): Advice {
       return found.sort((a, b) => a.from - b.from);
     },
   };
+  return advice;
 }

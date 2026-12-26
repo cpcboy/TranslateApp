@@ -381,6 +381,12 @@ describe("取学习笔记：重试与降级", () => {
     const half = [agree("don't know", "doesn't know", 1, "She don't know it since last week."), agree("He like", "He likes", 2, "He like tea.")];
     const tense = [agree("doesn't know", "hasn't known", 1, "She doesn't know it since last week.", "since 配完成时")];
     const answer = (corrections: object[], vocab: object[] = []) => sent(JSON.stringify({ english: true, corrections, vocab }));
+    /** 取来就记下，像界面那样（useStudyNotes 的 keep） */
+    const fetchAndKeep: typeof fetchStudyNotes = async (request, isCurrent, how) => {
+      const notes = await fetchStudyNotes(request, isCurrent, how);
+      how?.advice?.remember(read(request.text), notes.edits ?? []);
+      return notes;
+    };
     /** 照界面上列的一条条改 */
     const follow = (text: string, notes: StudyNotes, take = notes.issues.length) =>
       notes.issues.slice(0, take).reduce((now, item) => now.replace(item.fragment, item.replacement), text);
@@ -415,30 +421,30 @@ describe("取学习笔记：重试与降级", () => {
     it("模型下一次偏要挑自己给的写法：全照着改了的没有错，只改了一处的只剩没改的那处，说法不变", async () => {
       const advice = createAdvice();
       ipc.studyNotes.mockResolvedValueOnce(answer(half)).mockResolvedValueOnce(answer(tense)).mockResolvedValue(fine);
-      const first = await fetchStudyNotes({ text: LAZY, check: true }, undefined, { advice });
+      const first = await fetchAndKeep({ text: LAZY, check: true }, undefined, { advice });
       const picky = [agree("hasn't known", "didn't know", 1, "She hasn't known it since last week."), agree("likes tea", "likes the tea", 2, "He likes tea.")];
       for (const pressed of [false, true]) {
         ipc.studyNotes.mockReset().mockResolvedValue(answer(picky, [word()]));
-        const again = await fetchStudyNotes({ text: follow(LAZY, first), check: true }, undefined, { advice, pressed });
+        const again = await fetchAndKeep({ text: follow(LAZY, first), check: true }, undefined, { advice, pressed });
         expect(again).toMatchObject({ issues: [], droppedIssues: 0 });
         expect(again.vocab).toHaveLength(1);
         expect(ipc.studyNotes).toHaveBeenCalledTimes(1);
       }
       ipc.studyNotes.mockReset().mockResolvedValue(answer(picky.slice(0, 1)));
-      const partly = await fetchStudyNotes({ text: follow(LAZY, first, 1), check: true }, undefined, { advice });
+      const partly = await fetchAndKeep({ text: follow(LAZY, first, 1), check: true }, undefined, { advice });
       expect(partly.issues).toEqual([first.issues[1]]);
     });
 
     it("旁边新写的句子照样查；认得的那句不受牵连", async () => {
       const advice = createAdvice();
       ipc.studyNotes.mockResolvedValueOnce(answer(half)).mockResolvedValueOnce(answer(tense)).mockResolvedValue(fine);
-      await fetchStudyNotes({ text: LAZY, check: true }, undefined, { advice });
+      await fetchAndKeep({ text: LAZY, check: true }, undefined, { advice });
       const more = `Hi Tom. ${KNOWN} They was late.`;
       ipc.studyNotes
         .mockReset()
         .mockResolvedValueOnce(answer([agree("hasn't known", "didn't know", 2, "She hasn't known it since last week."), agree("They was", "They were", 4, "They was late.")]))
         .mockResolvedValue(answer([agree("hasn't known", "didn't know", 2, "She hasn't known it since last week.")]));
-      const notes = await fetchStudyNotes({ text: more, check: true }, undefined, { advice });
+      const notes = await fetchAndKeep({ text: more, check: true }, undefined, { advice });
       expect(notes.issues.map((item) => item.fragment)).toEqual(["They was"]);
       expect(ipc.studyNotes).toHaveBeenCalledTimes(2);
     });
@@ -446,9 +452,9 @@ describe("取学习笔记：重试与降级", () => {
     it("有一句只改了一半、旁边又有新的错：自己再查的是两处都改好的样子，跟用户改完会发来的一样", async () => {
       const advice = createAdvice();
       ipc.studyNotes.mockResolvedValueOnce(answer(half)).mockResolvedValueOnce(answer(tense)).mockResolvedValue(fine);
-      await fetchStudyNotes({ text: LAZY, check: true }, undefined, { advice });
+      await fetchAndKeep({ text: LAZY, check: true }, undefined, { advice });
       ipc.studyNotes.mockReset().mockResolvedValueOnce(answer([agree("They was", "They were", 1, "They was late.")])).mockResolvedValue(fine);
-      const notes = await fetchStudyNotes({ text: `They was late. ${LAZY}`, check: true }, undefined, { advice });
+      const notes = await fetchAndKeep({ text: `They was late. ${LAZY}`, check: true }, undefined, { advice });
       expect(notes.issues.map((item) => item.fragment)).toEqual(["They was", "don't know", "He like"]);
       expect(ipc.studyNotes.mock.calls[1][0].join(" ")).toBe(`They were late. ${KNOWN}`);
     });
@@ -461,10 +467,10 @@ describe("取学习笔记：重试与降级", () => {
         .mockResolvedValueOnce(answer([fix([issue({ fragment: "rained.", replacement: "rained," })], 1, "Although it rained."), agree("We go", "We went", 2, "We go out yesterday.")]))
         .mockResolvedValueOnce(answer([fix([issue({ fragment: "We", replacement: "we" })], 1, "Although it rained, We went out yesterday.")]))
         .mockResolvedValue(fine);
-      const notes = await fetchStudyNotes({ text, check: true }, undefined, { advice });
+      const notes = await fetchAndKeep({ text, check: true }, undefined, { advice });
       expect(follow(text, notes)).toBe(joined);
       ipc.studyNotes.mockReset().mockResolvedValue(answer([agree("rained, we", "rained; we", 1, joined)]));
-      expect((await fetchStudyNotes({ text: joined, check: true }, undefined, { advice })).issues).toEqual([]);
+      expect((await fetchAndKeep({ text: joined, check: true }, undefined, { advice })).issues).toEqual([]);
     });
 
     it("再查时一处改动从前一句跨到后一句：不能悄悄丢了", async () => {
@@ -508,7 +514,7 @@ describe("取学习笔记：重试与降级", () => {
         const advice = createAdvice();
         nags = 2;
         sent = 0;
-        const first = await fetchStudyNotes({ text, check: true }, undefined, { advice });
+        const first = await fetchAndKeep({ text, check: true }, undefined, { advice });
         if (first.issues.length === 0 || first.issues.some((item) => item.times)) continue;
         checked += 1;
         const places = first.issues.map((item) => ({ item, at: findWhole(text, item.fragment) })).sort((x, y) => y.at - x.at);
@@ -517,7 +523,7 @@ describe("取学习笔记：重试与降级", () => {
         const before = read(text);
         const ours = read(applyEdits(before, first.edits ?? []));
         nags = 1;
-        const again = await fetchStudyNotes({ text: fixed, check: true }, undefined, { advice });
+        const again = await fetchAndKeep({ text: fixed, check: true }, undefined, { advice });
         // 发回来的那段里，改过的句子（和原来哪句都不一样）一个词都不许再动
         const now = read(fixed);
         const old = before.sentences.map((one) => before.words.slice(one.from, one.to).join(" "));
@@ -533,14 +539,14 @@ describe("取学习笔记：重试与降级", () => {
     it("认得的那句只改了一半，再查时又在别处挑出错来：各列各的，不重复", async () => {
       const advice = createAdvice();
       ipc.studyNotes.mockResolvedValueOnce(answer(half)).mockResolvedValueOnce(answer(tense)).mockResolvedValue(fine);
-      await fetchStudyNotes({ text: LAZY, check: true }, undefined, { advice });
+      await fetchAndKeep({ text: LAZY, check: true }, undefined, { advice });
       const text = `They was late. ${LAZY}`;
       ipc.studyNotes
         .mockReset()
         .mockResolvedValueOnce(answer([agree("They was", "They were", 1, "They was late.")]))
         .mockResolvedValueOnce(answer([agree("were late", "were very late", 1, "They were late.")]))
         .mockResolvedValue(fine);
-      const notes = await fetchStudyNotes({ text, check: true }, undefined, { advice });
+      const notes = await fetchAndKeep({ text, check: true }, undefined, { advice });
       expect(notes.issues.map((item) => item.fragment)).toEqual(["They was late", "don't know", "He like"]);
       expect(ipc.studyNotes.mock.calls[2][0].join(" ")).toBe(`They were very late. ${KNOWN}`);
     });
@@ -548,12 +554,12 @@ describe("取学习笔记：重试与降级", () => {
     it("原句再发来一次：同样的话给同样的说法；按了重试才重新看", async () => {
       const advice = createAdvice();
       ipc.studyNotes.mockResolvedValueOnce(answer(half)).mockResolvedValueOnce(answer(tense)).mockResolvedValue(fine);
-      const first = await fetchStudyNotes({ text: LAZY, check: true }, undefined, { advice });
+      const first = await fetchAndKeep({ text: LAZY, check: true }, undefined, { advice });
       const other = [agree("don't know", "didn't know", 1, "She don't know it since last week.")];
       ipc.studyNotes.mockReset().mockResolvedValue(answer(other));
-      expect((await fetchStudyNotes({ text: LAZY, check: true }, undefined, { advice })).issues).toEqual(first.issues);
+      expect((await fetchAndKeep({ text: LAZY, check: true }, undefined, { advice })).issues).toEqual(first.issues);
       ipc.studyNotes.mockReset().mockResolvedValueOnce(answer(other)).mockResolvedValue(fine);
-      expect((await fetchStudyNotes({ text: LAZY, check: true }, undefined, { advice, pressed: true })).issues[0].replacement).toBe("didn't know");
+      expect((await fetchAndKeep({ text: LAZY, check: true }, undefined, { advice, pressed: true })).issues[0].replacement).toBe("didn't know");
     });
   });
 });

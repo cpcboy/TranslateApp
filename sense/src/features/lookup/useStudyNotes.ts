@@ -1,6 +1,6 @@
 import { useEffect, useSyncExternalStore } from "react";
 import { useLookup } from "../../lib/store";
-import { createAdvice } from "../../lib/corrections";
+import { createAdvice, read } from "../../lib/corrections";
 import { combine, fetchStudyNotes, issuesWhole, wordsWhole, type StudyNotes, type StudyRequest } from "../../lib/studyNotes";
 
 export type StudyState =
@@ -82,10 +82,18 @@ export function forgetStudyNotes(): void {
   notify();
 }
 
+/**
+ * 界面上列的是哪份，就记哪份：没被采纳的不能记（记了，下次就按没给用户看过的说法来），翻回以前查过的那段，又以当时列的为准。
+ * `late`：回复到的时候界面上已经是别的一篇。`fresh`：是重新看全了的一份，没再提的就是没错
+ */
+function keep(request: StudyRequest, notes: StudyNotes, late = false, fresh = false) {
+  if (request.check) advice.remember(read(request.text), notes.edits ?? [], late, fresh);
+}
+
 /** 手上有笔记时又问来一份：怎么合见 combine；有一部分还是原来的，说明为什么 */
-function settle(kept: StudyNotes | null, notes: StudyNotes, pressed: boolean): StudyState {
+function settle(kept: StudyNotes | null, notes: StudyNotes, pressed: boolean): Extract<StudyState, { status: "done" }> {
   if (!kept) return { status: "done", notes };
-  const say = (merged: StudyNotes, message: string): StudyState => ({
+  const say = (merged: StudyNotes, message: string): ReturnType<typeof settle> => ({
     status: "done",
     notes: merged,
     again: { message, failed: false },
@@ -128,9 +136,14 @@ function ask(request: StudyRequest, source: string, pressed = false) {
   put(key, kept ? { status: "done", notes: kept, again: "loading" } : { status: "loading" });
   // 上次确认过是英文的还算数：刚开始重新翻译、语种还没发来时点「重试」，手上没有这一条
   const known = before?.status === "done" && before.notes.disputed;
-  void fetchStudyNotes(known ? { ...request, confirmed: true } : request, wanted, { advice, pressed }).then(
+  const fresh = pressed && kept !== null;
+  void fetchStudyNotes(known ? { ...request, confirmed: true } : request, wanted, { advice, pressed, fresh }).then(
     (notes) => {
-      if (my === era) put(key, settle(kept, notes, pressed));
+      if (my !== era) return;
+      const state = settle(kept, notes, pressed);
+      // 界面用的是这次列的、又列全了，才能说没再提的都没错
+      keep(request, state.notes, !wanted(), fresh && state.notes.edits === notes.edits && issuesWhole(notes) && !notes.capped);
+      put(key, state);
     },
     (err) => {
       if (my !== era) return;
@@ -176,6 +189,10 @@ export function useStudyNotes(
 
   const shown = wantedNow ?? { text: source, check: true, confirmed };
   const state = cache.get(keyOf(shown)) ?? null;
+  // 换到一段以前查过的：正在重新翻译时也已经摆出来了，不等译完
+  useEffect(() => {
+    if (state?.status === "done") keep(shown, state.notes);
+  }, [keyOf(shown)]);
   return {
     // 上一次的报错说的是上一次的事，正在重新翻译时不留着；停了、断网了还是要说，不能悄悄没了
     study: busy && state?.status === "error" ? null : state,

@@ -262,16 +262,17 @@ const RECHECKS = 2;
  * 网络错误不重试，直接抛。`isCurrent` 为 false（用户已经换了一篇）时不再发后面的请求。
  *
  * 头一次用温度 0：同样的句子要给同样的说法。`pressed`（用户按了「重试」）才用 0.3，要的就是换个眼光再看一遍。
- * `advice` 是以前给过的改法；照着改了的句子不再挑，这次给的也记进去。
+ * `fresh`：手上有一份、用户要求重新看，还没照着改的句子才重新挑；断网以后点「重试」只是再问一次，不算。
+ * `advice` 是以前给过的改法，照着改了的句子不再挑。这里只查不记：这一份界面上用不用，要等 useStudyNotes 合过才知道。
  */
 export async function fetchStudyNotes(
   request: StudyRequest,
   isCurrent: () => boolean = () => true,
-  { advice, pressed = false }: { advice?: Advice; pressed?: boolean } = {},
+  { advice, pressed = false, fresh = pressed }: { advice?: Advice; pressed?: boolean; fresh?: boolean } = {},
 ): Promise<StudyNotes> {
   const notes = await firstLook(request, isCurrent, pressed ? 0.3 : 0);
   if (!request.check || !notes.english) return notes;
-  return standBy(request, notes, isCurrent, advice, pressed);
+  return standBy(request, notes, isCurrent, advice, fresh);
 }
 
 /** 发一次、校验一次。`words` 为 false 只查写法 */
@@ -314,10 +315,10 @@ async function standBy(
   notes: StudyNotes,
   isCurrent: () => boolean,
   advice: Advice | undefined,
-  pressed: boolean,
+  fresh: boolean,
 ): Promise<StudyNotes> {
   const doc = read(request.text);
-  const known = advice?.recall(doc, pressed) ?? [];
+  const known = advice?.recall(doc, fresh) ?? [];
   const outside = (ranges: Range[]) => (edit: Edit) => !ranges.some((range) => overlaps(edit, range));
   let mine = (notes.edits ?? []).filter(outside(known));
   const all = () => [...known.flatMap((one) => one.edits), ...mine].sort((a, b) => a.from - b.from);
@@ -334,7 +335,6 @@ async function standBy(
   }
 
   const edits = all();
-  advice?.remember(doc, edits, !isCurrent());
   const issues = listIssues(doc, edits);
   return { ...notes, edits, issues: issues.slice(0, MAX_ISSUES), capped: notes.capped || issues.length > MAX_ISSUES };
 }
