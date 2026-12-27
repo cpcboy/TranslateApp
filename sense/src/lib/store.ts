@@ -1,5 +1,6 @@
 import { create } from "zustand";
 import { parseCorrection, type Correction } from "./correction";
+import { buildTextHistoryInput, buildWordHistoryInput, registerTextHistory } from "./history";
 import { api, onDelta, type LanguagePair, type LookupError } from "./ipc";
 import { parsePair } from "./languages";
 import { isLongText, routeOf, type Route } from "./route";
@@ -145,14 +146,32 @@ export const useLookup = create<LookupState>((set, get) => ({
       const result = await api.translateText(text, requestId);
       if (my !== epoch) return;
       flush();
+      const resolvedLang = parsePair(result) ?? get().longLang;
       set({
         status: "done",
         longText: result.text,
         longTruncated: result.truncated,
         longIncomplete: result.incomplete,
-        longLang: parsePair(result) ?? get().longLang,
+        longLang: resolvedLang,
         longBusy: false,
       });
+      // 只有写完且有内容才进学习历史（用户点停止或中途异常中断的不污染 100 条复习记录）
+      if (!result.incomplete && result.text.trim().length > 0 && typeof api.saveHistory === "function") {
+        void api
+          .saveHistory(
+            buildTextHistoryInput({
+              source: text,
+              text: result.text,
+              languages: resolvedLang,
+              model: result.model,
+              truncated: result.truncated,
+            }),
+          )
+          .then((id) => {
+            if (typeof id === "number") registerTextHistory(text, result.text, id);
+          })
+          .catch(() => {});
+      }
     } catch (err) {
       if (my !== epoch) return;
       // 断流前已收到、还在合流缓冲里的部分也要上屏；界面会把它标成「不完整」
@@ -316,6 +335,20 @@ export const useLookup = create<LookupState>((set, get) => ({
         partial: null,
         meta: { ...parsed.meta, firstSenseMs },
       });
+      if (typeof api.saveHistory === "function") {
+        void api
+          .saveHistory(
+            buildWordHistoryInput({
+              query: word,
+              entry: parsed.entry,
+              warnings: parsed.warnings,
+              untranslated: parsed.untranslated,
+              correction: parsed.correction,
+              model: parsed.meta.model,
+            }),
+          )
+          .catch(() => {});
+      }
     } catch (err) {
       if (my !== epoch) return;
       set({ status: "error", error: toLookupError(err) });

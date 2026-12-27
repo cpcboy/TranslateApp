@@ -18,9 +18,14 @@ vi.mock("react", async (importOriginal) => ({
   },
 }));
 
-const lib = vi.hoisted(() => ({ fetchStudyNotes: vi.fn() }));
+const lib = vi.hoisted(() => ({ fetchStudyNotes: vi.fn(), updateHistoryStudyNotes: vi.fn(async () => true) }));
 vi.mock("../../lib/studyNotes", async (original) => ({ ...(await original<object>()), ...lib }));
+vi.mock("../../lib/ipc", async (original) => {
+  const actual = await original<typeof import("../../lib/ipc")>();
+  return { ...actual, api: { ...actual.api, updateHistoryStudyNotes: lib.updateHistoryStudyNotes } };
+});
 
+import { registerTextHistory } from "../../lib/history";
 import { useLookup } from "../../lib/store";
 import { forgetStudyNotes, useStudyNotes } from "./useStudyNotes";
 
@@ -555,5 +560,21 @@ describe("useStudyNotes", () => {
     await settle();
     expect(translated(A).study).toMatchObject({ status: "done" });
     expect(calls).toHaveLength(2);
+  });
+
+  it("学习笔记不论先到还是后到，都会回写到对应的翻译历史记录", async () => {
+    lib.updateHistoryStudyNotes.mockClear();
+
+    // 情况 1：历史记录先落库，学习笔记异步后到
+    registerTextHistory(A, "译文 A", 101);
+    translated(A, {}, "译文 A");
+    calls[0].ok(notes("resilient"));
+    await settle();
+    expect(lib.updateHistoryStudyNotes).toHaveBeenCalledWith(101, expect.stringContaining('"resilient"'));
+
+    // 情况 2：学习笔记已命中缓存，之后再次翻译同一句并落库为新历史 id
+    lib.updateHistoryStudyNotes.mockClear();
+    registerTextHistory(A, "译文 A", 102);
+    expect(lib.updateHistoryStudyNotes).toHaveBeenCalledWith(102, expect.stringContaining('"resilient"'));
   });
 });

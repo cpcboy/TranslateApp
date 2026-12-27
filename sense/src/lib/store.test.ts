@@ -14,6 +14,7 @@ const mocks = vi.hoisted(() => ({
   lookup: vi.fn(),
   cancelTranslate: vi.fn(async () => {}),
   invalidateLookup: vi.fn(async () => {}),
+  saveHistory: vi.fn(async () => 1),
 }));
 
 vi.mock("@tauri-apps/api/event", () => ({
@@ -32,6 +33,7 @@ vi.mock("./ipc", () => ({
     lookup: mocks.lookup,
     cancelTranslate: mocks.cancelTranslate,
     invalidateLookup: mocks.invalidateLookup,
+    saveHistory: mocks.saveHistory,
   },
   onDelta: vi.fn(async (handler: (payload: unknown) => void) => {
     if (mocks.holdDeltaListen) await mocks.holdDeltaListen;
@@ -774,5 +776,98 @@ describe("routeInput：查词卡还是普通翻译", () => {
     answer(plan(true));
     expect(await long).toBe("long");
     expect(await word).toBeNull();
+  });
+});
+
+describe("历史记录自动写入", () => {
+  it("查词成功（含缓存命中）写入 word 历史；失败或被改走整句翻译时不写 word 历史", async () => {
+    const raw = JSON.stringify(makeEntry("charge", "en"));
+    mocks.lookup.mockResolvedValueOnce({
+      raw,
+      source: "cache",
+      model: "deepseek-chat",
+      first_delta_ms: 0,
+      total_ms: 0,
+      finish_reason: "cache",
+    });
+
+    await useLookup.getState().run("charge");
+    expect(mocks.saveHistory).toHaveBeenCalledTimes(1);
+    expect(mocks.saveHistory).toHaveBeenCalledWith(
+      expect.objectContaining({
+        kind: "word",
+        sourceText: "charge",
+        headword: "charge",
+        model: "deepseek-chat",
+        untranslated: false,
+      }),
+    );
+
+    mocks.saveHistory.mockClear();
+    mocks.lookup.mockRejectedValueOnce({ code: "network", message: "断网了" });
+    await useLookup.getState().run("offline");
+    expect(mocks.saveHistory).not.toHaveBeenCalled();
+
+    mocks.saveHistory.mockClear();
+    mocks.lookup.mockResolvedValueOnce({
+      raw: JSON.stringify({ kind: "sentence" }),
+      source: "network",
+      model: "deepseek-chat",
+      first_delta_ms: 10,
+      total_ms: 20,
+      finish_reason: "stop",
+    });
+    mocks.translateText.mockResolvedValueOnce({
+      text: "你好世界",
+      truncated: false,
+      incomplete: null,
+      model: "deepseek-chat",
+      source: { code: "en", name: "英文", native: "English" },
+      source_confident: true,
+      target: ZH,
+    });
+    await useLookup.getState().run("Hello world");
+    expect(mocks.saveHistory).toHaveBeenCalledTimes(1);
+    expect(mocks.saveHistory).toHaveBeenCalledWith(
+      expect.objectContaining({
+        kind: "text",
+        sourceText: "Hello world",
+        resultText: "你好世界",
+        model: "deepseek-chat",
+      }),
+    );
+  });
+
+  it("长文翻译完成时写入 text 历史（保留 truncated 标记）；用户停止或异常中断的不写入", async () => {
+    mocks.translateText.mockResolvedValueOnce({
+      text: "完整译文",
+      truncated: true,
+      incomplete: null,
+      model: "deepseek-chat",
+      source: { code: "en", name: "英文", native: "English" },
+      source_confident: true,
+      target: ZH,
+    });
+    await useLookup.getState().runLong("Long passage here.");
+    expect(mocks.saveHistory).toHaveBeenCalledTimes(1);
+    expect(mocks.saveHistory).toHaveBeenCalledWith(
+      expect.objectContaining({
+        kind: "text",
+        sourceText: "Long passage here.",
+        resultText: "完整译文",
+        truncated: true,
+        model: "deepseek-chat",
+      }),
+    );
+
+    mocks.saveHistory.mockClear();
+    mocks.translateText.mockResolvedValueOnce({
+      text: "半截译文",
+      truncated: false,
+      incomplete: "你点了停止",
+      model: "deepseek-chat",
+    });
+    await useLookup.getState().runLong("Stopped passage.");
+    expect(mocks.saveHistory).not.toHaveBeenCalled();
   });
 });

@@ -36,6 +36,8 @@ pub fn request_screen_permission() -> bool {
     unsafe { CGRequestScreenCaptureAccess() }
 }
 
+use crate::cache::{Cache, HistorySaveInput};
+use crate::commands::history::HISTORY_CHANGED_EVENT;
 use crate::commands::language::load_pref;
 use crate::lang::{self, Lang};
 use crate::providers::openai_compat;
@@ -909,7 +911,11 @@ pub async fn retranslate_capture(
         return Ok(());
     }
     let translate_ms = tr_started.elapsed().as_millis();
+    let translated_model = translated.as_ref().ok().map(|s| s.model.clone()).unwrap_or_default();
     let (failure, notice) = settle(translated.map(|s| s.notice), None);
+    if failure.is_none() {
+        record_capture_history(&app, &snap.raw_blocks, &blocks, Some(target.code), translated_model);
+    }
     trace(
         &app,
         format!(
@@ -1859,6 +1865,7 @@ async fn finish_capture_blocks(
     let mut blocks = raw_blocks.clone();
     let mut telemetry_line = String::new();
     let mut chosen_code: Option<String> = None;
+    let mut translated_model = String::new();
     let mut is_mixed = false;
 
     if !generation.is_some_and(superseded) {
@@ -1928,6 +1935,7 @@ async fn finish_capture_blocks(
             let translate_ms = tr_started.elapsed().as_millis();
             match &translated {
                 Ok(stats) => {
+                    translated_model = stats.model.clone();
                     telemetry_line = format!(
                         "translate_ms={translate_ms} ttft_ms={:?} reasoning_chunks={} requests={} retries={} failed={}",
                         stats.ttft_ms, stats.reasoning_chunks, stats.requests, stats.retries, stats.failed
@@ -1946,6 +1954,10 @@ async fn finish_capture_blocks(
 
     if generation.is_some_and(superseded) || state.translate_seq.load(Ordering::SeqCst) != initial_seq {
         return Ok(0);
+    }
+
+    if failure.is_none() {
+        record_capture_history(app, &raw_blocks, &blocks, chosen_code.as_deref(), translated_model);
     }
 
     if let Ok(mut slot) = state.snapshot.lock() {
@@ -2018,6 +2030,74 @@ async fn finish_capture_blocks(
     trace(app, format!("{done_summary} actual_win={actual:?}"));
 
     Ok(blocks.len())
+}
+
+/// 构造截屏翻译的历史入参；没有真正译出任何块时返回 None，不污染 100 条学习历史。
+fn build_capture_history_input(
+    raw_blocks: &[Block],
+    blocks: &[Block],
+    target_code: Option<&str>,
+    model: String,
+) -> Option<HistorySaveInput> {
+    if raw_blocks.len() != blocks.len() || !blocks.iter().any(|b| b.translated && !b.unchanged) {
+        return None;
+    }
+    let mut sources = Vec::new();
+    let mut results = Vec::new();
+    for (raw, translated) in raw_blocks.iter().zip(blocks.iter()) {
+        let src = raw.text.trim();
+        let dst = translated.text.trim();
+        if src.is_empty() && dst.is_empty() {
+            continue;
+        }
+        sources.push(src);
+        results.push(if dst.is_empty() { src } else { dst });
+    }
+    let source_text = sources.join("\n");
+    let result_text = results.join("\n");
+    if source_text.trim().is_empty() || result_text.trim().is_empty() {
+        return None;
+    }
+    let partial = blocks.iter().any(|b| !b.translated);
+    let detected = lang::detect(&source_text);
+    let target = target_code.and_then(lang::lang_by_code);
+    Some(HistorySaveInput {
+        kind: "capture".to_string(),
+        source_text,
+        result_text,
+        headword: None,
+        payload_json: None,
+        study_notes_json: None,
+        source_lang: detected.lang.map(|l| l.code.to_string()),
+        source_lang_name: detected.lang.map(|l| l.name.to_string()),
+        source_confident: detected.confident && detected.lang.is_some(),
+        target_lang: target.map(|l| l.code.to_string()),
+        target_lang_name: target.map(|l| l.name.to_string()),
+        model,
+        truncated: partial,
+        untranslated: false,
+    })
+}
+
+fn record_capture_history(
+    app: &AppHandle,
+    raw_blocks: &[Block],
+    blocks: &[Block],
+    target_code: Option<&str>,
+    model: String,
+) {
+    let Some(cache) = app.try_state::<Cache>() else {
+        return;
+    };
+    let Some(input) = build_capture_history_input(raw_blocks, blocks, target_code, model) else {
+        return;
+    };
+    match cache.save_history(&input) {
+        Ok(_) => {
+            let _ = app.emit(HISTORY_CHANGED_EVENT, ());
+        }
+        Err(err) => eprintln!("[sense] 保存截屏翻译历史失败：{err}"),
+    }
 }
 
 /// 仅供自动化验证（`SENSE_DEV_CAPTURE_PNG`）：把一张现成的 PNG 当作选区截图，
@@ -2916,6 +2996,7 @@ fn capture_system_prompt_for(target: &str, mixed: bool) -> String {
 
 struct TranslateStats {
     notice: Option<String>,
+    model: String,
     requests: usize,
     retries: usize,
     failed: usize,
@@ -3183,6 +3264,7 @@ async fn translate_blocks(
     apply_translations(blocks, outcome.translations);
     Ok(TranslateStats {
         notice,
+        model: provider.model.clone(),
         requests: outcome.requests,
         retries: outcome.retries,
         failed,
@@ -7159,6 +7241,65 @@ guard let img4 = ctx4.makeImage(), savePNG(img4, to: args[4]) else { exit(5) }
             "[R7-P2-PM] ± 负例画布绝不可误插 ±，命中 {:?}",
             false_pm
         );
+    }
+
+    #[test]
+    fn capture_history_builder_skips_untranslated_and_collects_translated_blocks() {
+        let make_block = |text: &str, translated: bool, unchanged: bool| Block {
+            text: text.to_string(),
+            x: 0.0,
+            y: 0.0,
+            w: 100.0,
+            h: 20.0,
+            line_h: 20.0,
+            translated,
+            unchanged,
+            lines: 1,
+            bg: None,
+            fg: None,
+            ink: None,
+            cover: None,
+            room: None,
+            room_left: None,
+            rtl: false,
+            target_rtl: false,
+            words: Vec::new(),
+        };
+
+        let raw = vec![
+            make_block("Hello world", false, false),
+            make_block("v1.0.0", false, false),
+        ];
+        // 没有任何块发生实际翻译（全 unchanged 或未译）：不写入学习历史
+        let unchanged_only = vec![
+            make_block("Hello world", true, true),
+            make_block("v1.0.0", true, true),
+        ];
+        assert!(build_capture_history_input(&raw, &unchanged_only, Some("zh"), "m".into()).is_none());
+
+        let translated = vec![
+            make_block("你好，世界", true, false),
+            make_block("v1.0.0", true, true),
+        ];
+        let input = build_capture_history_input(&raw, &translated, Some("zh"), "deepseek-chat".into())
+            .expect("有真实译出块时应构造历史入参");
+        assert_eq!(input.kind, "capture");
+        assert_eq!(input.source_text, "Hello world\nv1.0.0");
+        assert_eq!(input.result_text, "你好，世界\nv1.0.0");
+        assert_eq!(input.target_lang.as_deref(), Some("zh"));
+        assert_eq!(input.target_lang_name.as_deref(), Some("中文"));
+        assert_eq!(input.model, "deepseek-chat");
+        assert!(!input.truncated, "全部译出时不应标为不完整");
+
+        // 部分块未译出（保留原文）：必须标 truncated = true，绝不假装完整
+        let partial = vec![
+            make_block("你好，世界", true, false),
+            make_block("v1.0.0", false, false),
+        ];
+        let partial_input = build_capture_history_input(&raw, &partial, Some("zh"), "model-used".into())
+            .expect("部分译出仍应记入历史");
+        assert!(partial_input.truncated, "存在未译出块时必须标为可能不完整");
+        assert_eq!(partial_input.model, "model-used");
     }
 
 }

@@ -1,12 +1,13 @@
 import { useEffect, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
+import { HistoryView } from "./features/history/HistoryView";
 import { LookupView } from "./features/lookup/LookupView";
 import { SettingsView } from "./features/settings/SettingsView";
 import { UpdateBanner } from "./features/update/UpdateBanner";
 import { useUpdate } from "./features/update/useUpdate";
 import { ResizeHandles } from "./features/window/ResizeHandles";
 import { WindowControls } from "./features/window/WindowControls";
-import { api, onHotkeyChanged } from "./lib/ipc";
+import { api, onHotkeyChanged, type HistoryKind } from "./lib/ipc";
 import { useSpeech } from "./lib/speech";
 import { routeInput, useLookup } from "./lib/store";
 import { UiScaleContext } from "./lib/uiScaleContext";
@@ -14,7 +15,7 @@ import { useUiScale } from "./lib/useUiScale";
 
 const isTauri = "__TAURI_INTERNALS__" in window;
 
-type View = "lookup" | "settings";
+type View = "lookup" | "history" | "settings";
 
 export default function App() {
   const [view, setView] = useState<View>("lookup");
@@ -99,9 +100,9 @@ export default function App() {
     const onKeyDown = (event: KeyboardEvent) => {
       // 中文输入法组字时按 Esc 是取消候选词，不该关窗口。
       if (event.isComposing || event.keyCode === 229) return;
-      if (event.key !== "Escape") return;
+      if (event.key !== "Escape" || event.defaultPrevented) return;
       event.preventDefault();
-      if (view === "settings") {
+      if (view === "settings" || view === "history") {
         setView("lookup");
         return;
       }
@@ -138,6 +139,9 @@ export default function App() {
                   <Tab active={view === "lookup"} onClick={() => setView("lookup")}>
                     查词
                   </Tab>
+                  <Tab active={view === "history"} onClick={() => setView("history")}>
+                    历史
+                  </Tab>
                   <Tab active={view === "settings"} onClick={() => setView("settings")}>
                     设置
                   </Tab>
@@ -169,6 +173,14 @@ export default function App() {
           <main className="min-h-0 flex-1 px-4 py-3.5">
             {view === "lookup" ? (
               <LookupView onOpenSettings={() => setView("settings")} />
+            ) : view === "history" ? (
+              <HistoryView
+                onReopen={({ kind, sourceText }: { kind: HistoryKind; sourceText: string }) => {
+                  setView("lookup");
+                  if (kind === "word") void run(sourceText);
+                  else void runLong(sourceText);
+                }}
+              />
             ) : (
               <SettingsView onBack={() => setView("lookup")} update={update} />
             )}

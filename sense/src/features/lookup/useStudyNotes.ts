@@ -1,6 +1,14 @@
 import { useEffect, useSyncExternalStore } from "react";
 import { useLookup } from "../../lib/store";
 import { createAdvice, read, type Edit } from "../../lib/corrections";
+import {
+  clearTextHistoryLinks,
+  findTextHistoryIds,
+  onTextHistorySaved,
+  serializeSavedStudyNotes,
+  type TextHistoryLink,
+} from "../../lib/history";
+import { api } from "../../lib/ipc";
 import { combine, fetchStudyNotes, issuesWhole, wordsWhole, type StudyNotes, type StudyRequest } from "../../lib/studyNotes";
 
 export type StudyState =
@@ -81,8 +89,32 @@ export function forgetStudyNotes(): void {
   advice = createAdvice();
   cache.clear();
   redo.clear();
+  clearTextHistoryLinks();
   notify();
 }
+
+function persistNotesForIds(ids: number[], check: boolean, notes: StudyNotes): void {
+  if (!notes.english || ids.length === 0 || typeof api.updateHistoryStudyNotes !== "function") return;
+  const serialized = serializeSavedStudyNotes(check, notes);
+  for (const id of ids) {
+    void api.updateHistoryStudyNotes(id, serialized).catch(() => {});
+  }
+}
+
+/** 文本翻译刚落库时，如果对应学习笔记已经命中内存缓存，立即挂回那条历史。 */
+function syncSavedHistoryNotes(link: TextHistoryLink): void {
+  const checked = cache.get(`check\n${link.source}`);
+  if (checked?.status === "done" && checked.notes.english) {
+    persistNotesForIds([link.id], true, checked.notes);
+    return;
+  }
+  const vocab = cache.get(`vocab\n${link.translation}`);
+  if (vocab?.status === "done" && vocab.notes.english) {
+    persistNotesForIds([link.id], false, vocab.notes);
+  }
+}
+
+onTextHistorySaved(syncSavedHistoryNotes);
 
 /**
  * 界面上列的是哪份，就记哪份：没被采纳的不能记（记了，下次就按没给用户看过的说法来），翻回以前查过的那段，又以当时列的为准。
@@ -149,6 +181,11 @@ function ask(request: StudyRequest, source: string, pressed = false) {
       if (late && before) unseen.set(state.notes, before);
       keep(request, state.notes, late, late ? undefined : before);
       put(key, state);
+      // 异步回写到对应的翻译历史，方便以后离线复习（不阻塞、失败不影响前台展示）
+      if (state.notes.english) {
+        const ids = findTextHistoryIds(request.check ? { source } : { source, translation: request.text });
+        persistNotesForIds(ids, request.check, state.notes);
+      }
     },
     (err) => {
       if (my !== era) return;

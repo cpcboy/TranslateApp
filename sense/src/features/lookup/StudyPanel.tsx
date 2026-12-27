@@ -39,7 +39,8 @@ export function StudyPanel({
   check: boolean;
   open: boolean;
   onToggle: () => void;
-  onRetry: () => void;
+  /** 历史只读复习时不传：避免误触发付费请求 */
+  onRetry?: () => void;
 }) {
   const done = study.status === "done";
   return (
@@ -55,9 +56,11 @@ export function StudyPanel({
         {done && (
           <div className="flex items-center gap-2">
             {/* 全的也给：「没发现错误」可能是模型看漏了 */}
-            <button type="button" onClick={onRetry} disabled={study.again === "loading"} className={BUTTON}>
-              重试
-            </button>
+            {onRetry && (
+              <button type="button" onClick={onRetry} disabled={study.again === "loading"} className={BUTTON}>
+                重试
+              </button>
+            )}
             {study.notes.english && (
               <button type="button" aria-expanded={open} onClick={onToggle} className={BUTTON}>
                 {open ? "收起" : "展开"}
@@ -72,13 +75,15 @@ export function StudyPanel({
           <p className="text-[13.5px] leading-relaxed text-[#f0b45e]">
             学习笔记没有生成：{study.message}。译文不受影响。
           </p>
-          <button
-            type="button"
-            onClick={onRetry}
-            className="mt-2 rounded-md border border-line-strong px-3 py-1.5 text-[13px] text-paper hover:bg-[rgba(248,246,241,0.06)]"
-          >
-            重试
-          </button>
+          {onRetry && (
+            <button
+              type="button"
+              onClick={onRetry}
+              className="mt-2 rounded-md border border-line-strong px-3 py-1.5 text-[13px] text-paper hover:bg-[rgba(248,246,241,0.06)]"
+            >
+              重试
+            </button>
+          )}
         </div>
       )}
 

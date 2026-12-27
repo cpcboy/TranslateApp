@@ -77,6 +77,8 @@ pub struct LongTextResult {
     pub truncated: bool,
     /// 其它没有正常写完的原因：被停止、被内容策略中止、没收到结束标记……正常结束为 None。
     pub incomplete: Option<String>,
+    /// 本次翻译用到的模型名，供历史记录展示。
+    pub model: String,
     /// 原文语言与目标语言（开始时已经用事件告诉过前端一次，这里再带一份，结果自成一体）。
     #[serde(flatten)]
     pub languages: Languages,
@@ -1326,6 +1328,7 @@ where
             text: String::new(),
             truncated: false,
             incomplete: incomplete_reason(None, false, true),
+            model: provider.model.clone(),
             languages,
         });
     }
@@ -1348,6 +1351,7 @@ where
                 text: joiner.finish(),
                 truncated: false,
                 incomplete: incomplete_reason(None, false, true),
+                model: provider.model.clone(),
                 languages,
             });
         }
@@ -1474,6 +1478,7 @@ where
                 text: joiner.finish(),
                 truncated: false,
                 incomplete: Some(reason),
+                model: provider.model.clone(),
                 languages,
             });
         }
@@ -1484,6 +1489,7 @@ where
                 text: joiner.finish(),
                 truncated: true,
                 incomplete: None,
+                model: provider.model.clone(),
                 languages,
             });
         }
@@ -1499,6 +1505,7 @@ where
         text: joiner.finish(),
         truncated: false,
         incomplete: None,
+        model: provider.model.clone(),
         languages,
     })
 }
@@ -1643,10 +1650,12 @@ mod tests {
             text: "Hello".into(),
             truncated: false,
             incomplete: None,
+            model: "deepseek-chat".into(),
             languages: Languages::of(&plan),
         })
         .expect("序列化");
         assert_eq!(value["text"], "Hello");
+        assert_eq!(value["model"], "deepseek-chat");
         assert_eq!(value["source"]["code"], "ja");
         assert_eq!(value["source_confident"], true);
         assert_eq!(value["target"]["code"], "en");

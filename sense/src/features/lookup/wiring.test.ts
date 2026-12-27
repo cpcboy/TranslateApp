@@ -180,4 +180,10 @@ describe("App", () => {
     expect(app).toContain("const route = await routeInput(input);");
     expect(app).toMatch(/route === "long"\) void runLong\(input\);\s*else if \(route === "word"\) void run\(input\);/);
   });
+
+  it("顶栏有「历史」按钮，Esc 能从历史退回查词，历史页能重新发起查询", () => {
+    expect(app).toContain('<Tab active={view === "history"} onClick={() => setView("history")}> 历史 </Tab>');
+    expect(app).toContain('if (view === "settings" || view === "history") { setView("lookup"); return; }');
+    expect(app).toContain("<HistoryView");
+  });
 });

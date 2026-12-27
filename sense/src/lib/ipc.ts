@@ -46,12 +46,76 @@ export type TranslationPlan = LanguagePair & { dictionary: boolean };
 /** `target`：`auto` 或语言代码 */
 export type LanguageSettings = { target: string; languages: Language[] };
 
-/** 长文翻译的结果；语言字段是后加的，旧的返回里可能没有 */
+/** 长文翻译的结果；语言字段和模型名是后加的，旧的返回里可能没有 */
 export type LongTextResult = {
   text: string;
   truncated: boolean;
   incomplete: string | null;
+  model?: string;
 } & Partial<LanguagePair>;
+
+export type HistoryKind = "word" | "text" | "capture";
+
+export type SaveHistoryInput = {
+  kind: HistoryKind;
+  sourceText: string;
+  resultText: string;
+  headword?: string | null;
+  payloadJson?: string | null;
+  studyNotesJson?: string | null;
+  sourceLang?: string | null;
+  sourceLangName?: string | null;
+  sourceConfident?: boolean;
+  targetLang?: string | null;
+  targetLangName?: string | null;
+  model?: string;
+  truncated?: boolean;
+  untranslated?: boolean;
+};
+
+export type HistorySummary = {
+  id: number;
+  kind: HistoryKind;
+  source_preview: string;
+  source_chars: number;
+  result_preview: string;
+  result_chars: number;
+  headword: string | null;
+  source_lang: string | null;
+  source_lang_name: string | null;
+  source_confident: boolean;
+  target_lang: string | null;
+  target_lang_name: string | null;
+  model: string;
+  has_study_notes: boolean;
+  truncated: boolean;
+  untranslated: boolean;
+  created_at: number;
+};
+
+export type HistoryListResponse = {
+  items: HistorySummary[];
+  total: number;
+};
+
+export type HistoryDetail = {
+  id: number;
+  kind: HistoryKind;
+  source_text: string;
+  result_text: string;
+  headword: string | null;
+  payload_json: string | null;
+  study_notes_json: string | null;
+  source_lang: string | null;
+  source_lang_name: string | null;
+  source_confident: boolean;
+  target_lang: string | null;
+  target_lang_name: string | null;
+  model: string;
+  truncated: boolean;
+  untranslated: boolean;
+  created_at: number;
+};
 
 export type DeltaEvent = { request_id: string; text: string };
 
@@ -265,6 +329,19 @@ export const api = {
   stopSpeech: (id: number) => invoke<void>("stop_speech", { id }),
   invalidateLookup: (word: string, lang: string, context?: string) =>
     invoke<void>("invalidate_lookup", { word, lang, context }),
+  /** 翻译历史（最多保留最近 100 条，离线复看） */
+  listHistory: (args?: { query?: string; kind?: HistoryKind | null; limit?: number }) =>
+    invoke<HistoryListResponse>("list_history", {
+      query: args?.query ?? null,
+      kind: args?.kind ?? null,
+      limit: args?.limit ?? null,
+    }),
+  getHistoryDetail: (id: number) => invoke<HistoryDetail | null>("get_history_detail", { id }),
+  saveHistory: (entry: SaveHistoryInput) => invoke<number>("save_history", { entry }),
+  updateHistoryStudyNotes: (id: number, studyNotesJson: string) =>
+    invoke<boolean>("update_history_study_notes", { id, studyNotesJson }),
+  deleteHistoryItem: (id: number) => invoke<boolean>("delete_history_item", { id }),
+  clearHistory: () => invoke<number>("clear_history"),
   /** 自动更新：状态 / 立刻检查（发现新版本会一直下载到验签完成才返回）/ 装上并重启 / 开关 */
   updateStatus: () => invoke<unknown>("update_status").then(needUpdateStatus),
   checkUpdate: () => invoke<unknown>("update_check_now").then(needUpdateStatus),
@@ -304,4 +381,8 @@ export function onDelta(handler: (event: DeltaEvent) => void): Promise<UnlistenF
 
 export function onCaptureUpdate(handler: (view: CaptureView) => void): Promise<UnlistenFn> {
   return listen<CaptureView>("sense://capture-update", (event) => handler(event.payload));
+}
+
+export function onHistoryChanged(handler: () => void): Promise<UnlistenFn> {
+  return listen("sense://history-changed", () => handler());
 }
