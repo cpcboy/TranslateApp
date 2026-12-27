@@ -86,31 +86,75 @@ pub(super) struct Parsed {
     pub last: Option<i64>,
 }
 
-/// 模型偶尔会包一层 ```json，这里统一剥掉。
+/// 模型偶尔会包一层 ```json / ```JSON，这里统一剥掉。
 fn strip_fence(raw: &str) -> &str {
     let mut text = raw.trim();
     if let Some(rest) = text.strip_prefix("```") {
-        let rest = rest.strip_prefix("json").unwrap_or(rest).trim_start();
+        let rest = if rest.get(..4).is_some_and(|head| head.eq_ignore_ascii_case("json")) {
+            &rest[4..]
+        } else {
+            rest
+        }
+        .trim_start();
         text = rest.trim_end_matches('`').trim();
     }
     text
 }
 
-/// 解析模型回复。先按严格 JSON 解析整个数组；不行再逐元素扫描——一个元素坏了（模型把第一条写成 `"">…`、
+/// 解析模型回复。先按严格 JSON 解析整个数组（并在 1 块小选区容忍模型省略方括号回单个 `{"i":0,"t":"…"}`，即使带前缀或 `t` 内含 `[]`）；
+/// 不行再逐元素扫描——一个元素坏了（模型把第一条写成 `"">…`、
 /// 回复被截断、字符串里有没转义的引号）只丢那一个，别的照收，不再整次作废。什么都认不出来才是 Err。
 pub(super) fn parse_reply(raw: &str) -> Result<Parsed, String> {
     let text = strip_fence(raw);
-    let start = text.find('[').ok_or("译文里没有 JSON 数组")?;
+    let obj_pos = text.find('{');
+    let arr_pos = text.find('[');
+    // 若 `{` 出现在 `[` 之前（或没有 `[`），优先尝试单对象解析，避免 `{"i":0,"t":"返回空列表 []"}` 被误从内部 `[` 切开
+    if let Some(o) = obj_pos {
+        if arr_pos.is_none_or(|a| o < a) {
+            if let Some(entry) = strict_single_entry(text) {
+                return Ok(Parsed { entries: vec![entry], dropped: Vec::new(), last: None });
+            }
+        }
+    }
+    let Some(start) = arr_pos else {
+        if let Some(entry) = strict_single_entry(text) {
+            return Ok(Parsed { entries: vec![entry], dropped: Vec::new(), last: None });
+        }
+        return Err("译文里没有 JSON 数组".to_string());
+    };
     if let Some(end) = text.rfind(']').filter(|end| *end > start) {
         if let Some(entries) = strict_entries(&text[start..=end]) {
-            return Ok(Parsed { entries, dropped: Vec::new(), last: None });
+            if !entries.is_empty() || strict_single_entry(text).is_none() {
+                return Ok(Parsed { entries, dropped: Vec::new(), last: None });
+            }
         }
     }
     let parsed = lenient_scan(&text[start..]);
     if parsed.entries.is_empty() {
+        if let Some(entry) = strict_single_entry(text) {
+            return Ok(Parsed { entries: vec![entry], dropped: Vec::new(), last: None });
+        }
         return Err("译文里认不出带编号的条目".to_string());
     }
     Ok(parsed)
+}
+
+fn entry_from_object(object: &serde_json::Map<String, Value>) -> Option<Entry> {
+    let number = object.get("i")?;
+    let i = number
+        .as_i64()
+        .or_else(|| number.as_f64().filter(|value| value.fract() == 0.0 && value.abs() < 9e15).map(|value| value as i64))?;
+    let t = object.get("t")?.as_str()?.to_string();
+    Some(Entry { i, t, lenient: false })
+}
+
+fn strict_single_entry(text: &str) -> Option<Entry> {
+    let start = text.find('{')?;
+    let end = text.rfind('}').filter(|end| *end > start)?;
+    let Value::Object(object) = serde_json::from_str::<Value>(&text[start..=end]).ok()? else {
+        return None;
+    };
+    entry_from_object(&object)
 }
 
 /// 整段是 `[{i:整数, t:字符串}, …]`（字段顺序、多余字段都不管）才算严格通过。
@@ -120,15 +164,7 @@ fn strict_entries(text: &str) -> Option<Vec<Entry>> {
     };
     items
         .into_iter()
-        .map(|item| {
-            let object = item.as_object()?;
-            let number = object.get("i")?;
-            let i = number
-                .as_i64()
-                .or_else(|| number.as_f64().filter(|value| value.fract() == 0.0 && value.abs() < 9e15).map(|value| value as i64))?;
-            let t = object.get("t")?.as_str()?.to_string();
-            Some(Entry { i, t, lenient: false })
-        })
+        .map(|item| entry_from_object(item.as_object()?))
         .collect()
 }
 
@@ -2382,6 +2418,33 @@ mod tests {
         assert_eq!(par.failed(), 1, "id=3 补问治愈，id=25 仍照抄标失败");
         assert_eq!(par.translations[3], Ok("第 3 条中文译文。".into()));
         assert_eq!(par.translations[25], Err(Why::Untranslated));
+    }
+
+    #[test]
+    fn parse_reply_accepts_single_json_object_for_one_block_small_crops() {
+        let simple = parse_reply(r#"{"i":0,"t":"设置"}"#).expect("单块裸对象应能解析");
+        assert_eq!(simple.entries.len(), 1);
+        assert_eq!((simple.entries[0].i, simple.entries[0].t.as_str()), (0, "设置"));
+
+        let with_bracket = parse_reply("```json\n{\"i\":0,\"t\":\"[警告] 连接超时\"}\n```")
+            .expect("含方括号的单块裸对象不应被误从内部 [ 处切开");
+        assert_eq!(with_bracket.entries.len(), 1);
+        assert_eq!((with_bracket.entries[0].i, with_bracket.entries[0].t.as_str()), (0, "[警告] 连接超时"));
+
+        // [R1-P1-2] 大写 ```JSON 围栏与带前缀且内含 `[]` 的单对象必须正常解析，绝不误返回空数组
+        let upper_fence = parse_reply("```JSON\n{\"i\":0,\"t\":\"设置\"}\n```").expect("大写 JSON 围栏");
+        assert_eq!((upper_fence.entries[0].i, upper_fence.entries[0].t.as_str()), (0, "设置"));
+        let prefixed_empty_arr = parse_reply("译文：{\"i\":0,\"t\":\"返回空列表 []\"}").expect("带前缀单对象含 []");
+        assert_eq!(prefixed_empty_arr.entries.len(), 1);
+        assert_eq!(
+            (prefixed_empty_arr.entries[0].i, prefixed_empty_arr.entries[0].t.as_str()),
+            (0, "返回空列表 []")
+        );
+        // [R2-P1-1] 非 ASCII UTF-8 围栏头（字节 4 落在多字节汉字中间）绝不能切片 panic
+        let utf8_fence = parse_reply("```译文\n[{\"i\":0,\"t\":\"设置\"}]\n```").expect("UTF-8 围栏头不 panic");
+        assert_eq!((utf8_fence.entries[0].i, utf8_fence.entries[0].t.as_str()), (0, "设置"));
+        let crlf_utf8_fence = parse_reply("```\r\n译文：{\"i\":0,\"t\":\"设置\"}\n```").expect("CRLF+UTF-8 围栏不 panic");
+        assert_eq!((crlf_utf8_fence.entries[0].i, crlf_utf8_fence.entries[0].t.as_str()), (0, "设置"));
     }
 
     fn futures_executor_block_on<F: Future>(fut: F) -> F::Output {

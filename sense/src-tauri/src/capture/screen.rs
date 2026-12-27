@@ -3565,6 +3565,241 @@ fn is_long_prose_truncated_to_label_number(src: &str, src_hist: &ScriptHistogram
 
 /// 保守判定：模型返回的一块文字是否明显属于「本应翻译却未译出」的正文（覆盖原样照抄、加前缀、只译首尾、整句原语种改写）。
 /// 宁可放过短标签、代码、SQL、CLI、URL、文件路径、数字电话与 Title Case 品牌专名，绝不把合法原样保留或合理夹带品牌/代码/网址的译文误判为失败。
+/// 识别小选区里常见的极短「数字 + 单位/标签」准确直译（如 `2 years → 2年`、`3 months → 3月`、
+/// `100 points / Score: 95 / Rating 4.8 → 100分 / 95分 / 4.8分`、`No. 5 / Size 38 → 5号 / 38号`、`No. 1 → #1`、`3 pieces → 3块`），
+/// 防止 `dst_is_bare_num` 把合法短译误拒为 `Why::Untranslated`；严格要求：
+/// 1) 源文为 ≤3 词原子表达且不含任何商业条款/限定/否定词、货币符号、百分号、斜杠费率、负号或比较符；
+/// 2) 原译两端唯一数值按严格千分位/小数精确字符串相等（不经 f64 丢精度），且单位语义组一一对应。
+fn is_valid_short_numeric_unit_translation(src: &str, dst: &str, target_code: &str) -> bool {
+    let src_t = src.trim();
+    let dst_t = dst.trim();
+    if src_t.is_empty() || dst_t.is_empty() || src_t.chars().count() > 32 || dst_t.chars().count() > 24 {
+        return false;
+    }
+    let has_forbidden_sym = |s: &str| {
+        s.chars().any(|c| {
+            matches!(
+                c,
+                '$' | '€' | '£' | '¥' | '￥' | '₩' | '₽' | '₹' | '%' | '/' | '<' | '>' | '≤' | '≥' | '±' | '≠' | '~'
+            )
+        })
+    };
+    if has_forbidden_sym(src_t) || has_forbidden_sym(dst_t) {
+        return false;
+    }
+
+    // 严格提取单个数值（支持可选负号、前导 `.5`、严格三位逗号千分位 `1,000`），并归一化为精确十进制串（杜绝 f64 精度丢失与 `1,5`/`38,40` 误合并）
+    let extract_strict_numbers = |s: &str| -> Option<Vec<(bool, String, String)>> {
+        let chars: Vec<char> = s.chars().collect();
+        let mut out = Vec::new();
+        let mut i = 0usize;
+        while i < chars.len() {
+            let c = chars[i];
+            let starts_signed = matches!(c, '-' | '−')
+                && chars
+                    .get(i + 1)
+                    .is_some_and(|n| n.is_ascii_digit() || (*n == '.' && chars.get(i + 2).is_some_and(|d| d.is_ascii_digit())));
+            let starts_dot = c == '.' && chars.get(i + 1).is_some_and(|n| n.is_ascii_digit());
+            if starts_signed || starts_dot || c.is_ascii_digit() {
+                let mut neg = false;
+                if starts_signed {
+                    neg = true;
+                    i += 1;
+                }
+                let start = i;
+                while i < chars.len() && (chars[i].is_ascii_digit() || matches!(chars[i], '.' | ',')) {
+                    i += 1;
+                }
+                let raw: String = chars[start..i].iter().collect();
+                let raw = raw.trim_end_matches(['.', ',']);
+                if raw.is_empty() || raw.matches('.').count() > 1 {
+                    return None;
+                }
+                let (int_part, frac_part) = match raw.split_once('.') {
+                    Some((ip, fp)) => (ip, fp),
+                    None => (raw, ""),
+                };
+                if frac_part.contains(',') {
+                    return None;
+                }
+                let clean_int = if int_part.contains(',') {
+                    let groups: Vec<&str> = int_part.split(',').collect();
+                    if groups.len() < 2
+                        || groups[0].is_empty()
+                        || groups[0].len() > 3
+                        || !groups[0].chars().all(|ch| ch.is_ascii_digit())
+                        || !groups[1..].iter().all(|g| g.len() == 3 && g.chars().all(|ch| ch.is_ascii_digit()))
+                    {
+                        return None;
+                    }
+                    groups.concat()
+                } else {
+                    if !int_part.chars().all(|ch| ch.is_ascii_digit()) {
+                        return None;
+                    }
+                    int_part.to_string()
+                };
+                if !frac_part.chars().all(|ch| ch.is_ascii_digit()) {
+                    return None;
+                }
+                if clean_int.is_empty() && frac_part.is_empty() {
+                    return None;
+                }
+                let norm_int = clean_int.trim_start_matches('0');
+                let norm_int = if norm_int.is_empty() { "0".to_string() } else { norm_int.to_string() };
+                let norm_frac = frac_part.trim_end_matches('0').to_string();
+                let is_zero = norm_int == "0" && norm_frac.is_empty();
+                out.push((neg && !is_zero, norm_int, norm_frac));
+                continue;
+            }
+            // 孤立负号（如 `Score: - 5`）直接拒收，避免吞掉负号
+            if matches!(c, '-' | '−') {
+                return None;
+            }
+            i += 1;
+        }
+        Some(out)
+    };
+
+    let (Some(src_nums), Some(dst_nums)) = (extract_strict_numbers(src_t), extract_strict_numbers(dst_t)) else {
+        return false;
+    };
+    if src_nums.len() != 1 || dst_nums.len() != 1 || src_nums[0] != dst_nums[0] {
+        return false;
+    }
+
+    let src_lower = src_t.to_ascii_lowercase();
+    let tokens: Vec<&str> = src_lower
+        .split(|c: char| c.is_whitespace() || matches!(c, ':' | '：'))
+        .map(|t| t.trim_matches(|c: char| matches!(c, ',' | ';' | '!' | '?' | '(' | ')' | '[' | ']' | '"')))
+        .filter(|t| !t.is_empty())
+        .collect();
+    if tokens.is_empty() || tokens.len() > 3 {
+        return false;
+    }
+
+    for &tok in &tokens {
+        let bare = tok.trim_end_matches('.');
+        if matches!(
+            bare,
+            "not"
+                | "non"
+                | "never"
+                | "without"
+                | "free"
+                | "off"
+                | "discount"
+                | "refund"
+                | "limit"
+                | "max"
+                | "min"
+                | "up"
+                | "within"
+                | "under"
+                | "over"
+                | "above"
+                | "below"
+                | "least"
+                | "most"
+                | "more"
+                | "less"
+                | "only"
+                | "each"
+                | "per"
+                | "buy"
+                | "save"
+                | "spend"
+                | "order"
+                | "shipping"
+                | "note"
+                | "total"
+        ) {
+            return false;
+        }
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum ShortUnitGroup {
+        Year,
+        Month,
+        Score,
+        NumberOrSize,
+        Piece,
+    }
+
+    let is_num_tok = |tok: &str| {
+        tok.chars().any(|c| c.is_ascii_digit())
+            && tok
+                .chars()
+                .all(|c| c.is_ascii_digit() || matches!(c, '.' | ',' | '#' | '-' | '−'))
+    };
+
+    // 裸词 `no`（不带句点）只允许紧挨在数字前且无其它单位词（如 `No 5`）；`No size 38` / `No item 5` / `No rank 1` 属于否定，必须拦截
+    let mut non_num_tokens = Vec::new();
+    for (idx, &tok) in tokens.iter().enumerate() {
+        if is_num_tok(tok) {
+            continue;
+        }
+        non_num_tokens.push((idx, tok));
+    }
+    if non_num_tokens.is_empty() {
+        return false;
+    }
+    if non_num_tokens.iter().any(|&(_, tok)| tok == "no") {
+        if non_num_tokens.len() != 1 {
+            return false;
+        }
+        let no_idx = non_num_tokens[0].0;
+        if !tokens.get(no_idx + 1).is_some_and(|next| is_num_tok(next)) {
+            return false;
+        }
+    }
+
+    let mut src_group: Option<ShortUnitGroup> = None;
+    for &(_, tok) in &non_num_tokens {
+        let g = match tok {
+            "year" | "years" | "yr" | "yrs" | "yr." | "yrs." => Some(ShortUnitGroup::Year),
+            "month" | "months" | "mo" | "mos" | "mo." | "mos." => Some(ShortUnitGroup::Month),
+            "point" | "points" | "pt" | "pts" | "pt." | "pts." | "score" | "rating" => Some(ShortUnitGroup::Score),
+            "no." | "no" | "number" | "size" | "item" | "rank" => Some(ShortUnitGroup::NumberOrSize),
+            "piece" | "pieces" | "pc" | "pcs" | "pc." | "pcs." | "block" | "blocks" | "slice" | "slices" => {
+                Some(ShortUnitGroup::Piece)
+            }
+            _ => None,
+        };
+        let g = match g {
+            Some(g) => g,
+            None => return false,
+        };
+        if let Some(prev) = src_group {
+            if prev != g {
+                return false;
+            }
+        } else {
+            src_group = Some(g);
+        }
+    }
+    let Some(group) = src_group else {
+        return false;
+    };
+
+    let dst_rest: String = dst_t
+        .chars()
+        .filter(|c| !c.is_ascii_digit() && !matches!(c, '.' | ',' | ' ' | '\t' | '-' | '−'))
+        .collect();
+    match (target_code, group) {
+        ("zh" | "zh-Hant", ShortUnitGroup::Year) => matches!(dst_rest.as_str(), "年" | "周年" | "週年"),
+        ("zh" | "zh-Hant", ShortUnitGroup::Month) => matches!(dst_rest.as_str(), "月" | "个月" | "個月"),
+        ("zh" | "zh-Hant", ShortUnitGroup::Score) => matches!(dst_rest.as_str(), "分" | "积分" | "積分" | "评分" | "評分"),
+        ("zh" | "zh-Hant", ShortUnitGroup::NumberOrSize) => {
+            matches!(dst_rest.as_str(), "号" | "號" | "第号" | "第號" | "码" | "碼" | "#")
+        }
+        ("zh" | "zh-Hant", ShortUnitGroup::Piece) => matches!(dst_rest.as_str(), "块" | "塊" | "件" | "片" | "个" | "個"),
+        (_, ShortUnitGroup::NumberOrSize) => dst_rest == "#",
+        _ => false,
+    }
+}
+
 pub(super) fn is_untranslated_prose(source: &str, translated: &str, target_code: &str) -> bool {
     let raw_trimmed = source.trim();
     if raw_trimmed.is_empty() || is_whole_line_url_or_path(raw_trimmed) {
@@ -3647,6 +3882,9 @@ pub(super) fn is_untranslated_prose(source: &str, translated: &str, target_code:
             return true;
         }
         if is_echo && is_bare_numeric_or_date_reply(&src_no_url) {
+            return false;
+        }
+        if is_valid_short_numeric_unit_translation(&src_no_url, &dst_no_url, target_code) {
             return false;
         }
         return true;
@@ -5883,6 +6121,52 @@ mod tests {
         assert!(!is_untranslated_prose("Maximum refund is $50.", "退款封顶：50美元。", "zh"));
         assert!(!is_untranslated_prose("单笔退款封顶五十美元。", "退款封顶：50美元。", "zh"));
         assert!(!is_untranslated_prose("单笔退款上限五十美元。", "Up to: $50.", "en"));
+    }
+
+    #[test]
+    fn small_crop_short_numeric_unit_translations_are_accepted_while_commercial_truncation_stays_blocked() {
+        // 小选区常见原子「数字 + 单位/标签」直译绝不误杀
+        for (src, dst, target) in [
+            ("2 years", "2年", "zh"),
+            ("3 months", "3月", "zh"),
+            ("3 months", "3个月", "zh"),
+            ("100 points", "100分", "zh"),
+            ("Score: 95", "95分", "zh"),
+            ("Rating 4.8", "4.8分", "zh"),
+            ("No. 5", "5号", "zh"),
+            ("Size 38", "38号", "zh"),
+            ("No. 1", "#1", "zh"),
+            ("3 pieces", "3块", "zh"),
+        ] {
+            assert!(
+                !is_untranslated_prose(src, dst, target),
+                "小选区短数字单位译文不应误判未译：{src} -> {dst}"
+            );
+        }
+        // 数值篡改、跨单位错译与商业条款截断仍必须严格拦截
+        assert!(is_untranslated_prose("2 years", "3年", "zh"));
+        assert!(is_untranslated_prose("2 years", "2元", "zh"));
+        assert!(is_untranslated_prose("100 points", "100年", "zh"));
+        assert!(is_untranslated_prose("Refund up to $50", "$50", "zh"));
+        assert!(is_untranslated_prose("满一百元减二十元", "¥20", "en"));
+        assert!(is_untranslated_prose("每人限购三件", "3", "en"));
+        // [R1-P1-3..6] 前导小数点、非三位逗号分组、超 2^53 整数精度、斜杠费率、负号翻转与否定 `No` 均须严拦截
+        assert!(is_untranslated_prose(".5 years", "5年", "zh"));
+        assert!(!is_untranslated_prose(".5 years", "0.5年", "zh"));
+        assert!(is_untranslated_prose("1,5 years", "15年", "zh"));
+        assert!(is_untranslated_prose("Size 38,40", "3840号", "zh"));
+        assert!(is_untranslated_prose("No. 10000000000000001", "10000000000000000号", "zh"));
+        assert!(is_untranslated_prose("100 / month", "100月", "zh"));
+        assert!(!is_valid_short_numeric_unit_translation("100 / month", "100个月", "zh"));
+        assert!(is_untranslated_prose("50 / year", "50年", "zh"));
+        assert!(is_untranslated_prose("Score: -5", "5分", "zh"));
+        assert!(is_untranslated_prose("-5 points", "5分", "zh"));
+        assert!(!is_untranslated_prose("-5 points", "-5分", "zh"));
+        assert!(is_untranslated_prose("No size 38", "38号", "zh"));
+        assert!(!is_valid_short_numeric_unit_translation("No size 38", "38码", "zh"));
+        assert!(is_untranslated_prose("No item 5", "5号", "zh"));
+        assert!(is_untranslated_prose("No rank 1", "#1", "zh"));
+        assert!(!is_untranslated_prose("No 5", "5号", "zh"));
     }
 
 }

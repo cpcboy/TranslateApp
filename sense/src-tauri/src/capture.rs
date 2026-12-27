@@ -2837,6 +2837,12 @@ fn is_all_caps_word(tok: &str) -> bool {
     tok.len() >= 2 && tok.bytes().all(|b| b.is_ascii_uppercase())
 }
 
+/// 首字母大写、其余全小写的独立专名/软件名（如 `Safari`、`Chrome`、`Claude`、`Python`、`Docker`、`Photoshop`）。
+fn is_title_case_word(tok: &str) -> bool {
+    let b = tok.as_bytes();
+    b.len() >= 2 && b[0].is_ascii_uppercase() && b[1..].iter().all(|c| c.is_ascii_lowercase())
+}
+
 fn is_brand_or_acronym_word(tok: &str, adjacent_all_caps: bool) -> bool {
     if tok.len() < 2 || !tok.bytes().all(|b| b.is_ascii_alphabetic()) {
         return false;
@@ -2883,6 +2889,24 @@ fn analyze_mixed_and_sample(blocks: &[Block]) -> (bool, String, String) {
     let mut foreign_blocks: Vec<(usize, usize, usize)> = Vec::new();
 
     for lines in &block_non_tech_lines {
+        // 先统计本块是否以中文句子为主、以及含多少个非缩写拉丁词，用来识别「中文短句里嵌一个专名/软件名」（如「打开 Safari」「Photoshop 打不开」）。
+        let mut raw_block_han = 0usize;
+        let mut raw_block_latin_words = 0usize;
+        for line_toks in lines {
+            for (idx, &tok) in line_toks.iter().enumerate() {
+                let adj_caps = (idx > 0 && is_all_caps_word(line_toks[idx - 1]))
+                    || (idx + 1 < line_toks.len() && is_all_caps_word(line_toks[idx + 1]));
+                if has_any_han && is_brand_or_acronym_word(tok, adj_caps) {
+                    continue;
+                }
+                let c = lang::script_counts(tok);
+                raw_block_han += c.han;
+                if c.latin >= 2 && c.han == 0 {
+                    raw_block_latin_words += 1;
+                }
+            }
+        }
+
         let mut block_han = 0usize;
         let mut block_latin = 0usize;
         let mut block_other = 0usize;
@@ -2892,6 +2916,13 @@ fn analyze_mixed_and_sample(blocks: &[Block]) -> (bool, String, String) {
                 let adj_caps = (idx > 0 && is_all_caps_word(line_toks[idx - 1]))
                     || (idx + 1 < line_toks.len() && is_all_caps_word(line_toks[idx + 1]));
                 if has_any_han && is_brand_or_acronym_word(tok, adj_caps) {
+                    continue;
+                }
+                // 中文块（≥2 汉字）里仅出现 1 个孤立首字母大写的英文专名/产品名（如 Safari/Claude/Python/Docker/Photoshop），
+                // 不应把整个中文小选区翻转成混排导致 auto 下译回中文空转。
+                let adj_latin = (idx > 0 && lang::script_counts(line_toks[idx - 1]).latin > 0)
+                    || (idx + 1 < line_toks.len() && lang::script_counts(line_toks[idx + 1]).latin > 0);
+                if raw_block_han >= 2 && raw_block_latin_words == 1 && !adj_latin && is_title_case_word(tok) {
                     continue;
                 }
                 clean_parts.push(tok);
@@ -5567,6 +5598,25 @@ mod tests {
             Some(("en", false))
         );
 
+        // 小选区纯中文句夹单个首字母大写产品名/专名（如 Safari/Claude/Chrome/Python/Docker/Photoshop），
+        // 必须按中文译为英文，不得误判成混排导致 auto 下译回中文空转
+        for sample in [
+            "打开 Safari",
+            "使用 Claude 翻译文档",
+            "在 Chrome 浏览器中打开",
+            "检查 Python 环境是否正常",
+            "升级到最新 Docker 版本",
+            "Photoshop 打不开",
+        ] {
+            let b = one_block(sample);
+            assert!(!has_mixed_languages(&b), "小选区中文+单产品名不应判混排：{sample}");
+            assert_eq!(
+                capture_plan_with_mode(&b, lang::AUTO).map(|(l, _, m)| (l.code, m)),
+                Some(("en", false)),
+                "小选区中文+单产品名应译为英文：{sample}"
+            );
+        }
+
         // 纯英文标题包含品牌或技术路径时仍正常判为英文→中文
         let pure_en_brand = one_block("SENSE macOS Desktop");
         assert!(!has_mixed_languages(&pure_en_brand));
@@ -7316,6 +7366,40 @@ guard let img4 = ctx4.makeImage(), savePNG(img4, to: args[4]) else { exit(5) }
             .expect("部分译出仍应记入历史");
         assert!(partial_input.truncated, "存在未译出块时必须标为可能不完整");
         assert_eq!(partial_input.model, "model-used");
+    }
+
+    #[test]
+    fn real_ocr_small_area_crops_recover_single_char_emoji_korean_thin_strip_and_french() {
+        let Some(binary) = real_sidecar() else {
+            return;
+        };
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+        for (file, rect, expected) in [
+            ("ocr-zh-sidebar.png", "10,94,24,26", "助"),
+            ("ocr-zh-emoji.png", "22,195,86,31", "我的"),
+            ("ocr-ko-chat.png", "24,20,99,46", "팀 채팅"),
+            ("ocr-en-readme.png", "25,57,564,18", "Select a region of the screen"),
+            ("ocr-fr-form.png", "257,195,85,14", "Déconnexion"),
+        ] {
+            let png = fixtures.join(file);
+            let out = Command::new(&binary)
+                .arg("--capture")
+                .env("SENSE_OCR_TEST_CAPTURE_PNG", &png)
+                .env("SENSE_OCR_TEST_CAPTURE_RECT", rect)
+                .output()
+                .expect("运行小选区 --capture 回归测试");
+            assert!(
+                out.status.success(),
+                "小选区 {file} ({rect}) 不得失败：status={:?} stderr={}",
+                out.status,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                stdout.contains(expected),
+                "小选区 {file} ({rect}) 应识别出「{expected}」，实际 stdout:\n{stdout}"
+            );
+        }
     }
 
 }

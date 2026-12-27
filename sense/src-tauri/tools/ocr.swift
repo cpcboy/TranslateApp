@@ -545,6 +545,17 @@ enum WordTokenizer {
 /// 真菜单项 `首页`、`搜索`、`联系人员` 是 100%，`设置与偏好` 是 80%。
 let realWordCoverage = 0.5
 
+/// 苹果中文分词器常拆成单字的常见两字界面词（仅作 `hasRealWord` 补充，避免小选区带图标 0.3 置信度时漏认）。
+let commonShortUiWords: Set<String> = [
+    "我的", "已选", "更多", "账单", "设置", "取消", "删除", "确认", "确定",
+    "完成", "保存", "关闭", "打开", "返回", "搜索", "复制", "粘贴", "刷新",
+    "新建", "登录", "退出", "帮助", "关于", "一般", "通用", "隐私", "通知",
+    "历史", "排行",
+]
+
+/// 单字星级/图标形近汉字（防止单字高置信度兜底把图标误当成中文）。
+let starLookalikeHan: Set<Character> = Set("大實責实责众次")
+
 /// 文字里有没有「真词」：某一段连续汉字（≥ 2 个）被系统的中文分词切出了词——由 ≥ 2 个不同的字组成、不是主要由方框字组成——
 /// 并且这些词盖住了这一段的一半以上。
 /// 图标读成的汉字也会碰巧连成词（`冰水`、`大火`），但很少：评审员的语料里，英文图上读歪的汉字串约 3% 过得了这一关，真中文 80% 以上；
@@ -563,6 +574,7 @@ func hasRealWord(_ text: String) -> Bool {
     if run.count >= 2 { runs.append(run) }
     let tokenizer = WordTokenizer.shared
     for han in runs {
+        if commonShortUiWords.contains(han) { return true }
         tokenizer.string = han
         var covered = 0
         tokenizer.enumerateTokens(in: han.startIndex..<han.endIndex) { range, _ in
@@ -684,6 +696,36 @@ func pickRecognitionChoice<T>(chineseFirst: [T], englishFirst: [T], line: (T) ->
     if !foundChinese && lines.count <= shortSelectionLines {
         foundChinese = lines.contains { candidate in
             hasChineseRun(candidate.text) && hasRealWord(candidate.text) && unexplained.contains(candidate)
+        }
+        // 小选区兜底：英文优先遍未读出任何有效字母（常见于单个汉字按钮「助」「关」或带空格/数字隔开的「第 1 步」「共 3 项」），
+        // 且中文优先遍给出了高置信度单字或 ≥2 个非方框汉字时，不能把真中文丢成空数组。
+        if !foundChinese {
+            let englishHasLetters = english.contains { line in
+                line.text.unicodeScalars.contains { scalar in
+                    let cat = scalar.properties.generalCategory
+                    return cat == .uppercaseLetter || cat == .lowercaseLetter || cat == .titlecaseLetter || cat == .otherLetter
+                }
+            }
+            if !englishHasLetters {
+                foundChinese = lines.contains { candidate in
+                    guard !isAllBoxLike(candidate.text) else { return false }
+                    let hanScalars = Array(candidate.text.unicodeScalars.filter(isHan))
+                    guard !hanScalars.isEmpty else { return false }
+                    if hanScalars.count == 1 {
+                        return candidate.confidence >= 0.99
+                            && !starLookalikeHan.contains(Character(hanScalars[0]))
+                    }
+                    // 多字兜底同样排除星级/方框形近字占多数的伪汉字行（如「實責責次次」「大實責」「众次」「口众」）
+                    let lookalikeCount = hanScalars.filter { scalar in
+                        let ch = Character(scalar)
+                        return starLookalikeHan.contains(ch) || boxLikeInWords.contains(ch)
+                    }.count
+                    guard lookalikeCount * 2 <= hanScalars.count else { return false }
+                    return candidate.confidence >= 0.5
+                        && Set(hanScalars).count >= 2
+                        && !isExplainedByEnglishPass(candidate, englishFirst: english)
+                }
+            }
         }
     }
     return foundChinese ? (chineseFirst, true) : (englishFirst, false)
@@ -829,7 +871,7 @@ func chineseHanCount(at box: CGRect, chineseFirst: [PassLine]) -> Int {
     let area = Double(box.width * box.height)
     guard area > 0 else { return 0 }
     var count = 0
-    for other in chineseFirst {
+    for other in chineseFirst where other.confidence >= 0.5 {
         let common = box.intersection(other.box)
         guard !common.isNull, Double(common.width * common.height) >= 0.5 * area else { continue }
         count += other.text.unicodeScalars.filter(isHan).count
@@ -1122,6 +1164,15 @@ func runSelfTest() -> Never {
     // 星级读成的汉字碰巧含一个词（`公众`），但只盖住那串汉字的一半：不算真词
     expectPick("星级读成 `众众公众`（置信度 0.3，英文优先没读到），碰巧含词 `公众`", zh: [pass("*众众公众 Great！", row, 0.3)], en: [], chinese: false)
     expectPick("星级读成 `真众公众的`（置信度 0.3），碰巧含词 `公众`", zh: [pass("真众公众的 Bad", row, 0.3)], en: [], chinese: false)
+    // 小选区单字/隔开中文/常见两字界面词（英文优先未读出字母时必须保留真中文）
+    expectPick("小选区：单字按钮「助」置信度 1.0，英文优先为空", zh: [pass("助", row, 1.0)], en: [], chinese: true)
+    expectPick("小选区：单字按钮「口」方框字不误判为中文", zh: [pass("口", row, 1.0)], en: [], chinese: false)
+    expectPick("小选区：单字星级形近字「實」不误判为中文", zh: [pass("實", row, 1.0)], en: [], chinese: false)
+    expectPick("小选区：数字隔开的「第 1 步」置信度 0.5，英文优先为空", zh: [pass("第 1 步", row, 0.5)], en: [], chinese: true)
+    expectPick("小选区：常见两字界面词「我的」0.3，英文优先为空", zh: [pass("我的", row, 0.3)], en: [], chinese: true)
+    // [R1-P1-1] 小选区非连续汉字兜底同样排除星级/方框形近字占多数的伪汉字行（如「實 責 次」「大 實」「口 众」）
+    expectPick("小选区：纯数字 + 0.5 隔开星级伪汉字「實 責 次」不误判为中文", zh: [pass("4.5", row, 1.0), pass("實 責 次", other, 0.5)], en: [pass("4.5", row, 1.0)], chinese: false)
+    expectPick("小选区：0.5 隔开星级/方框伪汉字「大 實」「口 众」不误判为中文", zh: [pass("大 實", row, 0.5), pass("口 众", other, 0.5)], en: [], chinese: false)
 
     // 文字里有没有真词
     for text in ["首页", "搜索", "项目", "日历", "返回", "回复", "设置与偏好", "联系人员", "A 首页", "◎ 项目 ©", "是首页", "公众"] {
@@ -1646,6 +1697,7 @@ func runSelfTest() -> Never {
     check(!evidence([foreign("4.10.3途川作・・・・・・・", 0.5), foreign("1102mm래퍼", 0.5), foreign("1.", 0.5)], tiny: true), "hasForeignText：很小的图里，中文行 + 两个杂点（谚文 2 个、其余字母 5 个）：不采信")
     let hanPlace = CGRect(x: 0.1, y: 0.5, width: 0.2, height: 0.04)
     check(!evidence([foreign("마음 미", 0.5, hanPlace)], tiny: true, chinese: [pass("品吕回", hanPlace, 0.5)]) && evidence([foreign("마음 미", 0.5, hanPlace)], tiny: true, chinese: [pass("品吕", hanPlace, 0.5)]) && evidence([foreign("마음 미", 0.5, hanPlace)], tiny: true), "hasForeignText：很小的图里，中文优先在同一位置读出的汉字不少于谚文字母：是把中文读歪了")
+    check(evidence([foreign("팀 채팅", 0.5, hanPlace)], tiny: true, chinese: [pass("昌邧岩", hanPlace, 0.3)]), "hasForeignText：很小的图里，中文优先 0.3 低置信度乱码汉字不得压掉真实韩文")
     check(!evidence([foreign("ทน", 0.5, hanPlace)], tiny: true, english: [pass("nu", hanPlace, 1)]) && !evidence([foreign("ทนท", 0.5, hanPlace)], tiny: true, english: [pass("nun", hanPlace, 1)])
           && evidence([foreign("ทน", 0.5, hanPlace)], tiny: true, english: [pass("15, Lies", hanPlace, 1)]) && evidence([foreign("ทน", 0.5, hanPlace)], tiny: true, english: [pass("nuxyz", hanPlace, 1)]) && evidence([foreign("ทน", 0.5, hanPlace)], tiny: true),
           "hasForeignText：很小的图里，英文优先在同一位置读出字母数相当的纯拉丁字母串（`nu`）：是英文，不是泰文")
@@ -4542,6 +4594,213 @@ func upscaleCGImage(_ cg: CGImage, scale: Int) -> CGImage? {
     materializeCrop(cg, rect: PixelRect(x: 0, y: 0, w: cg.width, h: cg.height), scale: scale)
 }
 
+/// 沿选区四条边缘采样背景中位色，用于小区域截屏外扩留白，避免 Vision 在紧贴边界的 1×/2× 小图上漏字或切碎单行。
+func sampleBorderBackground(_ raster: Raster) -> (r: UInt8, g: UInt8, b: UInt8) {
+    let w = raster.width
+    let h = raster.height
+    guard w > 0, h > 0 else { return (245, 245, 245) }
+    var rs: [UInt8] = []
+    var gs: [UInt8] = []
+    var bs: [UInt8] = []
+    let stepX = max(1, w / 32)
+    let stepY = max(1, h / 32)
+    func sample(_ x: Int, _ y: Int) {
+        let off = (y * w + x) * 4
+        guard off + 2 < raster.bytes.count else { return }
+        rs.append(raster.bytes[off])
+        gs.append(raster.bytes[off + 1])
+        bs.append(raster.bytes[off + 2])
+    }
+    var x = 0
+    while x < w {
+        sample(x, 0)
+        if h > 1 { sample(x, h - 1) }
+        x += stepX
+    }
+    var y = 1
+    while y < h - 1 {
+        sample(0, y)
+        if w > 1 { sample(w - 1, y) }
+        y += stepY
+    }
+    guard !rs.isEmpty else { return (245, 245, 245) }
+    rs.sort(); gs.sort(); bs.sort()
+    let mid = rs.count / 2
+    return (rs[mid], gs[mid], bs[mid])
+}
+
+/// 将小选区四周外扩 `pad` 像素并按 `scale`（通常 2×）高质量放大，供 Vision 复读。
+func padAndUpscaleForSmallCrop(_ cg: CGImage, raster: Raster, pad: Int, scale: Int) -> CGImage? {
+    guard pad >= 0, scale >= 1, cg.width > 0, cg.height > 0 else { return nil }
+    let outW = (cg.width + 2 * pad) * scale
+    let outH = (cg.height + 2 * pad) * scale
+    guard outW > 0, outH > 0, outW <= 4096, outH <= 4096 else { return nil }
+    let colorSpace = CGColorSpaceCreateDeviceRGB()
+    let bitmapInfo = CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+    guard let ctx = CGContext(
+        data: nil, width: outW, height: outH, bitsPerComponent: 8,
+        bytesPerRow: outW * 4, space: colorSpace, bitmapInfo: bitmapInfo
+    ) else { return nil }
+    let bg = sampleBorderBackground(raster)
+    ctx.setFillColor(red: CGFloat(bg.r) / 255.0, green: CGFloat(bg.g) / 255.0, blue: CGFloat(bg.b) / 255.0, alpha: 1.0)
+    ctx.fill(CGRect(x: 0, y: 0, width: outW, height: outH))
+    ctx.interpolationQuality = .high
+    ctx.draw(cg, in: CGRect(x: pad * scale, y: pad * scale, width: cg.width * scale, height: cg.height * scale))
+    return ctx.makeImage()
+}
+
+/// 从带留白（`pad` 原始像素）的小图复读结果中提取候选行，并精确映射回原始裁剪图坐标系。
+func extractPaddedCandidateLines(
+    from request: VNRecognizeTextRequest,
+    pad: Int,
+    origWidth: Double,
+    origHeight: Double,
+    minConfidence: Float
+) -> [OcrCandidateLine] {
+    guard let results = request.results, origWidth > 0, origHeight > 0 else { return [] }
+    let padD = Double(pad)
+    let paddedW = origWidth + 2.0 * padD
+    let paddedH = origHeight + 2.0 * padD
+
+    var lines: [OcrCandidateLine] = []
+    lines.reserveCapacity(results.count)
+    for observation in results {
+        guard let candidate = observation.topCandidates(1).first,
+              candidate.confidence >= minConfidence else { continue }
+        let box = observation.boundingBox
+        let px = Double(box.origin.x) * paddedW
+        let py = Double(1.0 - box.origin.y - box.size.height) * paddedH
+        let pw = Double(box.size.width) * paddedW
+        let ph = Double(box.size.height) * paddedH
+        let ox = max(0.0, min(origWidth, px - padD))
+        let oy = max(0.0, min(origHeight, py - padD))
+        let ox2 = max(ox, min(origWidth, px + pw - padD))
+        let oy2 = max(oy, min(origHeight, py + ph - padD))
+        let ow = ox2 - ox
+        let oh = oy2 - oy
+        guard ow >= 1.0, oh >= 1.0, [ox, oy, ow, oh, Double(candidate.confidence)].allSatisfy({ $0.isFinite }) else { continue }
+
+        let normBox = CGRect(
+            x: ox / origWidth,
+            y: 1.0 - (oy + oh) / origHeight,
+            width: ow / origWidth,
+            height: oh / origHeight
+        )
+
+        var words: [OcrWordBox] = []
+        let text = candidate.string
+        var cursor = text.startIndex
+        while cursor < text.endIndex {
+            var end = cursor
+            while end < text.endIndex && !text[end].isWhitespace { end = text.index(after: end) }
+            if end > cursor, let wordBox = try? candidate.boundingBox(for: cursor..<end) {
+                let rect = wordBox.boundingBox
+                let wx1 = max(0.0, min(origWidth, Double(rect.origin.x) * paddedW - padD))
+                let wx2 = max(wx1, min(origWidth, Double(rect.origin.x + rect.size.width) * paddedW - padD))
+                let wordW = wx2 - wx1
+                if wx1.isFinite && wordW.isFinite && wordW > 0 {
+                    words.append(OcrWordBox(text: String(text[cursor..<end]), x: wx1, w: wordW))
+                }
+            }
+            cursor = end < text.endIndex ? text.index(after: end) : end
+        }
+        lines.append(OcrCandidateLine(
+            text: text,
+            normalizedBox: normBox,
+            x: ox, y: oy, w: ow, h: oh,
+            confidence: candidate.confidence,
+            words: words
+        ))
+    }
+    return lines
+}
+
+/// 统计候选行里的有效文字字符数（汉字、假名、谚文、拉丁、阿拉伯、泰文等字母），供小选区留白复读择优。
+private func readableLetterCount(_ lines: [OcrCandidateLine]) -> Int {
+    var count = 0
+    for line in lines {
+        for scalar in line.text.unicodeScalars {
+            let cat = scalar.properties.generalCategory
+            if cat == .uppercaseLetter || cat == .lowercaseLetter || cat == .titlecaseLetter || cat == .otherLetter {
+                count += 1
+            }
+        }
+    }
+    return count
+}
+
+/// 对小区域或单行细条选区执行「同底留白 + 2× 放大」复读：
+/// 解决 Apple Vision 在 1×/2× 紧贴边框小图、单字/短词按钮与细长单行上频繁返回空数组、截掉边字或把单行撕碎的问题。
+private func runSmallCropPaddedPass(
+    cg: CGImage,
+    raster: Raster,
+    thirdPassAllowed: Bool
+) -> (lines: [OcrCandidateLine], pickedChinese: Bool, usedAutomatic: Bool)? {
+    let pad = max(16, min(32, max(cg.width, cg.height) / 2))
+    let scale = 2
+    guard let paddedCG = padAndUpscaleForSmallCrop(cg, raster: raster, pad: pad, scale: scale) else {
+        return nil
+    }
+    let origW = Double(cg.width)
+    let origH = Double(cg.height)
+    let state = ConcurrentOcrState()
+    DispatchQueue.concurrentPerform(iterations: thirdPassAllowed ? 3 : 2) { idx in
+        let handler = VNImageRequestHandler(cgImage: paddedCG, options: [:])
+        switch idx {
+        case 0:
+            let req = makeTextRequest(languages: ["zh-Hans", "en-US"])
+            if (try? handler.perform([req])) != nil {
+                let all = extractPaddedCandidateLines(from: req, pad: pad, origWidth: origW, origHeight: origH, minConfidence: 0.0)
+                let usable = all.filter { $0.confidence >= 0.3 }
+                state.lock.lock()
+                state.chineseAll = all
+                state.chineseUsable = usable
+                state.lock.unlock()
+            }
+        case 1:
+            let req = makeTextRequest(languages: ["en-US", "zh-Hans"])
+            if (try? handler.perform([req])) != nil {
+                let usable = extractPaddedCandidateLines(from: req, pad: pad, origWidth: origW, origHeight: origH, minConfidence: 0.3)
+                state.lock.lock()
+                state.englishUsable = usable
+                state.lock.unlock()
+            }
+        case 2:
+            let req = makeTextRequest(languages: ["en-US", "zh-Hans"], automatic: true)
+            let ok = (try? handler.perform([req])) != nil
+            let usable = ok ? extractPaddedCandidateLines(from: req, pad: pad, origWidth: origW, origHeight: origH, minConfidence: 0.3) : nil
+            state.lock.lock()
+            state.autoPerformed = ok
+            state.autoUsable = usable
+            state.lock.unlock()
+        default:
+            break
+        }
+    }
+    func passLine(_ item: OcrCandidateLine) -> PassLine {
+        PassLine(text: item.text, box: item.normalizedBox, confidence: item.confidence)
+    }
+    guard let choice = chooseRecognitionChoice(chineseFirst: state.chineseUsable, englishFirst: state.englishUsable, line: passLine) else {
+        return nil
+    }
+    var picked = choice.lines
+    let pickedChinese = choice.pickedChinese
+    var usedAuto = false
+    if thirdPassAllowed && state.autoPerformed,
+       let autoLines = state.autoUsable, !autoLines.isEmpty,
+       hasForeignText(
+           autoLines.map(passLine),
+           imageHeight: origH * Double(scale),
+           tiny: true,
+           chineseFirst: (state.chineseAll ?? []).map(passLine),
+           englishFirst: (state.englishUsable ?? []).map(passLine)
+       ) {
+        picked = autoLines
+        usedAuto = true
+    }
+    return (picked, pickedChinese, usedAuto)
+}
+
 /// 从单次 Vision 请求提取候选行并映射回全图坐标（含逐词框与归一化框）。
 func extractCandidateLines(
     from request: VNRecognizeTextRequest,
@@ -7433,6 +7692,39 @@ func recognizeImage(_ cg: CGImage, startedAt: Date, environment: [String: String
             } else {
                 cancelFlag.cancel()
                 automaticTimedOut = true
+            }
+        }
+    }
+
+    // 小区域/细长单行留白 2× 复读：原生 1:1 在紧贴边界的小图（如按钮、单词、细条单行）上容易漏识、低置信度、裁掉首尾字母或把单行切碎。
+    // 仅在非分带小图且原生结果为空、低置信度、细条切碎或极小紧裁图时触发，绝不拖慢或破坏正常大图/多行截图。
+    if !needsLargePartition, let raster = raster {
+        let isSmallOrThin = (workCG.width <= 480 && workCG.height <= 220) || workCG.height <= 64 || workCG.width <= 120
+        let isTinyTight = workCG.width <= 180 && workCG.height <= 72
+        let rawAvgConf: Double = chosen.isEmpty
+            ? 0.0
+            : chosen.reduce(0.0) { $0 + Double($1.confidence) } / Double(chosen.count)
+        let shatteredThinStrip = workCG.height <= 48 && chosen.count >= 2
+        let needsSmallRescue = isSmallOrThin && (chosen.isEmpty || rawAvgConf < 0.85 || shatteredThinStrip || isTinyTight)
+        if needsSmallRescue, let padded = runSmallCropPaddedPass(cg: workCG, raster: raster, thirdPassAllowed: thirdPassAllowed), !padded.lines.isEmpty {
+            let padAvgConf = padded.lines.reduce(0.0) { $0 + Double($1.confidence) } / Double(padded.lines.count)
+            let rawLetters = readableLetterCount(chosen)
+            let padLetters = readableLetterCount(padded.lines)
+            let shouldAdopt: Bool
+            if chosen.isEmpty {
+                shouldAdopt = true
+            } else if shatteredThinStrip && padded.lines.count < chosen.count && padAvgConf >= rawAvgConf - 0.05 && padLetters >= rawLetters {
+                shouldAdopt = true
+            } else if padAvgConf > rawAvgConf + 0.05 && padLetters >= rawLetters {
+                shouldAdopt = true
+            } else if isTinyTight && padLetters > rawLetters && padAvgConf >= rawAvgConf {
+                shouldAdopt = true
+            } else {
+                shouldAdopt = false
+            }
+            if shouldAdopt {
+                chosen = padded.lines
+                usedAutomatic = usedAutomatic || padded.usedAutomatic
             }
         }
     }

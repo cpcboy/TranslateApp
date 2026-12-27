@@ -474,20 +474,38 @@ export function TranslateOverlay() {
     const initializedRef = { current: false };
 
     let unlistenUpdate: (() => void) | undefined;
+    let unlistenReady = false;
+    let firstFetchDone = false;
+    const catchUpAfterListen = () => {
+      // 小选区 OCR/翻译常在几十毫秒内完成：若事件订阅晚于首次 captureBlocks() 返回且期间已推进到 translating/done，
+      // 订阅就绪后立刻补拉一次快照，彻底消除永久停留在「识别中… / 翻译中…」的竞态窗口。
+      if (disposed || !unlistenReady || !firstFetchDone || stageRef.current === "done") return;
+      void api
+        .captureBlocks()
+        .then((view) => applyView(view, false))
+        .catch(() => {});
+    };
     void onCaptureUpdate((view) => applyView(view, true)).then((fn) => {
       if (disposed) {
         fn();
         return;
       }
       unlistenUpdate = fn;
+      unlistenReady = true;
+      catchUpAfterListen();
     });
 
     void api
       .captureBlocks()
-      .then((view) => applyView(view, false))
+      .then((view) => {
+        applyView(view, false);
+        firstFetchDone = true;
+        catchUpAfterListen();
+      })
       .catch((err) => {
         if (disposed) return;
         initializedRef.current = true;
+        firstFetchDone = true;
         stageRef.current = "done";
         setStage("done");
         setBounds(null);
@@ -1282,13 +1300,33 @@ export function TranslateOverlay() {
 
   const effectiveBarH = Math.max(40, toolbarMainHeight);
   const needToolbarSpace = effectiveBarH + 12;
-  const spaceBelow = Math.max(0, viewH - (stageRect.y + stageRect.h));
+  const chromeMinW = Math.max(stageRect.w, 300);
+  const chromeWidth = Math.min(viewW > 0 ? viewW : chromeMinW, chromeMinW);
+  const chromeLeft = Math.min(
+    stageRect.x,
+    Math.max(0, (viewW > 0 ? viewW : chromeMinW) - chromeWidth),
+  );
+  const chromeMinHeight = Math.max(
+    stageRect.h,
+    Math.min(Math.max(0, (viewH > 0 ? viewH : 84) - stageRect.y), 84),
+  );
+  // 超矮选区（如 20–48pt）出现顶部告警横幅（报错 / 没识别到文字 / 译文和原文一样）时，
+  // 底部工具条顺延到横幅下方，避免 z-30 工具条压住横幅下半截。
+  const hasTopAlertBanner =
+    Boolean(error) ||
+    (stage === "done" && blocks !== null && blocks.length === 0) ||
+    (stage === "done" && !error && !showOriginal && isNothingToReplace(blocks));
+  const bottomToolbarAnchorBottom =
+    hasTopAlertBanner && stageRect.h < 68
+      ? Math.max(stageRect.y + stageRect.h, stageRect.y + Math.min(chromeMinHeight, 68))
+      : stageRect.y + stageRect.h;
+  const spaceBelow = Math.max(0, viewH - bottomToolbarAnchorBottom);
   const spaceAbove = Math.max(0, stageRect.y);
   const toolbarDock =
     spaceBelow >= needToolbarSpace ? "bottom" : spaceAbove >= needToolbarSpace ? "top" : "inside-bottom";
   const toolbarTop =
     toolbarDock === "bottom"
-      ? stageRect.y + stageRect.h + 8
+      ? Math.min(Math.max(4, viewH - effectiveBarH - 4), bottomToolbarAnchorBottom + 8)
       : toolbarDock === "top"
         ? Math.max(4, stageRect.y - (effectiveBarH + 6))
         : Math.max(8, viewH - (effectiveBarH + 12));
@@ -1309,17 +1347,6 @@ export function TranslateOverlay() {
     Math.floor((popoverUp ? spaceAboveBar : spaceBelowBar) - 10),
   );
   const popoverMaxHeight = viewH > 0 ? Math.min(220, maxEdgeHeight) : 180;
-
-  const chromeMinW = Math.max(stageRect.w, 300);
-  const chromeWidth = Math.min(viewW > 0 ? viewW : chromeMinW, chromeMinW);
-  const chromeLeft = Math.min(
-    stageRect.x,
-    Math.max(0, (viewW > 0 ? viewW : chromeMinW) - chromeWidth),
-  );
-  const chromeMinHeight = Math.max(
-    stageRect.h,
-    Math.min(Math.max(0, (viewH > 0 ? viewH : 84) - stageRect.y), 84),
-  );
 
   const showToolbar = stage === "done" || retranslating;
   const hasPendingText = Boolean(textDraft && textDraft.value.trim().length > 0);

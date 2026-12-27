@@ -95,6 +95,7 @@ const ipcMock = vi.hoisted(() => ({
   closeOverlay: vi.fn<(generation?: number) => Promise<void>>(),
   updateHandlers: [] as Array<(view: CaptureView) => void>,
   updateUnlistenCalls: 0,
+  onCaptureUpdateOverride: null as ((handler: (view: CaptureView) => void) => Promise<() => void>) | null,
 }));
 
 const exportMock = vi.hoisted(() => ({
@@ -116,6 +117,9 @@ vi.mock("../../lib/ipc", async (importOriginal) => {
       closeOverlay: ipcMock.closeOverlay,
     },
     onCaptureUpdate: (handler: (view: CaptureView) => void) => {
+      if (ipcMock.onCaptureUpdateOverride) {
+        return ipcMock.onCaptureUpdateOverride(handler);
+      }
       ipcMock.updateHandlers.push(handler);
       return Promise.resolve(() => {
         ipcMock.updateUnlistenCalls++;
@@ -3323,5 +3327,75 @@ describe("TranslateOverlay 运行时状态机与工具条回归测试", () => {
     const topNoticeEl = findElement(topNoticeTree, (el) => el.props["data-testid"] === "capture-notice")!;
     expect(topNoticeEl.props["data-notice-max-height"]).toBeUndefined();
     expect((topNoticeEl.props.style as { maxHeight: string }).maxHeight).toBe("calc(100% - 12px)");
+  });
+
+  it("小选区极速结束时 onCaptureUpdate 订阅晚于首次 captureBlocks 仍能自动补拉到 done，且超矮选区错误横幅不被底部工具条压住", async () => {
+    // 场景 1：首次 captureBlocks() 返回 ocr，此时 onCaptureUpdate 尚未注册完，期间后端已完成 done（事件丢失）
+    let resolveListen!: (unlisten: () => void) => void;
+    const unlistenSpy = vi.fn();
+    ipcMock.onCaptureUpdateOverride = () =>
+      new Promise<() => void>((resolve) => {
+        resolveListen = resolve;
+      });
+    const ocrView: CaptureView = {
+      generation: 30,
+      revision: 1,
+      stage: "ocr",
+      blocks: [],
+      error: null,
+      notice: null,
+      bounds: { w: 640, h: 288 },
+      image_rect: { x: 260, y: 0, w: 120, h: 20 },
+      target_lang: null,
+      has_image: false,
+    };
+    const doneView: CaptureView = {
+      ...ocrView,
+      stage: "done",
+      has_image: true,
+      target_lang: "zh",
+      blocks: [{ text: "设置", x: 4, y: 2, w: 40, h: 16, line_h: 16, lines: 1, translated: true, unchanged: false }],
+    };
+    ipcMock.captureBlocks.mockResolvedValueOnce(ocrView).mockResolvedValueOnce(doneView);
+
+    windowState.innerWidth = 640;
+    windowState.innerHeight = 288;
+    renderOverlay();
+    await flush();
+    let root = renderOverlay();
+    // 订阅前尚停留在 ocr
+    expect(ipcMock.captureBlocks).toHaveBeenCalledTimes(1);
+
+    // 订阅完成后自动触发补拉，直接恢复到 done
+    ipcMock.onCaptureUpdateOverride = null;
+    resolveListen(unlistenSpy);
+    await flush();
+    root = renderOverlay();
+    expect(ipcMock.captureBlocks).toHaveBeenCalledTimes(2);
+    expect(findToolbarProps(root)).toBeTruthy();
+
+    // 场景 2：20pt 超矮选区出现错误横幅，底部工具条自动顺延到横幅下方（top >= 76），不压住错误文案
+    resetHooks();
+    setupMockGlobals();
+    windowState.innerWidth = 640;
+    windowState.innerHeight = 288;
+    const shortErrorView: CaptureView = {
+      generation: 31,
+      revision: 1,
+      stage: "done",
+      blocks: [],
+      error: "模型未完整译成目标语言",
+      notice: null,
+      bounds: { w: 640, h: 288 },
+      image_rect: { x: 260, y: 0, w: 120, h: 20 },
+      target_lang: "zh",
+      has_image: true,
+    };
+    ipcMock.captureBlocks.mockResolvedValue(shortErrorView);
+    renderOverlay();
+    await flush();
+    const errRoot = renderOverlay();
+    const errToolbar = findElement(errRoot, (el) => el.props["data-testid"] === "capture-toolbar-anchor")!;
+    expect((errToolbar.props.style as { top: number }).top).toBeGreaterThanOrEqual(76);
   });
 });
