@@ -4,6 +4,28 @@
 
 ## [Unreleased]
 
+### 新增 · 2026-12-27 — 顶栏「历史」入口：离线复习最近 100 条翻译与查词记录
+
+**起因**：负责人要求在 SENSE 中增加「历史」按钮，点开后可回顾最近 100 条翻译记录与完整结果，便于日常学习与复习。
+
+**改了什么**
+- **本地 SQLite 增量建表与 100 条裁剪**（`sense/src-tauri/src/cache/mod.rs`、`sense/src-tauri/src/commands/history.rs`、`sense/src-tauri/src/lib.rs`）：
+  - 在现有 `sense.db` 中严格按「只加不删」新增 `history` 表与 `idx_history_created(created_at DESC, id DESC)` 索引，不动 `entries` 缓存表与 `clicks` 表；清空历史不影响查词缓存，标废缓存不删历史。
+  - 新增 6 个 Tauri 命令（`list_history`、`get_history_detail`、`save_history`、`update_history_study_notes`、`delete_history_item`、`clear_history`）并广播 `sense://history-changed`；写入时按「同类型 + 同原文 + 同目标语言」去重置顶（译文未变时自动保留已存学习笔记）并严格裁至最新 `HISTORY_MAX_ENTRIES = 100` 条。
+  - 列表接口在无搜索词时仅取前 480 字折叠预览，避免把整篇长文拖过 IPC；搜索时对 100 条内完整原文、译文、词头做折叠空白 + Unicode 小写匹配（多行截图/文本用空格搜也可命中）。
+- **三种翻译路径自动入历史与学习笔记回写**（`sense/src/lib/store.ts`、`sense/src/features/lookup/useStudyNotes.ts`、`sense/src-tauri/src/commands/longtext.rs`、`sense/src-tauri/src/capture.rs`）：
+  - 查词成功（含缓存命中）、句子/长文翻译完整结束、以及截屏翻译（含重译）成功且有真实译出块时自动记入历史；失败、用户停止或异常中断的不写入；长文超限截断与截屏部分块失败均如实带 `truncated: true`，中文查词降级保留 `untranslated: true`。
+  - `LongTextResult` 与 `capture::TranslateStats` 补充实际使用的 `model`，避免切模型竞态错归属；学习笔记异步生成或命中缓存时自动挂回对应文本历史记录（离线复看 0 额外请求）。
+- **「历史」界面与离线复习视图**（`sense/src/App.tsx`、`sense/src/lib/history.ts`、`sense/src/features/history/HistoryView.tsx`、`sense/src/features/history/HistoryTextReview.tsx`、`sense/src/features/lookup/StudyPanel.tsx`）：
+  - 顶栏导航新增「历史」标签；支持 `全部 / 查词 / 翻译 / 截图` 筛选、自绘中文占位符全文搜索框、计数 `共 N / 100 条`、单条删除与两步内联确认「清空历史」。
+  - 点开任意记录离线复看完整结果：查词记录经严格 zod 校验后复用 `ResultCard` / `SenseCard`（含写法改正、朗读、展开义项与损坏降级提示）；文本与截屏记录复用双栏 `Pane` / `Prose`、同步滚动、朗读、划词查义与只读 `StudyPanel`（不触发自动学习笔记请求），支持「上一条 / 下一条」连续复习、「重新查词 / 重新翻译」跳回查词页，并恢复返回列表时的滚动位置；`Esc` 严格按「划词浮层 → 清空确认 → 详情回列表 → 历史回查词」分层处理。
+
+**影响面**：仅新增历史存储、IPC 命令与前端「历史」视图；`SENSE-v1.0/spec/` 契约、`entries` 缓存表与既有查词/长文/截屏流程无破坏性变更；无新增依赖、无服务端。
+
+**Review 与验证**：独立对抗复核（`code-reviewer`，Gemini 4 Neon / Extra High）两轮：第一轮指出 2 条 P1（① `parseSavedStudyNotes` 对数组与完整性标记使用 `.catch` 会在数据损坏时静默抹成「没发现错误」；② `HistoryView` 的 `selectedIdRef.current` 未同步更新且 `handleDelete` 读旧闭包 `selectedId`，删详情时可能与 `history-changed` 竞态）与 8 组 P2（截屏部分失败标 `truncated` 与模型归属、多行空白折叠搜索、查词历史外层严格 zod、`onHistoryChanged` 稳态订阅、报错态不叠空态、缺失态禁删、划词浮层同步状态与窄屏朗读按钮、`App` 全局 `Esc` 守卫），全部修复并补回归测试后第二轮 **NO_BLOCKERS**（0 P0 / 0 P1 / 0 剩余 P2）；独立质检（`verifier`）在隔离副本两轮均全绿（第二轮 7/7 **PASS**：`npm run typecheck`、`npm test` 47 文件 / 1153 用例、`npm run build`、`cargo check --lib` 0 警告、`cargo test` 513 用例）。
+
+**回滚**：`git revert e82d630`（`sense.db` 中新增的 `history` 表为空闲表，旧版本忽略它，无数据迁移风险）。
+
 ## [0.1.11] - 2026-12-26
 
 ### 正式发布 · 2026-12-26 — GitHub Release `v0.1.11`
