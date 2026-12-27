@@ -506,14 +506,16 @@ export function RankingRow({
                         {ex.sentence_text && (
                           <p className="mt-0.5 text-[14px] leading-relaxed text-[#e6e1d8]">
                             <span>{ex.sentence_text}</span>
-                            {/^[A-Za-z"'(]/.test(ex.sentence_text) && (
-                              <SpeakButton
-                                text={ex.sentence_text}
-                                lang="en"
-                                label="朗读例句"
-                                className="ml-2 align-middle"
-                              />
-                            )}
+                            {item.board !== "mistake" &&
+                              !ex.sentence_text.includes("→") &&
+                              /^[A-Za-z"'(]/.test(ex.sentence_text) && (
+                                <SpeakButton
+                                  text={ex.sentence_text}
+                                  lang="en"
+                                  label="朗读例句"
+                                  className="ml-2 align-middle"
+                                />
+                              )}
                           </p>
                         )}
                         <div className="mt-0.5 flex flex-wrap items-center justify-between gap-2 text-[12.5px] text-subtle">

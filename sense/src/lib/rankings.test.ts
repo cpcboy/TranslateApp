@@ -54,6 +54,9 @@ describe("排行榜纯逻辑与事件构造", () => {
       correction: { corrected: "receive", explanation: "c 后面写 ei。" },
     });
     expect(wordInput.headword).toBe("receive");
+    expect(wordInput.phoneticPos).toContain("/x/");
+    expect(wordInput.glossSummary).not.toContain("/x/");
+    expect(wordInput.glossSummary).toContain("充电");
     expect(wordInput.corrected).toBe("receive");
     expect(wordInput.correctionExplanation).toBe("c 后面写 ei。");
 

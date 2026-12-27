@@ -217,6 +217,41 @@ fn refresh_rankings_in_tx(
     Ok((true, cutoff))
 }
 
+/// 精准判断次级标签是否真正携带音标（匹配独立 `/.../` 或 `[...]` 音标段，内部非空、不含汉字与句点、且首尾不被字母紧贴），
+/// 防止把 `n./v.`、`v/n/adj`、`利用/借助`、`[正式] 缓解` 等词性/中文简释误认成词典音标而覆盖真实音标。
+fn has_phonetic_notation(s: &str) -> bool {
+    let chars: Vec<(usize, char)> = s.char_indices().collect();
+    let is_han = |c: char| matches!(c, '\u{3400}'..='\u{4DBF}' | '\u{4E00}'..='\u{9FFF}' | '\u{F900}'..='\u{FAFF}');
+    for idx in 0..chars.len() {
+        let (open_byte, open_ch) = chars[idx];
+        let close_ch = match open_ch {
+            '/' => '/',
+            '[' => ']',
+            _ => continue,
+        };
+        if idx > 0 && chars[idx - 1].1.is_alphabetic() {
+            continue;
+        }
+        let Some(end_idx) = ((idx + 1)..chars.len()).find(|&j| chars[j].1 == close_ch) else {
+            continue;
+        };
+        if end_idx + 1 < chars.len() && chars[end_idx + 1].1.is_alphabetic() {
+            continue;
+        }
+        let inner = s[open_byte + open_ch.len_utf8()..chars[end_idx].0].trim();
+        let len = inner.chars().count();
+        if len >= 1
+            && len <= 48
+            && inner.chars().any(char::is_alphabetic)
+            && !inner.chars().any(is_han)
+            && !inner.contains('.')
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn write_events_in_tx(
     tx: &rusqlite::Transaction<'_>,
     events: &[StudyEventInput],
@@ -271,42 +306,93 @@ fn write_events_in_tx(
             }
         }
 
-        tx.execute(
-            "INSERT INTO study_daily_stats (
-                day_key, board, sub_kind, item_key, display_label, secondary_label, explanation,
-                hit_count, sentence_count, last_seen_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
-             ON CONFLICT(day_key, board, item_key) DO UPDATE SET
-                hit_count = hit_count + excluded.hit_count,
-                sentence_count = sentence_count + excluded.sentence_count,
-                last_seen_at = MAX(last_seen_at, excluded.last_seen_at),
-                sub_kind = CASE WHEN sub_kind = 'word' THEN 'word' ELSE excluded.sub_kind END,
-                display_label = CASE
-                    WHEN excluded.sub_kind = 'word' OR display_label = '' THEN excluded.display_label
-                    ELSE display_label
-                END,
-                secondary_label = CASE
-                    WHEN excluded.secondary_label != '' THEN excluded.secondary_label
-                    ELSE secondary_label
-                END,
-                explanation = CASE
-                    WHEN excluded.explanation != '' THEN excluded.explanation
-                    ELSE explanation
-                END",
-            params![
-                day_key,
-                &ev.board,
-                &ev.sub_kind,
-                item_key,
-                display_label,
-                ev.secondary_label.trim(),
-                ev.explanation.trim(),
-                ev.hit_delta,
-                ev.sentence_delta.max(0),
-                now_ms,
-            ],
-        )
-        .map_err(|err| format!("写入学习统计失败: {err}"))?;
+        let ev_sec = ev.secondary_label.trim();
+        let ev_expl = ev.explanation.trim();
+        let existing_same_day: Option<(String, String, String, String)> = tx
+            .query_row(
+                "SELECT sub_kind, display_label, secondary_label, explanation
+                 FROM study_daily_stats
+                 WHERE day_key = ?1 AND board = ?2 AND item_key = ?3",
+                params![day_key, &ev.board, item_key],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .ok();
+
+        if let Some((cur_sub, cur_label, cur_sec, cur_expl)) = existing_same_day {
+            let cur_rich = has_phonetic_notation(&cur_sec);
+            let ev_rich = has_phonetic_notation(ev_sec);
+            let upgrading_to_word = ev.sub_kind == "word" && cur_sub != "word";
+            let next_sub = if cur_sub == "word" {
+                cur_sub
+            } else {
+                ev.sub_kind.clone()
+            };
+            let next_label = if cur_label.is_empty()
+                || (ev_rich && !cur_rich)
+                || (upgrading_to_word && !cur_rich)
+            {
+                display_label.to_string()
+            } else {
+                cur_label
+            };
+            let next_sec = if cur_sec.is_empty() || ev_rich || (!cur_rich && !ev_sec.is_empty()) {
+                ev_sec.to_string()
+            } else {
+                cur_sec
+            };
+            let next_expl = if cur_expl.is_empty()
+                || (ev_rich && !ev_expl.is_empty())
+                || (!cur_rich && !ev_expl.is_empty())
+            {
+                ev_expl.to_string()
+            } else {
+                cur_expl
+            };
+            tx.execute(
+                "UPDATE study_daily_stats
+                 SET hit_count = hit_count + ?4,
+                     sentence_count = sentence_count + ?5,
+                     last_seen_at = MAX(last_seen_at, ?6),
+                     sub_kind = ?7,
+                     display_label = ?8,
+                     secondary_label = ?9,
+                     explanation = ?10
+                 WHERE day_key = ?1 AND board = ?2 AND item_key = ?3",
+                params![
+                    day_key,
+                    &ev.board,
+                    item_key,
+                    ev.hit_delta,
+                    ev.sentence_delta.max(0),
+                    now_ms,
+                    next_sub,
+                    next_label,
+                    next_sec,
+                    next_expl,
+                ],
+            )
+            .map_err(|err| format!("更新当日学习统计失败: {err}"))?;
+        } else {
+            tx.execute(
+                "INSERT INTO study_daily_stats (
+                    day_key, board, sub_kind, item_key, display_label, secondary_label, explanation,
+                    hit_count, sentence_count, last_seen_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                params![
+                    day_key,
+                    &ev.board,
+                    &ev.sub_kind,
+                    item_key,
+                    display_label,
+                    ev_sec,
+                    ev_expl,
+                    ev.hit_delta,
+                    ev.sentence_delta.max(0),
+                    now_ms,
+                ],
+            )
+            .map_err(|err| format!("写入学习统计失败: {err}"))?;
+        }
 
         if let Some(ex) = &ev.example {
             let wrong = ex.wrong_text.trim();
@@ -1157,19 +1243,31 @@ impl Cache {
                 meta_map
                     .entry(key)
                     .and_modify(|(cur_sub, cur_label, cur_sec, cur_expl)| {
-                        if sub == "word" && cur_sub != "word" {
+                        let cur_rich = has_phonetic_notation(cur_sec);
+                        let row_rich = has_phonetic_notation(&sec);
+                        let upgrading_to_word = sub == "word" && cur_sub != "word";
+                        if upgrading_to_word {
                             *cur_sub = sub.clone();
+                        }
+                        if row_rich && !cur_rich {
+                            // 完整词典查词（带音标）的展示词头、音标与多义项摘要优先于后来某天的划词简释
                             if !label.is_empty() {
                                 *cur_label = label.clone();
                             }
-                        } else if cur_label.is_empty() && !label.is_empty() {
-                            *cur_label = label.clone();
-                        }
-                        if cur_sec.is_empty() && !sec.is_empty() {
                             *cur_sec = sec.clone();
-                        }
-                        if cur_expl.is_empty() && !expl.is_empty() {
-                            *cur_expl = expl.clone();
+                            if !expl.is_empty() {
+                                *cur_expl = expl.clone();
+                            }
+                        } else {
+                            if (cur_label.is_empty() || (upgrading_to_word && !cur_rich)) && !label.is_empty() {
+                                *cur_label = label.clone();
+                            }
+                            if cur_sec.is_empty() && !sec.is_empty() {
+                                *cur_sec = sec.clone();
+                            }
+                            if cur_expl.is_empty() && !expl.is_empty() {
+                                *cur_expl = expl.clone();
+                            }
                         }
                     })
                     .or_insert((sub, label, sec, expl));
@@ -1468,11 +1566,13 @@ impl Cache {
                                     .get("vocab")
                                     .and_then(|v| serde_json::from_value(v.clone()).ok())
                                     .unwrap_or_default();
+                                // 中译英历史（check == false）的重点词来自英文译文 result_text，回填例句时也取英文译文
+                                let vocab_text = if check { &source_text } else { &result_text };
                                 events.extend(crate::study_analyzer::analyze_study_notes(
                                     check,
                                     &issues,
                                     &vocab,
-                                    &source_text,
+                                    vocab_text,
                                 ));
                             }
                         }
@@ -2012,6 +2112,52 @@ mod tests {
             .list_rankings_on_day("lookup_word", None, Some("schedule"), None, "2026-12-27", 4_500)
             .expect("查");
         assert_eq!(check_ipa.items[0].secondary_label, "/ˈskedʒuːl/ · n. / v.");
+
+        // [审计 P2-3] 同天与跨天的划词查义（无音标）均不得覆盖完整词典查词的词头、音标与多义项摘要
+        let mut full_dict = make_rank_event("lookup_word", "word", "receive", "receive", 1, 0, false);
+        full_dict.secondary_label = "/rɪˈsiːv/ · 动".to_string();
+        full_dict.explanation = "收到；接收；接待".to_string();
+        cache.record_study_events_on_day(&[full_dict], "2026-12-26", "2026-12-27", 1_000).expect("写词典");
+        let mut same_day_gloss = make_rank_event("lookup_word", "word", "receive", "received", 1, 1, false);
+        same_day_gloss.secondary_label = "v".to_string();
+        same_day_gloss.explanation = "收到了".to_string();
+        cache.record_study_events_on_day(&[same_day_gloss.clone()], "2026-12-26", "2026-12-27", 2_000).expect("同天划词");
+        cache.record_study_events_on_day(&[same_day_gloss], "2026-12-27", "2026-12-27", 3_000).expect("跨天划词");
+        let after_gloss = cache
+            .list_rankings_on_day("lookup_word", None, Some("receive"), None, "2026-12-27", 4_000)
+            .expect("查 receive");
+        assert_eq!(after_gloss.items[0].total_hits, 3);
+        assert_eq!(after_gloss.items[0].display_label, "receive");
+        assert_eq!(after_gloss.items[0].secondary_label, "/rɪˈsiːv/ · 动");
+        assert_eq!(after_gloss.items[0].explanation, "收到；接收；接待");
+
+        // [R1-P1-7] 带 `/` 或 `[` 的非音标词性/中文简释（如 `n./v.`、`利用/借助`、`[正式] 缓解`）绝不得误判为音标并覆盖真实词典音标
+        for fake_ipa in ["n./v.", "v/n/adj", "利用/借助", "[正式] 缓解"] {
+            let mut fake_gloss = make_rank_event("lookup_word", "word", "receive", "received", 1, 1, false);
+            fake_gloss.secondary_label = fake_ipa.to_string();
+            fake_gloss.explanation = "临时简释".to_string();
+            cache.record_study_events_on_day(&[fake_gloss.clone()], "2026-12-26", "2026-12-27", 5_000).expect("同天假音标");
+            cache.record_study_events_on_day(&[fake_gloss], "2026-12-27", "2026-12-27", 6_000).expect("跨天假音标");
+        }
+        let still_ipa = cache
+            .list_rankings_on_day("lookup_word", None, Some("receive"), None, "2026-12-27", 7_000)
+            .expect("复查 receive");
+        assert_eq!(still_ipa.items[0].display_label, "receive");
+        assert_eq!(still_ipa.items[0].secondary_label, "/rɪˈsiːv/ · 动");
+        assert_eq!(still_ipa.items[0].explanation, "收到；接收；接待");
+
+        // [R1-P1-8] 跨天无音标时，较早天的直接查词（sub_kind = word）仍应升级较晚天的非 word 展示词头
+        let mut day1_word = make_rank_event("lookup_word", "word", "run", "run", 1, 0, false);
+        day1_word.secondary_label.clear();
+        let mut day2_sent = make_rank_event("lookup_word", "sentence_word", "run", "Running", 1, 1, false);
+        day2_sent.secondary_label = "奔跑".to_string();
+        cache.record_study_events_on_day(&[day1_word], "2026-12-26", "2026-12-27", 1_000).expect("d1");
+        cache.record_study_events_on_day(&[day2_sent], "2026-12-27", "2026-12-27", 2_000).expect("d2");
+        let upgraded = cache
+            .list_rankings_on_day("lookup_word", None, Some("run"), None, "2026-12-27", 3_000)
+            .expect("查 run");
+        assert_eq!(upgraded.items[0].sub_kind, "word");
+        assert_eq!(upgraded.items[0].display_label, "run");
     }
 
     #[test]
@@ -2050,8 +2196,44 @@ mod tests {
         );
         cache.save_history(&h_text).expect("写历史");
 
-        assert_eq!(cache.backfill_rankings_from_history_once().expect("首次回填"), 1);
+        // [审计 P2-4] 中译英历史（check == false）回填短语词条时应挂载英文译文例句，而不是中文原文
+        let mut h_zh_en = sample_history(
+            "text",
+            "不要把团队的支持视为理所当然。",
+            "Never take for granted the team's support.",
+            Some("en"),
+        );
+        h_zh_en.source_lang = Some("zh".to_string());
+        h_zh_en.source_lang_name = Some("中文".to_string());
+        h_zh_en.study_notes_json = Some(
+            serde_json::json!({
+                "version": 1,
+                "check": false,
+                "notes": {
+                    "english": true,
+                    "issues": [],
+                    "vocab": [{
+                        "term": "take for granted",
+                        "pos": "phr",
+                        "meaning": "视为理所当然",
+                        "synonyms": []
+                    }]
+                }
+            })
+            .to_string(),
+        );
+        cache.save_history(&h_zh_en).expect("写中译英历史");
+
+        assert_eq!(cache.backfill_rankings_from_history_once().expect("首次回填"), 2);
         assert_eq!(cache.backfill_rankings_from_history_once().expect("二次回填应幂等"), 0);
+
+        let phrase_row = cache
+            .list_rankings("lookup_word", None, Some("take for granted"), None)
+            .expect("查短语");
+        assert_eq!(
+            phrase_row.items[0].examples[0].sentence_text,
+            "Never take for granted the team's support."
+        );
 
         let grammar = cache.list_rankings("lookup_grammar", None, None, None).expect("语法榜");
         assert!(grammar.items.iter().any(|i| i.item_key == "grammar:concession-clause"));
@@ -2067,7 +2249,7 @@ mod tests {
         assert!(cache.clear_rankings(Some("lookup_grammar")).expect("清语法榜") >= 1);
         assert_eq!(cache.list_rankings("lookup_grammar", None, None, None).expect("语法空").board_total, 0);
         // 历史与查词缓存完全不受影响
-        assert_eq!(cache.list_history(None, None, None).expect("历史仍在").total, 1);
+        assert_eq!(cache.list_history(None, None, None).expect("历史仍在").total, 2);
         assert_eq!(cache.get(&key).expect("缓存仍在").as_deref(), Some("{\"ok\":1}"));
     }
 }

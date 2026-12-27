@@ -128,15 +128,15 @@ export default function App() {
               但按钮/输入框仍优先响应点击（Tauri 会在 clickable 元素上短路）。 */}
           <header
             data-tauri-drag-region="deep"
-            className="flex shrink-0 items-center justify-between gap-4 border-b border-line py-4 pl-5 pr-7"
+            className="flex shrink-0 items-center justify-between gap-3 border-b border-line py-4 pl-4 pr-5"
           >
-            <div className="flex shrink-0 items-center gap-5">
+            <div className="flex shrink-0 items-center gap-3.5">
               {isTauri && <WindowControls />}
-              <div className="flex items-baseline gap-4">
+              <div className="flex items-baseline gap-3">
                 <span className="font-serif text-[22px] font-semibold tracking-[0.16em] text-paper">
                   SENSE
                 </span>
-                <nav className="flex items-center gap-1">
+                <nav className="flex items-center gap-0.5">
                   <Tab active={view === "lookup"} onClick={() => setView("lookup")}>
                     查词
                   </Tab>
@@ -243,8 +243,8 @@ function Tab({
       onClick={onClick}
       className={
         active
-          ? "whitespace-nowrap rounded-md bg-[rgba(248,246,241,0.12)] px-3.5 py-2 text-[15px] font-medium text-paper"
-          : "whitespace-nowrap rounded-md px-3.5 py-2 text-[15px] text-muted hover:text-paper"
+          ? "whitespace-nowrap rounded-md bg-[rgba(248,246,241,0.12)] px-2.5 py-2 text-[15px] font-medium text-paper"
+          : "whitespace-nowrap rounded-md px-2.5 py-2 text-[15px] text-muted hover:text-paper"
       }
     >
       {children}

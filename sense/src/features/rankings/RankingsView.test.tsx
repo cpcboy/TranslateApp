@@ -88,6 +88,8 @@ describe("RankingRow 与 RankingsView 渲染", () => {
     expect(html).toContain("易错语法");
     expect(html).toMatch(/<del[^>]*>He go<\/del>/);
     expect(html).toMatch(/<ins[^>]*>He went<\/ins>/);
+    expect(html).toContain("朗读 He went");
+    expect(html).not.toContain("朗读例句");
     expect(html).not.toContain(">查词</button>");
   });
 

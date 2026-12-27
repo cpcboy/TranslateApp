@@ -82,7 +82,7 @@ export function lookupTargetWord(item: {
   return /^[A-Za-z][A-Za-z\s'-]*$/.test(word) ? word : null;
 }
 
-/** 构造查词成功后的学习统计入参。 */
+/** 构造查词成功后的学习统计入参（释义摘要不再重复拼接音标，音标已在 `phoneticPos` 展示）。 */
 export function buildWordStudyInput(params: {
   query: string;
   entry: WordEntry;
@@ -92,11 +92,17 @@ export function buildWordStudyInput(params: {
   const ipa = params.entry.pronunciation.ipa ?? params.entry.pronunciation.pinyin ?? "";
   const pos = params.entry.pos.map(posLabel).join(" / ");
   const phoneticPos = [ipa, pos].filter(Boolean).join(" · ");
+  const senseGlosses = params.entry.senses
+    .slice(0, 3)
+    .map((sense) => sense.gloss_zh.trim())
+    .filter(Boolean)
+    .join("；");
+  const glossSummary = senseGlosses || params.entry.notes?.trim() || summarizeWordEntry(params.entry);
   return {
     query: params.query.trim(),
     headword: params.entry.word.trim(),
     phoneticPos,
-    glossSummary: summarizeWordEntry(params.entry),
+    glossSummary,
     untranslated: params.untranslated,
     corrected: params.correction?.corrected ?? null,
     correctionExplanation: params.correction?.explanation ?? null,

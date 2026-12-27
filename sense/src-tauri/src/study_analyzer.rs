@@ -294,6 +294,7 @@ fn irregular_lemma(word: &str) -> Option<&'static str> {
         "struck" => "strike",
         "hung" => "hang",
         "dug" => "dig",
+        "putted" => "putt",
         "children" => "child",
         "feet" => "foot",
         "teeth" => "tooth",
@@ -314,7 +315,196 @@ fn is_vowel(b: u8) -> bool {
     matches!(b, b'a' | b'e' | b'i' | b'o' | b'u')
 }
 
-/// 轻量安全词形归一：合并常见复数与常规过去式/进行时，保留原义且不破坏例外词。
+/// 复数/三单以 `-ches` 结尾但原形以 `-che` 结尾的常见词（不能直接去掉 `es`）。
+const CHE_SILENT_E_PLURALS: &[&str] = &[
+    "caches", "aches", "headaches", "avalanches", "niches", "psyches", "brioches",
+];
+
+/// 以 `-ed` / `-ing` 结尾去掉后缀后仍明确**不**补回静音 `e` 的常见词干（兜底保护如 `belonged`/`budgeted`/`targeted`/`interpreted`）。
+const NON_SILENT_E_STEMS: &[&str] = &[
+    "belong", "prolong", "budget", "target", "market", "interpret", "develop", "envelop",
+    "happen", "listen", "open", "offer", "order", "enter", "answer", "cover", "discover",
+    "recover", "deliver", "remember", "consider", "wonder", "suffer", "differ", "gather",
+    "bother", "follow", "allow", "borrow", "limit", "edit", "audit", "credit", "benefit",
+    "exit", "merit", "inherit", "exhibit", "prohibit", "visit", "wait", "fail", "mail",
+    "sail", "detail", "prevail", "clean", "learn", "earn", "burn", "turn", "return", "warn",
+    "concern", "confirm", "form", "inform", "perform", "transform", "claim", "aim", "seem",
+    "stream", "dream", "team", "join", "train", "gain", "rain", "strain", "drain", "explain",
+    "maintain", "contain", "obtain", "retain", "sustain", "remain", "complain", "entertain",
+    "attain", "detain", "assign", "sign", "design", "resign", "align", "point", "print",
+    "paint", "count", "mount", "account", "round", "found", "sound", "land", "hand", "mind",
+    "remind", "bond", "respond", "expand", "demand", "command", "recommend", "attend",
+    "intend", "extend", "defend", "depend", "append", "suspend", "blend", "tend", "pretend",
+    "avoid", "upload", "download", "load", "help", "work", "walk", "talk", "look", "cook",
+    "book", "check", "click", "pick", "pack", "back", "track", "block", "lock", "mark",
+    "park", "start", "want", "test", "post", "host", "list", "last", "cost", "report",
+    "support", "export", "import", "sort", "play", "stay", "enjoy", "employ", "deploy",
+    "destroy", "delay", "show", "know", "grow", "throw", "flow", "glow", "slow", "snow",
+    "review", "preview", "interview", "renew", "relax", "focus", "cancel", "travel", "label",
+    "model", "level", "signal", "equal", "control", "install", "scroll", "roll", "pull",
+    "fill", "call", "kill", "spell", "smell", "bring", "ring", "sing", "swing", "hang",
+    "treat", "repeat", "defeat", "retreat", "cheat", "heat", "beat", "seat", "greet", "meet",
+    "suit", "recruit", "shoot", "shout", "doubt", "float", "coat", "pilot", "pivot",
+    "ticket", "pocket", "rocket", "socket", "bucket", "jacket", "packet", "bracket",
+    "blanket", "carpet", "tablet", "wallet", "regret", "forget", "reset", "offset", "upset",
+    "object", "subject", "project", "reject", "inject", "eject", "detect", "protect",
+    "collect", "select", "reflect", "connect", "correct", "direct", "expect", "inspect",
+    "respect", "suspect", "affect", "effect", "infect", "perfect", "elect", "neglect",
+    "attract", "contract", "extract", "distract", "interact", "react", "subtract", "abstract",
+    "contact", "impact", "compact", "enact", "restrict", "predict", "convict", "depict",
+    "inflict", "conflict", "construct", "instruct", "destruct", "obstruct", "conduct",
+    "deduct", "adopt", "adapt", "accept", "attempt", "prompt", "tempt", "exempt", "interrupt",
+    "corrupt", "disrupt", "encrypt", "decrypt", "exist", "insist", "assist", "consist",
+    "persist", "resist", "coexist", "adjust", "trust", "entrust", "distrust", "exhaust",
+    "roast", "toast", "boast", "coast", "invest", "harvest", "protest", "contest", "detest",
+    "digest", "suggest", "request", "arrest", "rest", "twist", "boost", "broadcast",
+    "forecast", "contrast", "shift", "drift", "lift", "craft", "draft", "risk", "mask",
+    "task", "grasp", "clasp", "camp", "stamp", "jump", "pump", "dump", "bump", "equip",
+    "pair", "repair", "impair", "chair", "pour", "tour", "scour", "devour", "haul", "foul",
+    "raid", "head", "spread", "tread", "plead", "clear", "appear", "disappear", "fear",
+    "near", "hear", "bear", "wear", "tear", "swear", "steer", "cheer", "peer", "engineer",
+    "volunteer", "pioneer", "monitor", "factor", "mentor", "sponsor", "mirror", "tailor",
+    "anchor", "harbor", "labor", "favor", "honor", "color", "humor", "rumor", "author",
+    "censor", "doctor", "tutor", "factor", "vector", "sector", "refactor", "trigger",
+    "render", "filter", "master", "foster", "cluster", "register", "deliver", "transfer",
+    "prefer", "refer", "defer", "infer", "confer", "occur", "recur", "incur", "concur",
+    "deter", "alter", "enter", "center", "scatter", "matter", "shatter", "flatter", "chatter",
+    "whisper", "prosper", "temper", "hamper", "tamper", "pamper", "wander", "ponder",
+    "render", "tender", "hinder", "linger", "finger", "hunger", "anger", "danger", "trigger",
+    "stagger", "swagger", "mirror", "error", "terror",
+    "arc", "combat", "murmur", "boycott", "butt", "purr", "readd",
+];
+
+/// 去掉 `-ed` / `-ing` 后明确需要补回静音 `e` 的精确词干表（覆盖全部常见静音 `e` 动词，与规则层互补，统一服务 `-ed` 与 `-ing`）。
+const SILENT_E_EXACT_STEMS: &[&str] = &[
+    // -se / -ze / -ce / -ge / -ve（部分短词或非规则覆盖词）
+    "us", "abus", "accus", "amus", "confus", "excus", "fus", "refus", "infus", "diffus", "misus", "reus",
+    "caus", "paus", "clos", "chos", "expos", "impos", "propos", "suppos", "compos", "dispos", "oppos", "depos",
+    "dos", "los", "nos", "pos", "ros", "rais", "prais", "aris", "advis", "revis", "devis", "supervis", "surpris",
+    "compromis", "promis", "exercis", "increas", "decreas", "releas", "pleas", "ceas", "eas", "teas", "leas",
+    "greas", "chas", "purchas", "bas", "cas", "eras", "phas", "phras", "rephras", "paraphras", "sens", "licens",
+    "condens", "dispens", "rins", "pars", "revers", "convers", "immers", "dispers", "endors", "nurs", "curs",
+    "purs", "reimburs", "collaps", "elaps", "relaps", "eclips", "glimps", "brows", "drows", "rous", "arous",
+    "hous", "espous", "siz", "resiz", "priz", "freez", "squeez", "breez", "sneez", "gaz", "amaz", "blaz",
+    "graz", "doz", "seiz",
+    // -nge（仅真 -ge 词干，绝不包含 belong / prolong / hang / ring / sing）
+    "chang", "exchang", "arrang", "rang", "rearrang", "challeng", "aveng", "reveng", "scaveng",
+    "hing", "fring", "cring", "spong", "plung", "loung",
+    // -re（-are / -ore / -ire / -ure）
+    "shar", "car", "dar", "far", "spar", "star", "glar", "flar", "scar", "snar", "squar", "bar", "par",
+    "prepar", "declar", "compar", "ignor", "explor", "restor", "stor", "scor", "bor", "cor", "ador", "implor",
+    "deplor", "snor",
+    // -te / -de / -ke / -me / -ne / -pe / -be / -le / -ue / -che / -the
+    "complet", "delet", "compet", "deplet", "excret", "secret", "creat", "recreat", "relat", "correlat",
+    "translat", "dat", "updat", "outdat", "backdat", "rat", "stat", "restat", "overstat", "understat",
+    "rotat", "notat", "annotat", "dictat", "mutat", "debat", "skat", "plat", "grat", "hat", "mat", "inflat",
+    "deflat", "not", "denot", "promot", "demot", "devot", "quot", "vot", "mut", "commut", "comput", "disput",
+    "execut", "persecut", "prosecut", "refut", "salut", "substitut", "constitut", "institut", "distribut",
+    "contribut", "attribut", "dilut", "pollut", "reput", "rout", "rerout", "writ", "rewrit", "overwrit",
+    "underwrit", "cit", "recit", "excit", "incit", "invit", "ignit", "unit", "reunit", "wast", "tast", "past",
+    "cod", "decod", "encod", "erod", "explod", "implod", "corrod", "mod",
+    "mak", "tak", "mistak", "overtak", "undertak", "bak", "wak", "awak", "fak", "rak", "shak", "brak", "stak",
+    "snak", "lik", "dislik", "hik", "bik", "spik", "strik", "chok", "jok", "pok", "provok", "invok", "revok",
+    "evok", "smok", "strok", "rebuk",
+    "nam", "renam", "fram", "refram", "blam", "flam", "tam", "tim", "prim", "chim", "rhym", "com", "becom",
+    "overcom", "welcom", "hom", "consum", "assum", "presum", "resum", "perfum", "costum",
+    "defin", "redefin", "refin", "confin", "combin", "declin", "inclin", "reclin", "outlin", "underlin",
+    "streamlin", "lin", "min", "fin", "shin", "ton", "phon", "postpon", "clon", "dron", "zon", "tun", "prun",
+    "interven", "conven", "superven", "contraven",
+    "typ", "wip", "pip", "escap", "shap", "reshap", "scrap", "drap", "hop", "cop", "elop", "mop", "rop",
+    "scop", "slop", "grop",
+    "describ", "prescrib", "subscrib", "unsubscrib", "transcrib", "inscrib", "proscrib", "brib", "prob",
+    "fil", "profil", "compil", "smil", "pil", "til", "whil", "exil", "reconcil", "styl", "scal", "rescal",
+    "upscal", "downscal", "exhal", "inhal", "rul", "overrul", "schedul",
+    "continu", "discontinu", "argu", "valu", "revalu", "devalu", "issu", "reissu", "pursu", "rescu", "ensu",
+    "queu", "glu",
+    "cach", "ach", "breath", "bath", "cloth", "sooth", "loath", "sheath", "unsheath", "seeth", "writh",
+    // 5 字母短词干补齐（saved / moved / lived / loved / given / noted / based 等）
+    "sav", "mov", "liv", "lov", "hav", "giv", "wav", "pav", "div", "hir", "fir", "wir", "tir", "cur",
+    "fac", "rac", "pac", "lac", "pag", "rag", "wag", "cag", "fad", "wad", "hid", "rid",
+];
+
+/// 去掉 `-ed` / `-ing` 后判断是否需要补回静音 `e`（`-ed` 与 `-ing` 共用同一套规则，保证词形完全一致）。
+fn needs_silent_e(stem: &str) -> bool {
+    if stem.len() < 2 || NON_SILENT_E_STEMS.contains(&stem) {
+        return false;
+    }
+    if SILENT_E_EXACT_STEMS.contains(&stem) {
+        return true;
+    }
+    let b = stem.as_bytes();
+    let n = b.len();
+    // 1. 以 v 或 c 结尾（英语中规则变形不加 k 的 `-c` 词干与 `-v` 词干几乎 100% 是 `-ce` / `-ve`，排除 `sync`/`resync`/`arc`）
+    if b[n - 1] == b'v' || (b[n - 1] == b'c' && !stem.ends_with("sync")) {
+        return true;
+    }
+    // 2. `-dg` / `-rg`（judge/bridge/charge/merge/urge/enlarge）与多音节 `-ag`（manage/damage/engage/encourage/leverage）
+    if stem.ends_with("dg") || stem.ends_with("rg") || (n >= 4 && stem.ends_with("ag")) {
+        return true;
+    }
+    // 3. 辅音 + l（音节尾 `-le`：handle/enable/disable/settle/couple/sample/cycle/toggle/puzzle/shuffle）
+    if n >= 3
+        && b[n - 1] == b'l'
+        && matches!(b[n - 2], b'b' | b'c' | b'd' | b'f' | b'g' | b'k' | b'p' | b't' | b'z')
+    {
+        return true;
+    }
+    // 4. `-iz` / `-yz`（analyze/recognize/organize/optimize...）与多音节英式 `-is`
+    if stem.ends_with("iz") || stem.ends_with("yz") || (n >= 5 && stem.ends_with("is")) {
+        return true;
+    }
+    // 5. 辅音 + `at`（>=4 字母，排除 `eat`/`oat` 等双元音，覆盖所有 `-ate` 动词：create/update/migrate/validate/calculate...）
+    if n >= 4 && stem.ends_with("at") && !is_vowel(b[n - 3]) {
+        return true;
+    }
+    // 6. 非双元音的 `-ir` / `-ur` / `-ul` / `-id` / `-ud` / `-ad`
+    if stem.ends_with("ir") && !stem.ends_with("air") && !stem.ends_with("oir") {
+        return true;
+    }
+    if stem.ends_with("ur") && !stem.ends_with("our") && !stem.ends_with("aur") {
+        return true;
+    }
+    if stem.ends_with("ul") && !stem.ends_with("aul") && !stem.ends_with("oul") {
+        return true;
+    }
+    if stem.ends_with("ud") && !stem.ends_with("aud") && !stem.ends_with("oud") && !stem.ends_with("eud") {
+        return true;
+    }
+    if stem.ends_with("id") && !stem.ends_with("aid") && !stem.ends_with("oid") {
+        return true;
+    }
+    if n >= 4 && stem.ends_with("ad") && !stem.ends_with("oad") && !stem.ends_with("ead") {
+        return true;
+    }
+    false
+}
+
+/// 去掉 `-ed` / `-ing` 后的双写尾辅音判断（至少 4 字母防把 `add`/`err`/`ebb` 削成 2 字母，且保护 `boycott`/`butt`/`purr` 与 `call`/`install`/`roll`）。
+fn strip_doubled_consonant(stem: &str) -> Option<&str> {
+    let b = stem.as_bytes();
+    if b.len() < 4 || b[b.len() - 1] != b[b.len() - 2] || is_vowel(b[b.len() - 1]) {
+        return None;
+    }
+    if matches!(stem, "boycott" | "butt" | "purr" | "readd") {
+        return None;
+    }
+    let last = b[b.len() - 1];
+    if last == b'l' {
+        if matches!(
+            stem,
+            "controll" | "patroll" | "enroll" | "compell" | "expell" | "impell" | "propell" | "repell" | "rebell" | "excell" | "cancell" | "travell" | "labell" | "modell" | "levell" | "signall"
+        ) {
+            return Some(&stem[..stem.len() - 1]);
+        }
+        return None;
+    }
+    if matches!(last, b's' | b'z' | b'f') {
+        return None;
+    }
+    Some(&stem[..stem.len() - 1])
+}
+
+/// 轻量安全词形归一：合并常见复数与常规过去式/进行时，保留原义且不破坏静音 `e` 与例外词。
 pub fn lemmatize_en(raw: &str) -> String {
     let w = raw.to_ascii_lowercase();
     // 仅对纯 ASCII 字母词做词尾切片，防止多字节 UTF-8 字符上按字节索引切片触发 panic
@@ -330,22 +520,34 @@ pub fn lemmatize_en(raw: &str) -> String {
     if LEMMA_EXCEPTIONS.contains(&w.as_str()) {
         return w;
     }
+    match w.as_str() {
+        "dying" => return "die".to_string(),
+        "lying" => return "lie".to_string(),
+        "tying" => return "tie".to_string(),
+        "vying" => return "vie".to_string(),
+        _ => {}
+    }
 
     // 复数 / 三单 -ies -> -y (studies -> study, policies -> policy)
     if w.len() >= 5 && w.ends_with("ies") && !is_vowel(w.as_bytes()[w.len() - 4]) {
         return format!("{}y", &w[..w.len() - 3]);
     }
-    // -ches / -shes / -xes / -zes / -sses -> 去掉 es
+    // -ches / -shes / -xes / -zzes / -sses -> 去掉 es（保护 caches/aches 等 -che 静音 e 词；单 z 的 -zes 只去 s：analyzes -> analyze, sizes -> size）
+    if w.len() >= 5 && w.ends_with("ches") {
+        if CHE_SILENT_E_PLURALS.contains(&w.as_str()) {
+            return w[..w.len() - 1].to_string();
+        }
+        return w[..w.len() - 2].to_string();
+    }
     if w.len() >= 5
-        && (w.ends_with("ches")
-            || w.ends_with("shes")
+        && (w.ends_with("shes")
             || w.ends_with("xes")
-            || w.ends_with("zes")
+            || w.ends_with("zzes")
             || w.ends_with("sses"))
     {
         return w[..w.len() - 2].to_string();
     }
-    // 一般复数 -s（排除 -ss / -us / -is / -os）
+    // 一般复数 / 三单 -s（含单 z 的 -zes -> -ze，排除 -ss / -us / -is / -os）
     if w.len() >= 4
         && w.ends_with('s')
         && !matches!(
@@ -359,72 +561,33 @@ pub fn lemmatize_en(raw: &str) -> String {
     if w.len() >= 5 && w.ends_with("ied") {
         return format!("{}y", &w[..w.len() - 3]);
     }
-    // 双写辅音 + ed (planned -> plan, stopped -> stop, submitted -> submit)
-    if w.len() >= 6 && w.ends_with("ed") {
+    // -ed（支持 5 字母常见静音 e 词如 saved/moved/noted/based 与双写辅音还原）
+    if w.len() >= 5 && w.ends_with("ed") {
         let stem = &w[..w.len() - 2];
-        let b = stem.as_bytes();
-        if b.len() >= 3
-            && b[b.len() - 1] == b[b.len() - 2]
-            && !is_vowel(b[b.len() - 1])
-            && !matches!(b[b.len() - 1], b'l' | b's' | b'z' | b'f')
-        {
-            return stem[..stem.len() - 1].to_string();
+        if let Some(dedup) = strip_doubled_consonant(stem) {
+            return dedup.to_string();
         }
-        // 以常见 e 结尾动词的过去式（scheduled -> schedule, improved -> improve, completed -> complete, decided -> decide, required -> require, managed -> manage）
-        if stem.ends_with("ul")
-            || stem.ends_with("at")
-            || stem.ends_with("iz")
-            || stem.ends_with("is")
-            || stem.ends_with("ov")
-            || stem.ends_with("iv")
-            || stem.ends_with("av")
-            || stem.ends_with("id")
-            || stem.ends_with("ud")
-            || stem.ends_with("ir")
-            || stem.ends_with("ur")
-            || stem.ends_with("ag")
-            || stem.ends_with("ng")
-            || stem.ends_with("rc")
-            || stem.ends_with("nc")
-            || stem.ends_with("uc")
-            || stem.ends_with("pl")
-            || stem.ends_with("bl")
-            || stem.ends_with("tl")
-            || stem.ends_with("dl")
-            || stem.ends_with("cl")
-            || stem.ends_with("gl")
-            || stem.ends_with("et")
-        {
+        if needs_silent_e(stem) {
             return format!("{stem}e");
         }
-        return stem.to_string();
+        // 5 字母非静音 e 过去式（如 asked/acted/ended/added）与 >=6 字母常规过去式统一返回 stem
+        if w.len() >= 6
+            || matches!(
+                w.as_str(),
+                "asked" | "acted" | "ended" | "added" | "aided" | "aimed" | "armed" | "mixed" | "fixed" | "taxed" | "owned" | "erred" | "ebbed" | "arced"
+            )
+        {
+            return stem.to_string();
+        }
+        return w;
     }
-    // -ing（谨慎：只对 >=6 字母且非例外词处理，保留双写还原）
+    // -ing（与 -ed 共享同一套静音 e 与双写还原规则）
     if w.len() >= 6 && w.ends_with("ing") {
         let stem = &w[..w.len() - 3];
-        let b = stem.as_bytes();
-        if b.len() >= 3
-            && b[b.len() - 1] == b[b.len() - 2]
-            && !is_vowel(b[b.len() - 1])
-            && !matches!(b[b.len() - 1], b'l' | b's' | b'z' | b'f')
-        {
-            return stem[..stem.len() - 1].to_string();
+        if let Some(dedup) = strip_doubled_consonant(stem) {
+            return dedup.to_string();
         }
-        if stem.ends_with("ul")
-            || stem.ends_with("at")
-            || stem.ends_with("iz")
-            || stem.ends_with("ov")
-            || stem.ends_with("iv")
-            || stem.ends_with("av")
-            || stem.ends_with("id")
-            || stem.ends_with("ud")
-            || stem.ends_with("ir")
-            || stem.ends_with("ag")
-            || stem.ends_with("nc")
-            || stem.ends_with("uc")
-            || stem.ends_with("pl")
-            || stem.ends_with("bl")
-        {
+        if needs_silent_e(stem) {
             return format!("{stem}e");
         }
         return stem.to_string();
@@ -644,6 +807,35 @@ fn tokenize_grammar(sentence: &str) -> Vec<String> {
     tokens
 }
 
+/// 跟在 `have / has / had` 后通常作定语形容词的 `-ed` 词（如 `have limited time` / `has advanced skills` / `had mixed feelings`），
+/// 避免把普通实义动词 `have + 形容词 + 名词` 误判成完成时。
+const HAVE_ADJECTIVAL_ED: &[&str] = &[
+    "limited", "advanced", "experienced", "dedicated", "qualified", "mixed", "complicated",
+    "sophisticated", "detailed", "skilled", "talented", "balanced", "crowded", "married",
+    "divorced", "retired", "tired", "bored", "interested", "excited", "worried", "confused",
+    "surprised", "satisfied", "pleased", "disappointed", "frustrated", "embarrassed", "amazed",
+    "annoyed", "scared", "frightened", "shocked", "exhausted", "depressed", "stressed", "aged",
+    "united", "wicked", "naked", "sacred", "beloved", "related", "educated",
+];
+
+/// 主语 + `'s`（如 `He's finished the report.` / `She's gone home.`）中明确属于现在完成时而非被动语态的常见主动/不及物过去分词。
+const CONTRACTION_PERFECT_V3: &[&str] = &[
+    "been", "gone", "come", "arrived", "left", "finished", "completed", "received", "decided",
+    "started", "worked", "lived", "written", "read", "made", "taken", "seen", "heard", "found",
+    "lost", "won", "bought", "sold", "built", "sent", "spent", "met", "known", "thought", "tried",
+    "learned", "forgotten", "eaten", "drunk", "spoken", "driven", "grown", "chosen", "kept",
+    "held", "paid", "run", "sat", "stood", "begun", "become", "already", "passed", "failed",
+    "changed", "improved", "solved", "fixed", "helped", "called", "asked", "told", "said",
+    "shown", "given", "got", "gotten", "had", "done",
+];
+
+fn is_determiner(token: &str) -> bool {
+    matches!(
+        token,
+        "the" | "a" | "an" | "my" | "his" | "her" | "our" | "your" | "their" | "this" | "that" | "these" | "those" | "some" | "many" | "all"
+    )
+}
+
 fn is_participle_v3(token: &str) -> bool {
     if IRREGULAR_V3.contains(&token) {
         return true;
@@ -651,6 +843,58 @@ fn is_participle_v3(token: &str) -> bool {
     token.len() >= 4
         && token.ends_with("ed")
         && !matches!(token, "bed" | "red" | "sled" | "shed" | "seed" | "need" | "feed" | "speed" | "indeed" | "hundred")
+}
+
+/// 在 `have / has / had` 后校验是否为真过去分词：排除 `have limited time` / `has advanced skills` / `had mixed feelings` 等定语形容词，
+/// 同时完整保留句末不及物（`He has retired.`）、人称/反身代词宾语（`He has fixed it.`、`She has dedicated herself to...`）及短语动词/介词结构（`The car has broken down.`）。
+fn is_have_perfect_v3(tokens: &[String], v3_idx: usize, v3: &str) -> bool {
+    if !is_participle_v3(v3) {
+        return false;
+    }
+    let next = tokens.get(v3_idx + 1).map(String::as_str);
+    if HAVE_ADJECTIVAL_ED.contains(&v3) || matches!(v3, "fixed" | "broken") {
+        return match next {
+            None => true,
+            Some(tok) => {
+                is_determiner(tok)
+                    || matches!(
+                        tok,
+                        "it" | "them" | "him" | "her" | "us" | "me" | "you"
+                            | "himself" | "herself" | "itself" | "themselves" | "myself" | "ourselves" | "yourself"
+                            | "something" | "anything" | "everything" | "nothing" | "someone" | "anyone" | "everyone" | "one"
+                            | "down" | "up" | "out" | "in" | "into" | "on" | "off" | "over" | "away" | "back" | "through"
+                            | "to" | "for" | "from" | "with" | "by" | "at" | "about" | "of"
+                            | "that" | "because" | "since" | "before" | "after" | "when" | "while" | "and" | "but"
+                    )
+            }
+        };
+    }
+    true
+}
+
+/// 判断 `he's / she's / it's + V3` 是否应归类为现在完成时（`has + V3`）而非被动语态（`is + V3`）。
+fn is_contraction_present_perfect(tokens: &[String], s_idx: usize, v3_idx: usize, v3: &str) -> bool {
+    if v3 == "been" {
+        return true;
+    }
+    if !is_participle_v3(v3) {
+        return false;
+    }
+    let prev = s_idx.checked_sub(1).and_then(|idx| tokens.get(idx)).map(String::as_str);
+    let next = tokens.get(v3_idx + 1).map(String::as_str);
+    if next == Some("by") {
+        return false;
+    }
+    if matches!(prev, Some("he" | "she")) && (CONTRACTION_PERFECT_V3.contains(&v3) || next.is_some_and(is_determiner)) {
+        return true;
+    }
+    // `it's / that's` 后跟明确不及物完成分词或直接带限定词宾语（如 `It's taken a long time.`）
+    if matches!(v3, "gone" | "come" | "arrived" | "happened" | "started" | "stopped" | "changed" | "improved" | "failed" | "passed" | "worked")
+        || next.is_some_and(is_determiner)
+    {
+        return true;
+    }
+    false
 }
 
 fn is_passive_participle(token: &str) -> bool {
@@ -678,17 +922,29 @@ fn next_content_token(tokens: &[String], start: usize) -> Option<(usize, &str)> 
     tokens.get(i).map(|s| (i, s.as_str()))
 }
 
-fn has_seq(tokens: &[String], seq: &[&str]) -> bool {
+fn find_seq(tokens: &[String], seq: &[&str]) -> Option<usize> {
     if tokens.len() < seq.len() {
-        return false;
+        return None;
     }
     tokens
         .windows(seq.len())
-        .any(|win| win.iter().zip(seq).all(|(a, b)| a == b))
+        .position(|win| win.iter().zip(seq).all(|(a, b)| a == b))
+}
+
+fn has_seq(tokens: &[String], seq: &[&str]) -> bool {
+    find_seq(tokens, seq).is_some()
 }
 
 fn find_word(tokens: &[String], word: &str) -> Option<usize> {
     tokens.iter().position(|t| t == word)
+}
+
+fn find_word_after(tokens: &[String], start: usize, word: &str) -> Option<usize> {
+    tokens
+        .get(start..)?
+        .iter()
+        .position(|t| t == word)
+        .map(|off| start + off)
 }
 
 /// 从单句英文中识别高频可学习的语法与句型（每句内每种语法至多记 1 次）。
@@ -746,8 +1002,8 @@ pub fn extract_sentence_grammar(sentence: &str) -> Vec<GrammarMatch> {
                     "should" | "could" | "would" | "might" | "must" | "may" | "will"
                 );
             if !prev_modal && !prev_not_modal {
-                if let Some((_, v3)) = next_content_token(&tokens, i + 1) {
-                    if is_participle_v3(v3) {
+                if let Some((v3_idx, v3)) = next_content_token(&tokens, i + 1) {
+                    if is_have_perfect_v3(&tokens, v3_idx, v3) {
                         push(GrammarMatch {
                             key: "grammar:present-perfect",
                             label: "现在完成时",
@@ -761,8 +1017,8 @@ pub fn extract_sentence_grammar(sentence: &str) -> Vec<GrammarMatch> {
 
         // 3. 过去完成时：had (+ adv/not) + V3
         if t == "had" {
-            if let Some((_, v3)) = next_content_token(&tokens, i + 1) {
-                if is_participle_v3(v3) {
+            if let Some((v3_idx, v3)) = next_content_token(&tokens, i + 1) {
+                if is_have_perfect_v3(&tokens, v3_idx, v3) {
                     push(GrammarMatch {
                         key: "grammar:past-perfect",
                         label: "过去完成时",
@@ -773,7 +1029,7 @@ pub fn extract_sentence_grammar(sentence: &str) -> Vec<GrammarMatch> {
             }
         }
 
-        // 4. be going to 将来表达
+        // 4. be going to 将来表达 / 进行时 / 被动语态 / 's 缩写完成时
         if matches!(t, "am" | "is" | "are" | "was" | "were" | "'s") {
             if let Some((g_idx, next)) = next_content_token(&tokens, i + 1) {
                 if next == "going" && tokens.get(g_idx + 1).map(String::as_str) == Some("to") {
@@ -802,6 +1058,13 @@ pub fn extract_sentence_grammar(sentence: &str) -> Vec<GrammarMatch> {
                             explanation: "表示过去某一时刻或某段时间正在进行的动作。",
                         });
                     }
+                } else if t == "'s" && is_contraction_present_perfect(&tokens, i, g_idx, next) {
+                    push(GrammarMatch {
+                        key: "grammar:present-perfect",
+                        label: "现在完成时",
+                        formula: "have / has + 过去分词",
+                        explanation: "表示过去发生并延续至今或对现在有影响的动作/经历。",
+                    });
                 } else if is_passive_participle(next) {
                     // 7. 被动语态
                     push(GrammarMatch {
@@ -1042,20 +1305,24 @@ pub fn extract_sentence_grammar(sentence: &str) -> Vec<GrammarMatch> {
         });
     }
 
-    // 20. not only ... but (also)
-    if has_seq(&tokens, &["not", "only"]) && find_word(&tokens, "but").is_some() {
-        push(GrammarMatch {
-            key: "grammar:not-only-but-also",
-            label: "not only ... but also 递进句型",
-            formula: "not only A but (also) B",
-            explanation: "连接两个平行成分；置于句首时 not only 后的主谓需要部分倒装。",
-        });
+    // 20. not only ... but (also)（要求 but 出现在 not only 之后）
+    if let Some(not_only_idx) = find_seq(&tokens, &["not", "only"]) {
+        if find_word_after(&tokens, not_only_idx + 2, "but").is_some() {
+            push(GrammarMatch {
+                key: "grammar:not-only-but-also",
+                label: "not only ... but also 递进句型",
+                formula: "not only A but (also) B",
+                explanation: "连接两个平行成分；置于句首时 not only 后的主谓需要部分倒装。",
+            });
+        }
     }
 
-    // 21. either ... or / neither ... nor
-    if (find_word(&tokens, "either").is_some() && find_word(&tokens, "or").is_some())
-        || (find_word(&tokens, "neither").is_some() && find_word(&tokens, "nor").is_some())
-    {
+    // 21. either ... or / neither ... nor（严格要求 or 在 either 之后、nor 在 neither 之后）
+    let has_either_or = find_word(&tokens, "either")
+        .is_some_and(|idx| find_word_after(&tokens, idx + 1, "or").is_some());
+    let has_neither_nor = find_word(&tokens, "neither")
+        .is_some_and(|idx| find_word_after(&tokens, idx + 1, "nor").is_some());
+    if has_either_or || has_neither_nor {
         push(GrammarMatch {
             key: "grammar:either-neither",
             label: "either ... or / neither ... nor 并列句型",
@@ -1267,13 +1534,39 @@ pub fn build_word_lookup_events(
     let mut events = Vec::new();
     let head = headword.trim();
     if !untranslated && !head.is_empty() && is_ascii_alpha_word(head) {
-        let key = normalize_space_lower(head);
+        // 单词查词同样走词形归一，确保直接查 charges / policies / children 与跨句统计合并到同一词干；
+        // 专有名词（如 WeChat）与词干仅大小写不同，保留原大小写；屈折形式则展示规范词干，并剥离屈折词的音标防污染原形音标。
+        let key = if head.contains(' ') {
+            normalize_space_lower(head)
+        } else {
+            lemmatize_en(head)
+        };
+        let was_lemmatized = !head.contains(' ') && !head.eq_ignore_ascii_case(&key);
+        let display = if was_lemmatized {
+            key.clone()
+        } else {
+            head.to_string()
+        };
+        let secondary = if was_lemmatized {
+            // 屈折词（如 children 的 /ˈtʃɪldrən/ · n.）不能把屈折读音写到原形 child 下，仅保留词性部分
+            let trimmed = phonetic_pos.trim();
+            if let Some((_, pos_part)) = trimmed.split_once('·') {
+                pos_part.trim().to_string()
+            } else if trimmed.contains('/') || trimmed.contains('[') {
+                String::new()
+            } else {
+                trimmed.to_string()
+            }
+        } else {
+            phonetic_pos.trim().to_string()
+        };
         let q = query.trim();
-        let example = if !q.is_empty() && !q.eq_ignore_ascii_case(head) {
+        // 仅中译英查词（如 充电 → recharge）附带对照示例；英文拼写纠错归入易错榜，不在词榜重复塞「错词 → 正词」当英文例句
+        let example = if !q.is_empty() && contains_han(q) && !q.eq_ignore_ascii_case(head) {
             Some(StudyEventExample {
                 wrong_text: String::new(),
-                right_text: head.to_string(),
-                sentence_text: format!("{q} → {head}"),
+                right_text: String::new(),
+                sentence_text: format!("{q} → {display}"),
                 explanation: clip_chars(gloss_summary, 160),
             })
         } else {
@@ -1283,8 +1576,8 @@ pub fn build_word_lookup_events(
             board: BOARD_LOOKUP_WORD.to_string(),
             sub_kind: SUB_WORD_DIRECT.to_string(),
             item_key: key,
-            display_label: head.to_string(),
-            secondary_label: phonetic_pos.trim().to_string(),
+            display_label: display,
+            secondary_label: secondary,
             explanation: clip_chars(gloss_summary, 180),
             hit_delta: 1,
             sentence_delta: 0,
@@ -1312,10 +1605,11 @@ pub fn build_word_lookup_events(
                 hit_delta: 1,
                 sentence_delta: 1,
                 enrich_only: false,
+                // wrong_text / right_text 已直接呈现「错 → 正」对照，不再重复填入 sentence_text 导致双行与误朗读
                 example: Some(StudyEventExample {
                     wrong_text: wrong.to_string(),
                     right_text: right.to_string(),
-                    sentence_text: format!("{wrong} → {right}"),
+                    sentence_text: String::new(),
                     explanation: clip_chars(expl, 180),
                 }),
             });
@@ -1345,11 +1639,16 @@ pub fn build_gloss_lookup_event(
     if key.len() < 2 {
         return None;
     }
+    let display = if clean.contains(' ') || clean.eq_ignore_ascii_case(&key) {
+        clean.to_string()
+    } else {
+        key.clone()
+    };
     Some(StudyEventInput {
         board: BOARD_LOOKUP_WORD.to_string(),
         sub_kind: SUB_WORD_DIRECT.to_string(),
         item_key: key,
-        display_label: clean.to_string(),
+        display_label: display,
         secondary_label: pos.trim().to_string(),
         explanation: clip_chars(gloss, 180),
         hit_delta: 1,
@@ -1481,6 +1780,43 @@ fn match_mistake_pattern_template(
     None
 }
 
+/// 在小写规范化后的句子里按 ASCII 整词边界查找词/短语，防止 `rate` 误中 `strategy`、`cover` 误中 `discovered`、`act` 误中 `React`。
+fn contains_ascii_word_phrase(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return false;
+    }
+    let bytes = haystack.as_bytes();
+    for (start, _) in haystack.match_indices(needle) {
+        let end = start + needle.len();
+        let left_ok = start == 0 || !bytes[start - 1].is_ascii_alphanumeric();
+        let right_ok = end == bytes.len() || !bytes[end].is_ascii_alphanumeric();
+        if left_ok && right_ok {
+            return true;
+        }
+    }
+    false
+}
+
+/// 在拆分后的英文原句中为重点词/短语匹配真正出现它的那一句，避免长文里所有词条都套用开头第一段。
+fn find_sentence_for_vocab(sentences: &[String], term: &str, lemma_key: &str) -> Option<String> {
+    let needle = normalize_space_lower(term);
+    if !needle.is_empty() {
+        for s in sentences {
+            if contains_ascii_word_phrase(&normalize_space_lower(s), &needle) {
+                return Some(clip_chars(s, MAX_EXAMPLE_CHARS));
+            }
+        }
+    }
+    if !lemma_key.contains(' ') {
+        for s in sentences {
+            if extract_sentence_words(s).iter().any(|w| w == lemma_key) {
+                return Some(clip_chars(s, MAX_EXAMPLE_CHARS));
+            }
+        }
+    }
+    None
+}
+
 /// 从学习笔记（重点词汇 + 语法纠错）生成排行事件：
 /// - 重点词汇里的单词：若已由句子分析记过数，仅补充释义/词性不重复计数；多词短语按新词条计入。
 /// - 语法纠错：归类写入「高频易错」（易错语法 + 易错词 + 易错句型）。
@@ -1492,6 +1828,7 @@ pub fn analyze_study_notes(
 ) -> Vec<StudyEventInput> {
     let mut events = Vec::new();
     let sample_source = clip_chars(source_text, MAX_EXAMPLE_CHARS);
+    let sentences = split_sentences(source_text);
 
     // 1. 重点词汇：短语（含空格）新计 1 次；单词仅补全词性/中文释义（或尚未存在时新建 1 次），杜绝与句子分词重复计数
     for word in vocab {
@@ -1508,16 +1845,28 @@ pub fn analyze_study_notes(
         if key.len() < 2 || (!is_phrase && is_stop_word(&key)) {
             continue;
         }
+        let display = if is_phrase || term.eq_ignore_ascii_case(&key) {
+            term.to_string()
+        } else {
+            key.clone()
+        };
         let expl = if word.synonyms.is_empty() {
             clip_chars(&word.meaning, 160)
         } else {
             clip_chars(&format!("{}（近义：{}）", word.meaning.trim(), word.synonyms.join(" / ")), 180)
         };
+        let vocab_sentence = find_sentence_for_vocab(&sentences, term, &key).unwrap_or_else(|| {
+            if contains_han(&sample_source) {
+                String::new()
+            } else {
+                sample_source.clone()
+            }
+        });
         events.push(StudyEventInput {
             board: BOARD_LOOKUP_WORD.to_string(),
             sub_kind: SUB_WORD_SENTENCE.to_string(),
             item_key: key,
-            display_label: term.to_string(),
+            display_label: display,
             secondary_label: word.pos.trim().to_string(),
             explanation: expl,
             hit_delta: 1,
@@ -1526,7 +1875,7 @@ pub fn analyze_study_notes(
             example: Some(StudyEventExample {
                 wrong_text: String::new(),
                 right_text: clip_chars(&word.meaning, 120),
-                sentence_text: sample_source.clone(),
+                sentence_text: vocab_sentence,
                 explanation: String::new(),
             }),
         });
@@ -1690,6 +2039,38 @@ mod tests {
         for keep in ["business", "series", "process", "status", "meeting", "building", "united", "morning"] {
             assert_eq!(lemmatize_en(keep), keep, "{keep} 不应被截断");
         }
+        // [审计 P1-1] 常见静音 -e 动词（-ed / -ing 一致还原）、5 字母 -ed、-zes / -ches 与非静音 -ng/-et 动词精确还原
+        for (input, expected) in [
+            ("charged", "charge"), ("charging", "charge"), ("charges", "charge"),
+            ("changed", "change"), ("changing", "change"),
+            ("forced", "force"), ("forcing", "force"),
+            ("handled", "handle"), ("handling", "handle"),
+            ("shared", "share"), ("sharing", "share"),
+            ("compared", "compare"), ("comparing", "compare"),
+            ("caused", "cause"), ("causing", "cause"),
+            ("solved", "solve"), ("solving", "solve"),
+            ("increased", "increase"), ("increasing", "increase"),
+            ("released", "release"), ("releasing", "release"),
+            ("achieved", "achieve"), ("achieving", "achieve"),
+            ("served", "serve"), ("serving", "serve"),
+            ("placed", "place"), ("placing", "place"),
+            ("noticed", "notice"), ("noticing", "notice"),
+            ("saved", "save"), ("moved", "move"), ("noted", "note"), ("based", "base"),
+            ("analyzes", "analyze"), ("recognizes", "recognize"), ("sizes", "size"), ("caches", "cache"),
+            ("watches", "watch"), ("matches", "match"), ("buzzes", "buzz"),
+            ("belonged", "belong"), ("prolonged", "prolong"),
+            ("budgeted", "budget"), ("targeted", "target"), ("marketed", "market"), ("interpreted", "interpret"),
+            ("controlled", "control"), ("installed", "install"),
+            ("dying", "die"), ("lying", "lie"), ("tying", "tie"),
+            // [R1-P1-9..11] 3 字母双辅音、固有双辅音、-oud/-sync/arc/combat/murmur/brooches 回归
+            ("added", "add"), ("adding", "add"), ("erred", "err"), ("ebbed", "ebb"),
+            ("boycotted", "boycott"), ("butted", "butt"), ("purred", "purr"),
+            ("putting", "put"), ("putted", "putt"),
+            ("clouded", "cloud"), ("synced", "sync"), ("resynced", "resync"), ("arced", "arc"),
+            ("combated", "combat"), ("murmured", "murmur"), ("brooches", "brooch"),
+        ] {
+            assert_eq!(lemmatize_en(input), expected, "lemmatize_en({input}) 应为 {expected}");
+        }
     }
 
     #[test]
@@ -1734,6 +2115,30 @@ mod tests {
         assert!(keys("There are three critical bugs in the queue.").contains("grammar:there-be"));
         assert!(keys("She enjoys reading books and decided to learn Rust.").contains("grammar:gerund-infinitive"));
         assert!(keys("I wish I were taller.").contains("grammar:subjunctive-wish"));
+
+        // [审计 P2-5] have/has/had + 定语形容词 -ed 不误报完成时；'s + V3 区分完成时与被动语态；并列连词核对词序
+        assert!(!keys("We have limited time.").contains("grammar:present-perfect"));
+        assert!(!keys("She has advanced skills.").contains("grammar:present-perfect"));
+        assert!(!keys("He had mixed feelings.").contains("grammar:past-perfect"));
+        assert!(keys("They have limited the scope.").contains("grammar:present-perfect"));
+        assert!(keys("They have fixed the bug.").contains("grammar:present-perfect"));
+        // [R1-P1-12] 句末不及物 / 人称与反身代词宾语 / 短语动词必须正常命中完成时
+        assert!(keys("He has fixed it.").contains("grammar:present-perfect"));
+        assert!(keys("The car has broken down.").contains("grammar:present-perfect"));
+        assert!(keys("He has retired.").contains("grammar:present-perfect"));
+        assert!(keys("She has dedicated herself to teaching.").contains("grammar:present-perfect"));
+
+        let he_finished = keys("He's finished the report.");
+        assert!(he_finished.contains("grammar:present-perfect"), "He's finished 应判现在完成时");
+        assert!(!he_finished.contains("grammar:passive-voice"), "He's finished 不得误判被动语态");
+        let she_gone = keys("She's gone home.");
+        assert!(she_gone.contains("grammar:present-perfect"));
+        assert!(!she_gone.contains("grammar:passive-voice"));
+        assert!(keys("It's designed by Apple.").contains("grammar:passive-voice"));
+
+        assert!(!keys("We didn't have coffee or tea either.").contains("grammar:either-neither"));
+        assert!(keys("You can choose either coffee or tea.").contains("grammar:either-neither"));
+        assert!(!keys("I tried but it is not only difficult.").contains("grammar:not-only-but-also"));
     }
 
     #[test]
@@ -1773,8 +2178,28 @@ mod tests {
             Some("receive"),
             Some("c 后面写 ei。"),
         );
-        assert!(lookup_ev.iter().any(|e| e.board == BOARD_LOOKUP_WORD && e.item_key == "receive"));
-        assert!(lookup_ev.iter().any(|e| e.board == BOARD_MISTAKE && e.item_key == "mistake_word:receive"));
+        let word_ev = lookup_ev.iter().find(|e| e.board == BOARD_LOOKUP_WORD && e.item_key == "receive").unwrap();
+        assert!(word_ev.example.is_none(), "英文拼写纠错不在高频词榜重复塞入「错 → 正」例句");
+        let mistake_ev = lookup_ev.iter().find(|e| e.board == BOARD_MISTAKE && e.item_key == "mistake_word:receive").unwrap();
+        assert_eq!(mistake_ev.example.as_ref().unwrap().sentence_text, "", "错词卡已有 wrong/right 对照，不重复填 sentence_text");
+
+        // [审计 P1-2 / R1-P1-13] 直接查屈折形式（charges / children）归并到词干，且绝不把屈折音标污染到原形下
+        let inflected_ev = build_word_lookup_events("children", "children", "/ˈtʃɪldrən/ · n.", "孩子", false, None, None);
+        assert_eq!(inflected_ev[0].item_key, "child");
+        assert_eq!(inflected_ev[0].display_label, "child");
+        assert_eq!(inflected_ev[0].secondary_label, "n.", "屈折词的音标不得写到原形下");
+        let charges_ev = build_word_lookup_events("charges", "charges", "/tʃɑːdʒɪz/", "收费", false, None, None);
+        assert_eq!(charges_ev[0].item_key, "charge");
+        assert_eq!(charges_ev[0].secondary_label, "");
+        let proper_ev = build_word_lookup_events("微信", "WeChat", "", "微信", false, None, None);
+        assert_eq!(proper_ev[0].item_key, "wechat");
+        assert_eq!(proper_ev[0].display_label, "WeChat");
+        assert_eq!(proper_ev[0].example.as_ref().unwrap().sentence_text, "微信 → WeChat");
+
+        // [审计 P2-3] 划选屈折词（received）不以屈折形式作为展示标签
+        let gloss_ev = build_gloss_lookup_event("received", "v", "收到", "", "They received the package.").unwrap();
+        assert_eq!(gloss_ev.item_key, "receive");
+        assert_eq!(gloss_ev.display_label, "receive");
 
         let notes_ev = analyze_study_notes(
             true,
@@ -1818,7 +2243,7 @@ mod tests {
                     synonyms: vec![],
                 },
             ],
-            "I recieve your letter.",
+            "I recieve your letter. Later we should never take for granted such a resilient design.",
         );
 
         // 拼写错误与查词纠错必须落到同一个 mistake_word:receive 键上
@@ -1826,10 +2251,29 @@ mod tests {
         // 识别出通用错句模板
         assert!(notes_ev.iter().any(|e| e.board == BOARD_MISTAKE && e.item_key == "mistake_pattern:transitive-extra-prep"));
         assert!(notes_ev.iter().any(|e| e.board == BOARD_MISTAKE && e.item_key == "mistake_pattern:very-verb"));
-        // 单词 vocab 只补元信息（enrich_only=true，防重复计数），多词短语按新词条计入（enrich_only=false）
+        // 单词 vocab 只补元信息（enrich_only=true，防重复计数），多词短语按新词条计入（enrich_only=false）且匹配所在句子
         let single = notes_ev.iter().find(|e| e.board == BOARD_LOOKUP_WORD && e.item_key == "receive").unwrap();
         assert!(single.enrich_only);
         let phrase = notes_ev.iter().find(|e| e.board == BOARD_LOOKUP_WORD && e.item_key == "take for granted").unwrap();
         assert!(!phrase.enrich_only);
+        assert_eq!(
+            phrase.example.as_ref().unwrap().sentence_text,
+            "Later we should never take for granted such a resilient design."
+        );
+
+        // [R1-P1-14] find_sentence_for_vocab 严格按整词边界匹配，不被 strategy/discovered/React 子串误命中
+        let boundary_ev = analyze_study_notes(
+            false,
+            &[],
+            &[
+                StudyVocabSignal { term: "cover".into(), pos: "v".into(), meaning: "覆盖".into(), synonyms: vec![] },
+                StudyVocabSignal { term: "act".into(), pos: "v".into(), meaning: "行动".into(), synonyms: vec![] },
+            ],
+            "We discovered a new strategy. The policy covered all cases. 用 React 重构前端页面。",
+        );
+        let cover_ev = boundary_ev.iter().find(|e| e.item_key == "cover").unwrap();
+        assert_eq!(cover_ev.example.as_ref().unwrap().sentence_text, "The policy covered all cases.");
+        let act_ev = boundary_ev.iter().find(|e| e.item_key == "act").unwrap();
+        assert_eq!(act_ev.example.as_ref().unwrap().sentence_text, "");
     }
 }
