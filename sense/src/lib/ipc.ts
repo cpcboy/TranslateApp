@@ -117,6 +117,102 @@ export type HistoryDetail = {
   created_at: number;
 };
 
+export type RankingBoard = "lookup_word" | "lookup_grammar" | "mistake";
+
+export type RankingSubKind =
+  | "word"
+  | "sentence_word"
+  | "grammar"
+  | "mistake_word"
+  | "mistake_grammar"
+  | "mistake_pattern";
+
+export type MistakeSubKind = "mistake_word" | "mistake_grammar" | "mistake_pattern";
+
+export type RankingExample = {
+  day_key: string;
+  wrong_text: string;
+  right_text: string;
+  sentence_text: string;
+  explanation: string;
+  created_at: number;
+};
+
+export type RankingItem = {
+  rank: number;
+  board: RankingBoard;
+  sub_kind: RankingSubKind;
+  item_key: string;
+  display_label: string;
+  secondary_label: string;
+  explanation: string;
+  total_hits: number;
+  active_days: number;
+  sentence_count: number;
+  last_seen_at: number;
+  examples: RankingExample[];
+};
+
+export type RankingListResponse = {
+  board: RankingBoard;
+  window_start: string;
+  window_end: string;
+  last_refresh_day: string;
+  last_refreshed_at: number;
+  board_total: number;
+  matched_total: number;
+  items: RankingItem[];
+};
+
+export type WordStudyInput = {
+  query: string;
+  headword: string;
+  phoneticPos?: string;
+  glossSummary?: string;
+  untranslated?: boolean;
+  corrected?: string | null;
+  correctionExplanation?: string | null;
+};
+
+export type GlossStudyInput = {
+  term: string;
+  pos?: string;
+  gloss?: string;
+  note?: string;
+  context?: string;
+};
+
+export type TextStudyInput = {
+  source: string;
+  translation: string;
+  sourceLang?: string | null;
+  sourceConfident?: boolean;
+  targetLang?: string | null;
+};
+
+export type StudyIssueSignalInput = {
+  fragment: string;
+  replacement: string;
+  category: string;
+  explanation: string;
+  times?: number;
+  sentence?: string;
+};
+
+export type StudyVocabSignalInput = {
+  term: string;
+  pos?: string;
+  meaning?: string;
+  synonyms?: string[];
+};
+
+export type NotesStudyInput = {
+  check: boolean;
+  issues: StudyIssueSignalInput[];
+  vocab: StudyVocabSignalInput[];
+  sourceText: string;
+};
+
 export type DeltaEvent = { request_id: string; text: string };
 
 /** active 为 false：配置里写了这个键，但没注册上（多半被别的 App 占了），它并不生效 */
@@ -342,6 +438,22 @@ export const api = {
     invoke<boolean>("update_history_study_notes", { id, studyNotesJson }),
   deleteHistoryItem: (id: number) => invoke<boolean>("delete_history_item", { id }),
   clearHistory: () => invoke<number>("clear_history"),
+  /** 滚动 30 天学习排行榜（上限 1000 条/榜，每日自动刷新排序） */
+  listRankings: (args: { board: RankingBoard; subKind?: RankingSubKind | null; query?: string; limit?: number }) =>
+    invoke<RankingListResponse>("list_rankings", {
+      board: args.board,
+      subKind: args.subKind ?? null,
+      query: args.query ?? null,
+      limit: args.limit ?? null,
+    }),
+  refreshRankings: () => invoke<boolean>("refresh_rankings"),
+  recordWordStudy: (input: WordStudyInput) => invoke<boolean>("record_word_study", { input }),
+  recordGlossStudy: (input: GlossStudyInput) => invoke<boolean>("record_gloss_study", { input }),
+  recordTextStudy: (input: TextStudyInput) => invoke<boolean>("record_text_study", { input }),
+  recordNotesStudy: (input: NotesStudyInput) => invoke<boolean>("record_notes_study", { input }),
+  deleteRankingItem: (board: RankingBoard, itemKey: string) =>
+    invoke<boolean>("delete_ranking_item", { board, itemKey }),
+  clearRankings: (board?: RankingBoard | null) => invoke<number>("clear_rankings", { board: board ?? null }),
   /** 自动更新：状态 / 立刻检查（发现新版本会一直下载到验签完成才返回）/ 装上并重启 / 开关 */
   updateStatus: () => invoke<unknown>("update_status").then(needUpdateStatus),
   checkUpdate: () => invoke<unknown>("update_check_now").then(needUpdateStatus),
@@ -385,4 +497,8 @@ export function onCaptureUpdate(handler: (view: CaptureView) => void): Promise<U
 
 export function onHistoryChanged(handler: () => void): Promise<UnlistenFn> {
   return listen("sense://history-changed", () => handler());
+}
+
+export function onRankingsUpdated(handler: () => void): Promise<UnlistenFn> {
+  return listen("sense://rankings-updated", () => handler());
 }

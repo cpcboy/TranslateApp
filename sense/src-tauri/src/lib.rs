@@ -12,6 +12,7 @@ mod providers;
 mod secrets;
 mod settings;
 mod stream;
+mod study_analyzer;
 mod updater;
 mod window;
 
@@ -178,6 +179,14 @@ pub fn run() {
             commands::history::update_history_study_notes,
             commands::history::delete_history_item,
             commands::history::clear_history,
+            commands::rankings::list_rankings,
+            commands::rankings::refresh_rankings,
+            commands::rankings::record_word_study,
+            commands::rankings::record_gloss_study,
+            commands::rankings::record_text_study,
+            commands::rankings::record_notes_study,
+            commands::rankings::delete_ranking_item,
+            commands::rankings::clear_rankings,
             commands::language::translate_languages,
             commands::language::set_translate_target,
             commands::language::plan_translation,
@@ -240,6 +249,9 @@ pub fn run() {
                 }
             };
             app.manage(cache);
+
+            // 滚动 30 天排行榜：首次迁移一次性回填近 30 天历史，并按本地自然日定时滚动刷新
+            commands::rankings::start_daily_scheduler(app.handle());
 
             // 快捷键：注册成功才对外宣称它生效，避免界面显示一个按不出来的键。
             {

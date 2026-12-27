@@ -18,11 +18,22 @@ vi.mock("react", async (importOriginal) => ({
   },
 }));
 
-const lib = vi.hoisted(() => ({ fetchStudyNotes: vi.fn(), updateHistoryStudyNotes: vi.fn(async () => true) }));
+const lib = vi.hoisted(() => ({
+  fetchStudyNotes: vi.fn(),
+  updateHistoryStudyNotes: vi.fn(async () => true),
+  recordNotesStudy: vi.fn(async () => true),
+}));
 vi.mock("../../lib/studyNotes", async (original) => ({ ...(await original<object>()), ...lib }));
 vi.mock("../../lib/ipc", async (original) => {
   const actual = await original<typeof import("../../lib/ipc")>();
-  return { ...actual, api: { ...actual.api, updateHistoryStudyNotes: lib.updateHistoryStudyNotes } };
+  return {
+    ...actual,
+    api: {
+      ...actual.api,
+      updateHistoryStudyNotes: lib.updateHistoryStudyNotes,
+      recordNotesStudy: lib.recordNotesStudy,
+    },
+  };
 });
 
 import { registerTextHistory } from "../../lib/history";
@@ -576,5 +587,85 @@ describe("useStudyNotes", () => {
     lib.updateHistoryStudyNotes.mockClear();
     registerTextHistory(A, "译文 A", 102);
     expect(lib.updateHistoryStudyNotes).toHaveBeenCalledWith(102, expect.stringContaining('"resilient"'));
+  });
+
+  it("学习笔记首次成功时写入排行榜，用户点重试不重复计入易错次数", async () => {
+    lib.recordNotesStudy.mockClear();
+    const s = "He go home yesterday.";
+    translated(s, {}, "他昨天回家了。");
+    calls[0].ok(
+      notes("home", {
+        issues: [{ fragment: "He go", replacement: "He went", category: "tense", explanation: "过去式。" }],
+      }),
+    );
+    await settle();
+    expect(lib.recordNotesStudy).toHaveBeenCalledTimes(1);
+    expect(lib.recordNotesStudy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        check: true,
+        issues: [expect.objectContaining({ fragment: "He go", sentence: "He go home yesterday." })],
+      }),
+    );
+
+    // 点重试若给回同一份结果，不再重复累加
+    lib.recordNotesStudy.mockClear();
+    translated(s, {}, "他昨天回家了。").retry();
+    calls[1].ok(
+      notes("home", {
+        issues: [{ fragment: "He go", replacement: "He went", category: "tense", explanation: "过去式。" }],
+      }),
+    );
+    await settle();
+    expect(lib.recordNotesStudy).not.toHaveBeenCalled();
+
+    // 首轮失败后点重试成功：必须补记排行榜（不能漏记）
+    lib.recordNotesStudy.mockClear();
+    const sErr = "She don't know the answer.";
+    translated(sErr, {}, "她不知道答案。");
+    calls[2].fail(new Error("临时超时"));
+    await settle();
+    expect(lib.recordNotesStudy).not.toHaveBeenCalled();
+    translated(sErr, {}, "她不知道答案。").retry();
+    calls[3].ok(
+      notes("answer", {
+        issues: [{ fragment: "She don't", replacement: "She doesn't", category: "agreement", explanation: "三单。" }],
+      }),
+    );
+    await settle();
+    expect(lib.recordNotesStudy).toHaveBeenCalledTimes(1);
+    expect(lib.recordNotesStudy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        check: true,
+        issues: [expect.objectContaining({ fragment: "She don't" })],
+      }),
+    );
+
+    // 首轮残缺（只拿到词汇，缺错误），重试补全错误：只补记新增错误，不重记旧词汇
+    lib.recordNotesStudy.mockClear();
+    const sPartial = "I very like apples.";
+    translated(sPartial, {}, "我非常喜欢苹果。");
+    calls[4].ok(notes("apple", { truncated: true, issues: [] }));
+    await settle();
+    expect(lib.recordNotesStudy).toHaveBeenCalledTimes(1);
+    expect(lib.recordNotesStudy).toHaveBeenCalledWith(
+      expect.objectContaining({ check: false, issues: [], vocab: [expect.objectContaining({ term: "apple" })] }),
+    );
+    lib.recordNotesStudy.mockClear();
+    translated(sPartial, {}, "我非常喜欢苹果。").retry();
+    calls[5].ok(
+      notes("apple", {
+        truncated: false,
+        issues: [{ fragment: "very like", replacement: "really like", category: "chinese_english", explanation: "中式英语。" }],
+      }),
+    );
+    await settle();
+    expect(lib.recordNotesStudy).toHaveBeenCalledTimes(1);
+    expect(lib.recordNotesStudy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        check: true,
+        issues: [expect.objectContaining({ fragment: "very like" })],
+        vocab: [],
+      }),
+    );
   });
 });

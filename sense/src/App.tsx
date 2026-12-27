@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { HistoryView } from "./features/history/HistoryView";
 import { LookupView } from "./features/lookup/LookupView";
+import { RankingsView } from "./features/rankings/RankingsView";
 import { SettingsView } from "./features/settings/SettingsView";
 import { UpdateBanner } from "./features/update/UpdateBanner";
 import { useUpdate } from "./features/update/useUpdate";
@@ -15,7 +16,7 @@ import { useUiScale } from "./lib/useUiScale";
 
 const isTauri = "__TAURI_INTERNALS__" in window;
 
-type View = "lookup" | "history" | "settings";
+type View = "lookup" | "history" | "rankings" | "settings";
 
 export default function App() {
   const [view, setView] = useState<View>("lookup");
@@ -102,7 +103,7 @@ export default function App() {
       if (event.isComposing || event.keyCode === 229) return;
       if (event.key !== "Escape" || event.defaultPrevented) return;
       event.preventDefault();
-      if (view === "settings" || view === "history") {
+      if (view === "settings" || view === "history" || view === "rankings") {
         setView("lookup");
         return;
       }
@@ -142,6 +143,9 @@ export default function App() {
                   <Tab active={view === "history"} onClick={() => setView("history")}>
                     历史
                   </Tab>
+                  <Tab active={view === "rankings"} onClick={() => setView("rankings")}>
+                    排行
+                  </Tab>
                   <Tab active={view === "settings"} onClick={() => setView("settings")}>
                     设置
                   </Tab>
@@ -179,6 +183,13 @@ export default function App() {
                   setView("lookup");
                   if (kind === "word") void run(sourceText);
                   else void runLong(sourceText);
+                }}
+              />
+            ) : view === "rankings" ? (
+              <RankingsView
+                onLookupWord={(word) => {
+                  setView("lookup");
+                  void run(word);
                 }}
               />
             ) : (

@@ -199,6 +199,17 @@ export function LongTextView({
       // 先缓存再看有没有被顶掉：钱已经花了，下次选同一个词就不用再付
       if (glossCache.current.size >= 50) glossCache.current.clear();
       glossCache.current.set(cacheKey, data);
+      if (typeof api.recordGlossStudy === "function") {
+        void api
+          .recordGlossStudy({
+            term: data.term || term,
+            pos: data.pos,
+            gloss: data.gloss,
+            note: data.note,
+            context,
+          })
+          .catch(() => {});
+      }
       if (my !== glossSeq.current) return;
       setGloss((current) => (current ? { ...current, data } : current));
     } catch (err) {

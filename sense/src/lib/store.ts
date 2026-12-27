@@ -3,6 +3,7 @@ import { parseCorrection, type Correction } from "./correction";
 import { buildTextHistoryInput, buildWordHistoryInput, registerTextHistory } from "./history";
 import { api, onDelta, type LanguagePair, type LookupError } from "./ipc";
 import { parsePair } from "./languages";
+import { buildTextStudyInput, buildWordStudyInput } from "./rankings";
 import { isLongText, routeOf, type Route } from "./route";
 import { detectLang, parseWordEntry, type WordEntry } from "./schema";
 import { parseFinal, tryParsePartial, type PartialEntry } from "./stream";
@@ -170,6 +171,17 @@ export const useLookup = create<LookupState>((set, get) => ({
           .then((id) => {
             if (typeof id === "number") registerTextHistory(text, result.text, id);
           })
+          .catch(() => {});
+      }
+      if (!result.incomplete && result.text.trim().length > 0 && typeof api.recordTextStudy === "function") {
+        void api
+          .recordTextStudy(
+            buildTextStudyInput({
+              source: text,
+              text: result.text,
+              languages: resolvedLang,
+            }),
+          )
           .catch(() => {});
       }
     } catch (err) {
@@ -345,6 +357,18 @@ export const useLookup = create<LookupState>((set, get) => ({
               untranslated: parsed.untranslated,
               correction: parsed.correction,
               model: parsed.meta.model,
+            }),
+          )
+          .catch(() => {});
+      }
+      if (typeof api.recordWordStudy === "function") {
+        void api
+          .recordWordStudy(
+            buildWordStudyInput({
+              query: word,
+              entry: parsed.entry,
+              untranslated: parsed.untranslated,
+              correction: parsed.correction,
             }),
           )
           .catch(() => {});

@@ -188,6 +188,17 @@ export function HistoryTextReview({
       const data = await api.explainWord(term, context);
       if (glossCache.current.size >= 50) glossCache.current.clear();
       glossCache.current.set(cacheKey, data);
+      if (typeof api.recordGlossStudy === "function") {
+        void api
+          .recordGlossStudy({
+            term: data.term || term,
+            pos: data.pos,
+            gloss: data.gloss,
+            note: data.note,
+            context,
+          })
+          .catch(() => {});
+      }
       if (my !== glossSeq.current) return;
       setGloss((current) => (current ? { ...current, data } : current));
     } catch (err) {

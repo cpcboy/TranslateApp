@@ -39,11 +39,13 @@ pub fn request_screen_permission() -> bool {
 use crate::cache::{Cache, HistorySaveInput};
 use crate::commands::history::HISTORY_CHANGED_EVENT;
 use crate::commands::language::load_pref;
+use crate::commands::rankings::RANKINGS_UPDATED_EVENT;
 use crate::lang::{self, Lang};
 use crate::providers::openai_compat;
 use crate::providers as provider_registry;
 use crate::secrets;
 use crate::settings;
+use crate::study_analyzer;
 
 // 中文折行段落的判定（纯函数，不碰 OCR / 窗口）：一句话被折成多行时合回一块再翻译
 mod zh_wrap;
@@ -2097,6 +2099,20 @@ fn record_capture_history(
             let _ = app.emit(HISTORY_CHANGED_EVENT, ());
         }
         Err(err) => eprintln!("[sense] 保存截屏翻译历史失败：{err}"),
+    }
+    let study_events = study_analyzer::analyze_text_translation(
+        &input.source_text,
+        &input.result_text,
+        input.source_lang.as_deref(),
+        input.source_confident,
+        input.target_lang.as_deref(),
+    );
+    match cache.record_study_events(&study_events) {
+        Ok(true) => {
+            let _ = app.emit(RANKINGS_UPDATED_EVENT, ());
+        }
+        Ok(false) => {}
+        Err(err) => eprintln!("[sense] 保存截屏学习统计失败：{err}"),
     }
 }
 

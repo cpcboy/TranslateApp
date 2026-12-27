@@ -9,6 +9,7 @@ import {
   type TextHistoryLink,
 } from "../../lib/history";
 import { api } from "../../lib/ipc";
+import { buildNotesStudyInput } from "../../lib/rankings";
 import { combine, fetchStudyNotes, issuesWhole, wordsWhole, type StudyNotes, type StudyRequest } from "../../lib/studyNotes";
 
 export type StudyState =
@@ -33,6 +34,8 @@ const redo = new Set<string>();
 let advice = createAdvice();
 /** 重新看全了、回来时界面上却是别的一篇：等翻回去看到它，没再提的才算没错。存的是重新看之前列的几处 */
 const unseen = new WeakMap<StudyNotes, Edit[]>();
+/** 已记进滚动 30 天排行的笔记指纹（按 key 分离错误与词汇集合）：首轮失败重试或残缺恢复时补记新增部分，且绝不重复计同一条 */
+const recordedNotes = new Map<string, { issues: Set<string>; vocab: Set<string> }>();
 const listeners = new Set<() => void>();
 let version = 0;
 let era = 0;
@@ -89,8 +92,40 @@ export function forgetStudyNotes(): void {
   advice = createAdvice();
   cache.clear();
   redo.clear();
+  recordedNotes.clear();
   clearTextHistoryLinks();
   notify();
+}
+
+function recordFreshNotesForRankings(key: string, request: StudyRequest, notes: StudyNotes): void {
+  if (!notes.english || typeof api.recordNotesStudy !== "function") return;
+  let seen = recordedNotes.get(key);
+  if (!seen) {
+    if (recordedNotes.size >= KEEP * 2) {
+      const oldestKey = recordedNotes.keys().next().value;
+      if (oldestKey !== undefined) recordedNotes.delete(oldestKey);
+    }
+    seen = { issues: new Set(), vocab: new Set() };
+    recordedNotes.set(key, seen);
+  }
+  const newIssues = request.check
+    ? notes.issues.filter((issue) => !seen.issues.has(`${issue.category}\u0000${issue.fragment}\u0000${issue.replacement}`))
+    : [];
+  const newVocab = notes.vocab.filter((word) => !seen.vocab.has(word.term.trim().toLowerCase()));
+  if (newIssues.length === 0 && newVocab.length === 0) return;
+
+  for (const issue of newIssues) seen.issues.add(`${issue.category}\u0000${issue.fragment}\u0000${issue.replacement}`);
+  for (const word of newVocab) seen.vocab.add(word.term.trim().toLowerCase());
+
+  void api
+    .recordNotesStudy(
+      buildNotesStudyInput(
+        request.check && newIssues.length > 0,
+        { ...notes, issues: newIssues, vocab: newVocab },
+        request.text,
+      ),
+    )
+    .catch(() => {});
 }
 
 function persistNotesForIds(ids: number[], check: boolean, notes: StudyNotes): void {
@@ -185,6 +220,8 @@ function ask(request: StudyRequest, source: string, pressed = false) {
       if (state.notes.english) {
         const ids = findTextHistoryIds(request.check ? { source } : { source, translation: request.text });
         persistNotesForIds(ids, request.check, state.notes);
+        // 记入滚动 30 天排行：按条目去重，首轮报错重试或残缺恢复能补齐漏掉的错误/词汇，同条重试绝不双计
+        recordFreshNotesForRankings(key, request, state.notes);
       }
     },
     (err) => {

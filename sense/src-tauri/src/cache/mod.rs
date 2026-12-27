@@ -19,6 +19,341 @@ pub const MAX_ENTRIES: i64 = 5000;
 /// 翻译历史最多保留条数（按最新时间倒序，超出自动淘汰最旧的）。
 pub const HISTORY_MAX_ENTRIES: i64 = 100;
 
+/// 滚动排行统计窗口（含今日共 30 个本地自然日）。
+pub const RANKING_WINDOW_DAYS: i64 = 30;
+
+/// 每个榜单最多保留与返回的条目上限（1000 条）。
+pub const RANKING_MAX_ENTRIES: i64 = 1000;
+
+/// 每条榜单项目最多保留的最近真实例句/错句数。
+const MAX_EXAMPLES_PER_ITEM: i64 = 3;
+
+const ALL_RANKING_BOARDS: &[&str] = &["lookup_word", "lookup_grammar", "mistake"];
+
+/// 写入学习排行的一条例句或错句上下文。
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct StudyEventExample {
+    #[serde(default)]
+    pub wrong_text: String,
+    #[serde(default)]
+    pub right_text: String,
+    #[serde(default)]
+    pub sentence_text: String,
+    #[serde(default)]
+    pub explanation: String,
+}
+
+/// 写入滚动 30 天排行榜的一条学习统计事件。
+#[derive(Debug, Clone)]
+pub struct StudyEventInput {
+    /// `lookup_word` | `lookup_grammar` | `mistake`
+    pub board: String,
+    /// `word` | `sentence_word` | `grammar` | `mistake_word` | `mistake_grammar` | `mistake_pattern`
+    pub sub_kind: String,
+    pub item_key: String,
+    pub display_label: String,
+    pub secondary_label: String,
+    pub explanation: String,
+    pub hit_delta: i64,
+    pub sentence_delta: i64,
+    /// 为 true 时：若窗口内已有该项，只补全词性/释义，不重复增加计数（防学习笔记与句子分析双计）。
+    pub enrich_only: bool,
+    pub example: Option<StudyEventExample>,
+}
+
+/// 返回给前端的榜单条目例句。
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct RankingExample {
+    pub day_key: String,
+    pub wrong_text: String,
+    pub right_text: String,
+    pub sentence_text: String,
+    pub explanation: String,
+    pub created_at: i64,
+}
+
+/// 返回给前端的一条排行榜记录。
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct RankingItem {
+    pub rank: usize,
+    pub board: String,
+    pub sub_kind: String,
+    pub item_key: String,
+    pub display_label: String,
+    pub secondary_label: String,
+    pub explanation: String,
+    pub total_hits: i64,
+    pub active_days: i64,
+    pub sentence_count: i64,
+    pub last_seen_at: i64,
+    pub examples: Vec<RankingExample>,
+}
+
+/// 排行榜查询响应。
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct RankingListResponse {
+    pub board: String,
+    pub window_start: String,
+    pub window_end: String,
+    pub last_refresh_day: String,
+    pub last_refreshed_at: i64,
+    pub board_total: i64,
+    pub matched_total: i64,
+    pub items: Vec<RankingItem>,
+}
+
+fn valid_ranking_board(board: &str) -> bool {
+    matches!(board, "lookup_word" | "lookup_grammar" | "mistake")
+}
+
+fn valid_ranking_sub_kind(sub: &str) -> bool {
+    matches!(
+        sub,
+        "word"
+            | "sentence_word"
+            | "grammar"
+            | "mistake_word"
+            | "mistake_grammar"
+            | "mistake_pattern"
+    )
+}
+
+fn today_day_key(conn: &Connection) -> Result<String, String> {
+    conn.query_row("SELECT date('now', 'localtime')", [], |row| row.get(0))
+        .map_err(|err| format!("读取本地日期失败: {err}"))
+}
+
+fn cutoff_day_key(conn: &Connection, today: &str) -> Result<String, String> {
+    let modifier = format!("-{} days", RANKING_WINDOW_DAYS - 1);
+    let cutoff: Option<String> = conn
+        .query_row("SELECT date(?1, ?2)", params![today, modifier], |row| row.get(0))
+        .map_err(|err| format!("计算 30 天窗口失败: {err}"))?;
+    cutoff.ok_or_else(|| format!("非法日期格式: {today}"))
+}
+
+fn prune_board_cap(
+    conn: &Connection,
+    board: &str,
+    cutoff: &str,
+    today: &str,
+) -> rusqlite::Result<()> {
+    let count: i64 = conn.query_row(
+        "SELECT COUNT(DISTINCT item_key) FROM study_daily_stats
+         WHERE board = ?1 AND day_key >= ?2 AND day_key <= ?3",
+        params![board, cutoff, today],
+        |row| row.get(0),
+    )?;
+    if count <= RANKING_MAX_ENTRIES {
+        return Ok(());
+    }
+    conn.execute(
+        "DELETE FROM study_daily_stats
+         WHERE board = ?1 AND item_key NOT IN (
+             SELECT item_key FROM study_daily_stats
+             WHERE board = ?1 AND day_key >= ?2 AND day_key <= ?3
+             GROUP BY item_key
+             ORDER BY SUM(hit_count) DESC, COUNT(DISTINCT day_key) DESC, SUM(sentence_count) DESC, MAX(last_seen_at) DESC, item_key ASC
+             LIMIT ?4
+         )",
+        params![board, cutoff, today, RANKING_MAX_ENTRIES],
+    )?;
+    conn.execute(
+        "DELETE FROM study_item_examples
+         WHERE board = ?1 AND item_key NOT IN (
+             SELECT DISTINCT item_key FROM study_daily_stats WHERE board = ?1
+         )",
+        params![board],
+    )?;
+    Ok(())
+}
+
+/// 当本地日期切到新的一天时，自动清除超过 30 天的旧日桶、按新窗口重新裁剪 1000 上限并记下刷新日期。
+fn refresh_rankings_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    today: &str,
+    now_ms: i64,
+) -> Result<(bool, String), String> {
+    let cutoff = cutoff_day_key(tx, today)?;
+    let last_day: Option<String> = tx
+        .query_row(
+            "SELECT value FROM study_ranking_meta WHERE key = 'last_refresh_day'",
+            [],
+            |row| row.get(0),
+        )
+        .ok();
+    if last_day.as_deref() == Some(today) {
+        return Ok((false, cutoff));
+    }
+
+    tx.execute(
+        "DELETE FROM study_daily_stats WHERE day_key < ?1",
+        params![&cutoff],
+    )
+    .map_err(|err| format!("清理过期排行统计失败: {err}"))?;
+    tx.execute(
+        "DELETE FROM study_item_examples WHERE day_key < ?1",
+        params![&cutoff],
+    )
+    .map_err(|err| format!("清理过期排行例句失败: {err}"))?;
+
+    for &board in ALL_RANKING_BOARDS {
+        prune_board_cap(tx, board, &cutoff, today)
+            .map_err(|err| format!("裁剪排行榜上限失败: {err}"))?;
+    }
+
+    tx.execute(
+        "INSERT INTO study_ranking_meta (key, value) VALUES ('last_refresh_day', ?1)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        params![today],
+    )
+    .map_err(|err| format!("记录排行刷新日期失败: {err}"))?;
+    tx.execute(
+        "INSERT INTO study_ranking_meta (key, value) VALUES ('last_refreshed_at', ?1)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        params![now_ms.to_string()],
+    )
+    .map_err(|err| format!("记录排行刷新时间失败: {err}"))?;
+
+    Ok((true, cutoff))
+}
+
+fn write_events_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    events: &[StudyEventInput],
+    day_key: &str,
+    cutoff: &str,
+    today: &str,
+    now_ms: i64,
+) -> Result<bool, String> {
+    let mut touched_boards = std::collections::HashSet::new();
+    let mut wrote_any = false;
+
+    for ev in events {
+        if !valid_ranking_board(&ev.board) || !valid_ranking_sub_kind(&ev.sub_kind) {
+            continue;
+        }
+        let item_key = ev.item_key.trim();
+        let display_label = ev.display_label.trim();
+        if item_key.is_empty() || display_label.is_empty() || ev.hit_delta <= 0 {
+            continue;
+        }
+
+        if ev.enrich_only {
+            let existing_day: Option<String> = tx
+                .query_row(
+                    "SELECT day_key FROM study_daily_stats
+                     WHERE board = ?1 AND item_key = ?2 AND day_key >= ?3 AND day_key <= ?4
+                     ORDER BY day_key DESC, last_seen_at DESC
+                     LIMIT 1",
+                    params![&ev.board, item_key, cutoff, today],
+                    |row| row.get(0),
+                )
+                .ok();
+            if let Some(target_day) = existing_day {
+                if !ev.secondary_label.trim().is_empty() || !ev.explanation.trim().is_empty() {
+                    tx.execute(
+                        "UPDATE study_daily_stats
+                         SET secondary_label = CASE WHEN secondary_label = '' AND ?4 != '' THEN ?4 ELSE secondary_label END,
+                             explanation = CASE WHEN explanation = '' AND ?5 != '' THEN ?5 ELSE explanation END
+                         WHERE day_key = ?1 AND board = ?2 AND item_key = ?3",
+                        params![
+                            target_day,
+                            &ev.board,
+                            item_key,
+                            ev.secondary_label.trim(),
+                            ev.explanation.trim(),
+                        ],
+                    )
+                    .map_err(|err| format!("补充词汇释义失败: {err}"))?;
+                    wrote_any = true;
+                }
+                continue;
+            }
+        }
+
+        tx.execute(
+            "INSERT INTO study_daily_stats (
+                day_key, board, sub_kind, item_key, display_label, secondary_label, explanation,
+                hit_count, sentence_count, last_seen_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+             ON CONFLICT(day_key, board, item_key) DO UPDATE SET
+                hit_count = hit_count + excluded.hit_count,
+                sentence_count = sentence_count + excluded.sentence_count,
+                last_seen_at = MAX(last_seen_at, excluded.last_seen_at),
+                sub_kind = CASE WHEN sub_kind = 'word' THEN 'word' ELSE excluded.sub_kind END,
+                display_label = CASE
+                    WHEN excluded.sub_kind = 'word' OR display_label = '' THEN excluded.display_label
+                    ELSE display_label
+                END,
+                secondary_label = CASE
+                    WHEN excluded.secondary_label != '' THEN excluded.secondary_label
+                    ELSE secondary_label
+                END,
+                explanation = CASE
+                    WHEN excluded.explanation != '' THEN excluded.explanation
+                    ELSE explanation
+                END",
+            params![
+                day_key,
+                &ev.board,
+                &ev.sub_kind,
+                item_key,
+                display_label,
+                ev.secondary_label.trim(),
+                ev.explanation.trim(),
+                ev.hit_delta,
+                ev.sentence_delta.max(0),
+                now_ms,
+            ],
+        )
+        .map_err(|err| format!("写入学习统计失败: {err}"))?;
+
+        if let Some(ex) = &ev.example {
+            let wrong = ex.wrong_text.trim();
+            let right = ex.right_text.trim();
+            let sentence = ex.sentence_text.trim();
+            let expl = ex.explanation.trim();
+            if !wrong.is_empty() || !sentence.is_empty() {
+                tx.execute(
+                    "DELETE FROM study_item_examples
+                     WHERE board = ?1 AND item_key = ?2
+                       AND wrong_text = ?3 AND right_text = ?4 AND sentence_text = ?5",
+                    params![&ev.board, item_key, wrong, right, sentence],
+                )
+                .map_err(|err| format!("去重排行例句失败: {err}"))?;
+                tx.execute(
+                    "INSERT INTO study_item_examples (
+                        board, item_key, day_key, wrong_text, right_text, sentence_text, explanation, created_at
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                    params![&ev.board, item_key, day_key, wrong, right, sentence, expl, now_ms],
+                )
+                .map_err(|err| format!("写入排行例句失败: {err}"))?;
+                tx.execute(
+                    "DELETE FROM study_item_examples
+                     WHERE board = ?1 AND item_key = ?2 AND id NOT IN (
+                         SELECT id FROM study_item_examples
+                         WHERE board = ?1 AND item_key = ?2
+                         ORDER BY created_at DESC, id DESC
+                         LIMIT ?3
+                     )",
+                    params![&ev.board, item_key, MAX_EXAMPLES_PER_ITEM],
+                )
+                .map_err(|err| format!("裁剪排行例句失败: {err}"))?;
+            }
+        }
+
+        touched_boards.insert(ev.board.clone());
+        wrote_any = true;
+    }
+
+    for board in touched_boards {
+        prune_board_cap(tx, &board, cutoff, today)
+            .map_err(|err| format!("裁剪排行榜上限失败: {err}"))?;
+    }
+
+    Ok(wrote_any)
+}
+
 /// 列表摘要的最大字符数（避免在列表页传输整篇长文）。
 const HISTORY_PREVIEW_CHARS: usize = 200;
 /// 列表快路径在 SQL 里预取的字符窗口（折叠连续空白后截到 `HISTORY_PREVIEW_CHARS`）。
@@ -605,6 +940,561 @@ impl Cache {
             .map_err(|err| format!("清空历史记录失败: {err}"))
     }
 
+    /// 写入一批学习排行事件（按当前本地日期归入滚动 30 天日桶，自动裁剪过期项与 1000 条上限）。
+    pub fn record_study_events(&self, events: &[StudyEventInput]) -> Result<bool, String> {
+        if events.is_empty() {
+            return Ok(false);
+        }
+        let mut conn = self.lock();
+        let today = today_day_key(&conn)?;
+        let now_ms = now_millis();
+        let tx = conn
+            .transaction()
+            .map_err(|err| format!("开启排行写入事务失败: {err}"))?;
+        let (_, cutoff) = refresh_rankings_in_tx(&tx, &today, now_ms)?;
+        let wrote = write_events_in_tx(&tx, events, &today, &cutoff, &today, now_ms)?;
+        tx.commit()
+            .map_err(|err| format!("提交排行写入失败: {err}"))?;
+        Ok(wrote)
+    }
+
+    #[cfg(test)]
+    pub fn record_study_events_on_day(
+        &self,
+        events: &[StudyEventInput],
+        day_key: &str,
+        today: &str,
+        now_ms: i64,
+    ) -> Result<bool, String> {
+        let mut conn = self.lock();
+        let tx = conn
+            .transaction()
+            .map_err(|err| format!("开启排行写入事务失败: {err}"))?;
+        let (_, cutoff) = refresh_rankings_in_tx(&tx, today, now_ms)?;
+        let wrote = write_events_in_tx(&tx, events, day_key, &cutoff, today, now_ms)?;
+        tx.commit()
+            .map_err(|err| format!("提交排行写入失败: {err}"))?;
+        Ok(wrote)
+    }
+
+    /// 每日自动刷新：切入新自然日时清理超出 30 天的日桶并按新窗口刷新 1000 上限。
+    /// 返回 `true` 表示本次确实跨天发生了刷新。
+    pub fn refresh_rankings_if_needed(&self) -> Result<bool, String> {
+        let mut conn = self.lock();
+        let today = today_day_key(&conn)?;
+        let now_ms = now_millis();
+        let tx = conn
+            .transaction()
+            .map_err(|err| format!("开启每日刷新事务失败: {err}"))?;
+        let (rolled, _) = refresh_rankings_in_tx(&tx, &today, now_ms)?;
+        tx.commit()
+            .map_err(|err| format!("提交每日刷新失败: {err}"))?;
+        Ok(rolled)
+    }
+
+    #[cfg(test)]
+    pub fn refresh_rankings_for_day(&self, today: &str, now_ms: i64) -> Result<bool, String> {
+        let mut conn = self.lock();
+        let tx = conn
+            .transaction()
+            .map_err(|err| format!("开启每日刷新事务失败: {err}"))?;
+        let (rolled, _) = refresh_rankings_in_tx(&tx, today, now_ms)?;
+        tx.commit()
+            .map_err(|err| format!("提交每日刷新失败: {err}"))?;
+        Ok(rolled)
+    }
+
+    /// 查询滚动 30 天排行榜（上限 1000 条）；若已跨天则自动先完成当日滚动刷新。
+    pub fn list_rankings(
+        &self,
+        board: &str,
+        sub_kind: Option<&str>,
+        query: Option<&str>,
+        limit: Option<i64>,
+    ) -> Result<RankingListResponse, String> {
+        let today = {
+            let conn = self.lock();
+            today_day_key(&conn)?
+        };
+        self.list_rankings_on_day(board, sub_kind, query, limit, &today, now_millis())
+    }
+
+    pub fn list_rankings_on_day(
+        &self,
+        board: &str,
+        sub_kind: Option<&str>,
+        query: Option<&str>,
+        limit: Option<i64>,
+        today: &str,
+        now_ms: i64,
+    ) -> Result<RankingListResponse, String> {
+        if !valid_ranking_board(board) {
+            return Err(format!("不支持的榜单类型: {board}"));
+        }
+        let sub_filter = sub_kind.filter(|s| !s.is_empty());
+        if let Some(sub) = sub_filter {
+            if !valid_ranking_sub_kind(sub) {
+                return Err(format!("不支持的子分类: {sub}"));
+            }
+        }
+        let cap = limit
+            .unwrap_or(RANKING_MAX_ENTRIES)
+            .clamp(1, RANKING_MAX_ENTRIES) as usize;
+        let needle_norm = query
+            .map(normalize_for_search)
+            .filter(|value| !value.is_empty());
+
+        let mut conn = self.lock();
+        // 如已跨入新自然日，先落地清理过期桶与更新刷新日期
+        let cutoff = {
+            let last_day: Option<String> = conn
+                .query_row(
+                    "SELECT value FROM study_ranking_meta WHERE key = 'last_refresh_day'",
+                    [],
+                    |row| row.get(0),
+                )
+                .ok();
+            if last_day.as_deref() != Some(today) {
+                let tx = conn
+                    .transaction()
+                    .map_err(|err| format!("开启排行刷新事务失败: {err}"))?;
+                let (_, cut) = refresh_rankings_in_tx(&tx, today, now_ms)?;
+                tx.commit()
+                    .map_err(|err| format!("提交排行刷新失败: {err}"))?;
+                cut
+            } else {
+                cutoff_day_key(&conn, today)?
+            }
+        };
+
+        let last_refresh_day: String = conn
+            .query_row(
+                "SELECT value FROM study_ranking_meta WHERE key = 'last_refresh_day'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap_or_else(|_| today.to_string());
+        let last_refreshed_at: i64 = conn
+            .query_row(
+                "SELECT value FROM study_ranking_meta WHERE key = 'last_refreshed_at'",
+                [],
+                |row| row.get::<_, String>(0),
+            )
+            .ok()
+            .and_then(|s| s.parse::<i64>().ok())
+            .unwrap_or(now_ms);
+
+        // 1. 取滚动 30 天聚合排序（上限 1000）
+        let mut agg_stmt = conn
+            .prepare(
+                "SELECT item_key,
+                        SUM(hit_count) AS total_hits,
+                        COUNT(DISTINCT day_key) AS active_days,
+                        SUM(sentence_count) AS sentence_count,
+                        MAX(last_seen_at) AS last_seen_at
+                 FROM study_daily_stats
+                 WHERE board = ?1 AND day_key >= ?2 AND day_key <= ?3
+                 GROUP BY item_key
+                 ORDER BY total_hits DESC, active_days DESC, sentence_count DESC, last_seen_at DESC, item_key ASC
+                 LIMIT ?4",
+            )
+            .map_err(|err| format!("准备排行聚合查询失败: {err}"))?;
+
+        let agg_rows: Vec<(String, i64, i64, i64, i64)> = agg_stmt
+            .query_map(params![board, &cutoff, today, RANKING_MAX_ENTRIES], |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            })
+            .map_err(|err| format!("执行排行聚合查询失败: {err}"))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|err| format!("读取排行聚合行失败: {err}"))?;
+
+        let board_total = agg_rows.len() as i64;
+        if agg_rows.is_empty() {
+            return Ok(RankingListResponse {
+                board: board.to_string(),
+                window_start: cutoff,
+                window_end: today.to_string(),
+                last_refresh_day,
+                last_refreshed_at,
+                board_total: 0,
+                matched_total: 0,
+                items: Vec::new(),
+            });
+        }
+
+        // 2. 合并最新展示文案（优先保留直接查词的 word 标记与非空词性/释义）
+        let mut meta_map: std::collections::HashMap<String, (String, String, String, String)> =
+            std::collections::HashMap::with_capacity(agg_rows.len());
+        {
+            let mut meta_stmt = conn
+                .prepare(
+                    "SELECT item_key, sub_kind, display_label, secondary_label, explanation
+                     FROM study_daily_stats
+                     WHERE board = ?1 AND day_key >= ?2 AND day_key <= ?3
+                     ORDER BY day_key DESC, last_seen_at DESC",
+                )
+                .map_err(|err| format!("准备排行元信息查询失败: {err}"))?;
+            let meta_rows = meta_stmt
+                .query_map(params![board, &cutoff, today], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, String>(4)?,
+                    ))
+                })
+                .map_err(|err| format!("执行排行元信息查询失败: {err}"))?;
+            for row in meta_rows {
+                let (key, sub, label, sec, expl) =
+                    row.map_err(|err| format!("读取排行元信息失败: {err}"))?;
+                meta_map
+                    .entry(key)
+                    .and_modify(|(cur_sub, cur_label, cur_sec, cur_expl)| {
+                        if sub == "word" && cur_sub != "word" {
+                            *cur_sub = sub.clone();
+                            if !label.is_empty() {
+                                *cur_label = label.clone();
+                            }
+                        } else if cur_label.is_empty() && !label.is_empty() {
+                            *cur_label = label.clone();
+                        }
+                        if cur_sec.is_empty() && !sec.is_empty() {
+                            *cur_sec = sec.clone();
+                        }
+                        if cur_expl.is_empty() && !expl.is_empty() {
+                            *cur_expl = expl.clone();
+                        }
+                    })
+                    .or_insert((sub, label, sec, expl));
+            }
+        }
+
+        // 3. 加载窗口内例句（每项最多 3 条）
+        let mut examples_map: std::collections::HashMap<String, Vec<RankingExample>> =
+            std::collections::HashMap::new();
+        {
+            let mut ex_stmt = conn
+                .prepare(
+                    "SELECT item_key, day_key, wrong_text, right_text, sentence_text, explanation, created_at
+                     FROM study_item_examples
+                     WHERE board = ?1 AND day_key >= ?2 AND day_key <= ?3
+                     ORDER BY created_at DESC, id DESC",
+                )
+                .map_err(|err| format!("准备排行例句查询失败: {err}"))?;
+            let ex_rows = ex_stmt
+                .query_map(params![board, &cutoff, today], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        RankingExample {
+                            day_key: row.get(1)?,
+                            wrong_text: row.get(2)?,
+                            right_text: row.get(3)?,
+                            sentence_text: row.get(4)?,
+                            explanation: row.get(5)?,
+                            created_at: row.get(6)?,
+                        },
+                    ))
+                })
+                .map_err(|err| format!("执行排行例句查询失败: {err}"))?;
+            for row in ex_rows {
+                let (key, ex) = row.map_err(|err| format!("读取排行例句失败: {err}"))?;
+                let bucket = examples_map.entry(key).or_default();
+                if (bucket.len() as i64) < MAX_EXAMPLES_PER_ITEM {
+                    bucket.push(ex);
+                }
+            }
+        }
+
+        // 4. 先按子分类定真实排名，再做搜索过滤（搜索后仍显示真实名次）
+        let mut ranked = Vec::with_capacity(agg_rows.len());
+        for (item_key, total_hits, active_days, sentence_count, last_seen_at) in agg_rows {
+            let (sub_kind, display_label, secondary_label, explanation) = meta_map
+                .remove(&item_key)
+                .unwrap_or_else(|| (String::new(), item_key.clone(), String::new(), String::new()));
+            if let Some(want_sub) = sub_filter {
+                if sub_kind != want_sub {
+                    continue;
+                }
+            }
+            let examples = examples_map.remove(&item_key).unwrap_or_default();
+            let rank = ranked.len() + 1;
+            ranked.push(RankingItem {
+                rank,
+                board: board.to_string(),
+                sub_kind,
+                item_key,
+                display_label,
+                secondary_label,
+                explanation,
+                total_hits,
+                active_days,
+                sentence_count,
+                last_seen_at,
+                examples,
+            });
+        }
+
+        let filtered: Vec<RankingItem> = if let Some(needle) = needle_norm {
+            ranked
+                .into_iter()
+                .filter(|item| {
+                    normalize_for_search(&item.display_label).contains(&needle)
+                        || normalize_for_search(&item.secondary_label).contains(&needle)
+                        || normalize_for_search(&item.explanation).contains(&needle)
+                        || item.examples.iter().any(|ex| {
+                            normalize_for_search(&ex.wrong_text).contains(&needle)
+                                || normalize_for_search(&ex.right_text).contains(&needle)
+                                || normalize_for_search(&ex.sentence_text).contains(&needle)
+                        })
+                })
+                .collect()
+        } else {
+            ranked
+        };
+
+        let matched_total = filtered.len() as i64;
+        let items = filtered.into_iter().take(cap).collect();
+
+        Ok(RankingListResponse {
+            board: board.to_string(),
+            window_start: cutoff,
+            window_end: today.to_string(),
+            last_refresh_day,
+            last_refreshed_at,
+            board_total,
+            matched_total,
+            items,
+        })
+    }
+
+    /// 删除排行榜里的单条项目（同时清理它的例句）。
+    pub fn delete_ranking_item(&self, board: &str, item_key: &str) -> Result<bool, String> {
+        if !valid_ranking_board(board) {
+            return Err(format!("不支持的榜单类型: {board}"));
+        }
+        let mut conn = self.lock();
+        let tx = conn
+            .transaction()
+            .map_err(|err| format!("开启删除排行项事务失败: {err}"))?;
+        let changed = tx
+            .execute(
+                "DELETE FROM study_daily_stats WHERE board = ?1 AND item_key = ?2",
+                params![board, item_key],
+            )
+            .map_err(|err| format!("删除排行项失败: {err}"))?;
+        tx.execute(
+            "DELETE FROM study_item_examples WHERE board = ?1 AND item_key = ?2",
+            params![board, item_key],
+        )
+        .map_err(|err| format!("删除排行例句失败: {err}"))?;
+        tx.commit()
+            .map_err(|err| format!("提交删除排行项失败: {err}"))?;
+        Ok(changed > 0)
+    }
+
+    /// 清空指定榜单（或全部榜单）；不动词条缓存（entries）、历史记录（history）与点击表（clicks）。
+    pub fn clear_rankings(&self, board: Option<&str>) -> Result<usize, String> {
+        if let Some(b) = board {
+            if !valid_ranking_board(b) {
+                return Err(format!("不支持的榜单类型: {b}"));
+            }
+        }
+        let mut conn = self.lock();
+        let tx = conn
+            .transaction()
+            .map_err(|err| format!("开启清空排行事务失败: {err}"))?;
+        let deleted = match board {
+            Some(b) => {
+                let n = tx
+                    .execute("DELETE FROM study_daily_stats WHERE board = ?1", params![b])
+                    .map_err(|err| format!("清空榜单统计失败: {err}"))?;
+                tx.execute("DELETE FROM study_item_examples WHERE board = ?1", params![b])
+                    .map_err(|err| format!("清空榜单例句失败: {err}"))?;
+                n
+            }
+            None => {
+                let n = tx
+                    .execute("DELETE FROM study_daily_stats", [])
+                    .map_err(|err| format!("清空全部排行统计失败: {err}"))?;
+                tx.execute("DELETE FROM study_item_examples", [])
+                    .map_err(|err| format!("清空全部排行例句失败: {err}"))?;
+                n
+            }
+        };
+        tx.commit()
+            .map_err(|err| format!("提交清空排行失败: {err}"))?;
+        Ok(deleted)
+    }
+
+    /// 首次升级时一次性把最近 30 天内已有的 `history` 记录回填进滚动排行榜（幂等，只跑一次）。
+    pub fn backfill_rankings_from_history_once(&self) -> Result<usize, String> {
+        let mut conn = self.lock();
+        let done: Option<String> = conn
+            .query_row(
+                "SELECT value FROM study_ranking_meta WHERE key = 'history_backfilled_v1'",
+                [],
+                |row| row.get(0),
+            )
+            .ok();
+        if done.as_deref() == Some("1") {
+            return Ok(0);
+        }
+
+        let today = today_day_key(&conn)?;
+        let now_ms = now_millis();
+        let tx = conn
+            .transaction()
+            .map_err(|err| format!("开启历史回填事务失败: {err}"))?;
+        let (_, cutoff) = refresh_rankings_in_tx(&tx, &today, now_ms)?;
+
+        let rows: Vec<(
+            String,
+            String,
+            String,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            bool,
+            Option<String>,
+            bool,
+            String,
+            i64,
+        )> = {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT kind, source_text, result_text, headword, payload_json, study_notes_json,
+                            source_lang, source_confident, target_lang, untranslated,
+                            date(created_at / 1000, 'unixepoch', 'localtime') AS day_key, created_at
+                     FROM history
+                     WHERE date(created_at / 1000, 'unixepoch', 'localtime') >= ?1
+                       AND date(created_at / 1000, 'unixepoch', 'localtime') <= ?2
+                     ORDER BY created_at ASC, id ASC",
+                )
+                .map_err(|err| format!("查询待回填历史失败: {err}"))?;
+            let mapped = stmt
+                .query_map(params![&cutoff, &today], |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                        row.get(6)?,
+                        row.get::<_, i64>(7)? != 0,
+                        row.get(8)?,
+                        row.get::<_, i64>(9)? != 0,
+                        row.get(10)?,
+                        row.get(11)?,
+                    ))
+                })
+                .map_err(|err| format!("读取待回填历史失败: {err}"))?;
+            mapped
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|err| format!("收集待回填历史失败: {err}"))?
+        };
+
+        let mut backfilled = 0usize;
+        for (
+            kind,
+            source_text,
+            result_text,
+            headword,
+            payload_json,
+            study_notes_json,
+            source_lang,
+            source_confident,
+            target_lang,
+            untranslated,
+            day_key,
+            created_at,
+        ) in rows
+        {
+            let mut events = Vec::new();
+            if kind == "word" {
+                let mut corrected: Option<String> = None;
+                let mut corr_expl: Option<String> = None;
+                if let Some(raw) = payload_json.as_deref() {
+                    if let Ok(val) = serde_json::from_str::<serde_json::Value>(raw) {
+                        if let Some(corr) = val.get("correction").and_then(|c| c.as_object()) {
+                            corrected = corr
+                                .get("corrected")
+                                .and_then(|v| v.as_str())
+                                .map(str::to_string);
+                            corr_expl = corr
+                                .get("explanation")
+                                .and_then(|v| v.as_str())
+                                .map(str::to_string);
+                        }
+                    }
+                }
+                let head = headword.as_deref().unwrap_or(&source_text);
+                events.extend(crate::study_analyzer::build_word_lookup_events(
+                    &source_text,
+                    head,
+                    "",
+                    &result_text,
+                    untranslated,
+                    corrected.as_deref(),
+                    corr_expl.as_deref(),
+                ));
+            } else {
+                events.extend(crate::study_analyzer::analyze_text_translation(
+                    &source_text,
+                    &result_text,
+                    source_lang.as_deref(),
+                    source_confident,
+                    target_lang.as_deref(),
+                ));
+                if let Some(raw_notes) = study_notes_json.as_deref() {
+                    if let Ok(val) = serde_json::from_str::<serde_json::Value>(raw_notes) {
+                        let check = val.get("check").and_then(|v| v.as_bool()).unwrap_or(false);
+                        if let Some(notes) = val.get("notes") {
+                            let english = notes.get("english").and_then(|v| v.as_bool()).unwrap_or(false);
+                            if english {
+                                let issues: Vec<crate::study_analyzer::StudyIssueSignal> = notes
+                                    .get("issues")
+                                    .and_then(|v| serde_json::from_value(v.clone()).ok())
+                                    .unwrap_or_default();
+                                let vocab: Vec<crate::study_analyzer::StudyVocabSignal> = notes
+                                    .get("vocab")
+                                    .and_then(|v| serde_json::from_value(v.clone()).ok())
+                                    .unwrap_or_default();
+                                events.extend(crate::study_analyzer::analyze_study_notes(
+                                    check,
+                                    &issues,
+                                    &vocab,
+                                    &source_text,
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+            if write_events_in_tx(&tx, &events, &day_key, &cutoff, &today, created_at)? {
+                backfilled += 1;
+            }
+        }
+
+        tx.execute(
+            "INSERT INTO study_ranking_meta (key, value) VALUES ('history_backfilled_v1', '1')
+             ON CONFLICT(key) DO UPDATE SET value = '1'",
+            [],
+        )
+        .map_err(|err| format!("写入回填标记失败: {err}"))?;
+        tx.commit()
+            .map_err(|err| format!("提交历史回填失败: {err}"))?;
+        Ok(backfilled)
+    }
+
     #[cfg(test)]
     pub fn count(&self) -> Result<i64, String> {
         self.lock()
@@ -668,7 +1558,39 @@ fn migrate(conn: &Connection) -> rusqlite::Result<()> {
             untranslated     INTEGER NOT NULL DEFAULT 0,
             created_at       INTEGER NOT NULL
         );
-        CREATE INDEX IF NOT EXISTS idx_history_created ON history(created_at DESC, id DESC);",
+        CREATE INDEX IF NOT EXISTS idx_history_created ON history(created_at DESC, id DESC);
+        -- study_daily_stats / study_item_examples / study_ranking_meta 存滚动 30 天学习排行榜（上限 1000 条/榜，每日自动滚动刷新）。
+        CREATE TABLE IF NOT EXISTS study_daily_stats (
+            day_key         TEXT NOT NULL,
+            board           TEXT NOT NULL,
+            sub_kind        TEXT NOT NULL,
+            item_key        TEXT NOT NULL,
+            display_label   TEXT NOT NULL,
+            secondary_label TEXT NOT NULL DEFAULT '',
+            explanation     TEXT NOT NULL DEFAULT '',
+            hit_count       INTEGER NOT NULL DEFAULT 0,
+            sentence_count  INTEGER NOT NULL DEFAULT 0,
+            last_seen_at    INTEGER NOT NULL,
+            PRIMARY KEY (day_key, board, item_key)
+        );
+        CREATE INDEX IF NOT EXISTS idx_study_daily_window ON study_daily_stats(board, day_key);
+        CREATE TABLE IF NOT EXISTS study_item_examples (
+            id              INTEGER PRIMARY KEY AUTOINCREMENT,
+            board           TEXT NOT NULL,
+            item_key        TEXT NOT NULL,
+            day_key         TEXT NOT NULL,
+            wrong_text      TEXT NOT NULL DEFAULT '',
+            right_text      TEXT NOT NULL DEFAULT '',
+            sentence_text   TEXT NOT NULL DEFAULT '',
+            explanation     TEXT NOT NULL DEFAULT '',
+            created_at      INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_study_examples_item ON study_item_examples(board, item_key, created_at DESC, id DESC);
+        CREATE INDEX IF NOT EXISTS idx_study_examples_day ON study_item_examples(day_key);
+        CREATE TABLE IF NOT EXISTS study_ranking_meta (
+            key             TEXT PRIMARY KEY,
+            value           TEXT NOT NULL
+        );",
     )
 }
 
@@ -953,5 +1875,199 @@ mod tests {
         assert!(cache.save_history(&sample_history("word", "   ", "b", None)).is_err());
         assert!(cache.save_history(&sample_history("text", "a", " \n ", None)).is_err());
         assert!(cache.list_history(None, Some("bad"), None).is_err());
+    }
+
+    fn make_rank_event(
+        board: &str,
+        sub_kind: &str,
+        key: &str,
+        label: &str,
+        hits: i64,
+        sentences: i64,
+        enrich_only: bool,
+    ) -> StudyEventInput {
+        StudyEventInput {
+            board: board.to_string(),
+            sub_kind: sub_kind.to_string(),
+            item_key: key.to_string(),
+            display_label: label.to_string(),
+            secondary_label: String::new(),
+            explanation: format!("说明-{label}"),
+            hit_delta: hits,
+            sentence_delta: sentences,
+            enrich_only,
+            example: Some(StudyEventExample {
+                wrong_text: String::new(),
+                right_text: label.to_string(),
+                sentence_text: format!("Example sentence for {label}."),
+                explanation: format!("说明-{label}"),
+            }),
+        }
+    }
+
+    #[test]
+    fn rankings_roll_30_day_window_and_reorder_automatically_on_new_day() {
+        let cache = Cache::in_memory().expect("内存库");
+        // 今天 2026-12-27：30 天窗口是 2026-11-28 .. 2026-12-27
+        let a_old = make_rank_event("lookup_word", "word", "alpha", "alpha", 10, 4, false);
+        let a_recent = make_rank_event("lookup_word", "sentence_word", "alpha", "alpha", 1, 1, false);
+        let b_recent = make_rank_event("lookup_word", "word", "beta", "beta", 5, 3, false);
+
+        cache.record_study_events_on_day(&[a_old], "2026-11-28", "2026-12-27", 1_000).expect("写 A 旧");
+        cache.record_study_events_on_day(&[a_recent], "2026-12-20", "2026-12-27", 2_000).expect("写 A 新");
+        cache.record_study_events_on_day(&[b_recent], "2026-12-25", "2026-12-27", 3_000).expect("写 B");
+
+        let day1 = cache
+            .list_rankings_on_day("lookup_word", None, None, None, "2026-12-27", 4_000)
+            .expect("查 D1");
+        assert_eq!(day1.window_start, "2026-11-28");
+        assert_eq!(day1.window_end, "2026-12-27");
+        assert_eq!(day1.items[0].item_key, "alpha");
+        assert_eq!(day1.items[0].total_hits, 11);
+        assert_eq!(day1.items[0].active_days, 2);
+        assert_eq!(day1.items[1].item_key, "beta");
+        assert_eq!(day1.items[1].total_hits, 5);
+
+        // 跨入 2026-12-28：窗口滚为 2026-11-29 .. 2026-12-28，alpha 在 11-28 的 10 次过期，beta 自动跃居第 1
+        assert!(cache.refresh_rankings_for_day("2026-12-28", 5_000).expect("跨天刷新"));
+        assert!(!cache.refresh_rankings_for_day("2026-12-28", 6_000).expect("同天不重复刷新"));
+
+        let day2 = cache
+            .list_rankings_on_day("lookup_word", None, None, None, "2026-12-28", 6_000)
+            .expect("查 D2");
+        assert_eq!(day2.window_start, "2026-11-29");
+        assert_eq!(day2.last_refresh_day, "2026-12-28");
+        assert_eq!(day2.items[0].item_key, "beta");
+        assert_eq!(day2.items[0].rank, 1);
+        assert_eq!(day2.items[0].total_hits, 5);
+        assert_eq!(day2.items[1].item_key, "alpha");
+        assert_eq!(day2.items[1].rank, 2);
+        assert_eq!(day2.items[1].total_hits, 1);
+    }
+
+    #[test]
+    fn rankings_enforce_1000_entry_cap_preserving_high_frequency_items() {
+        let cache = Cache::in_memory().expect("内存库");
+        let mut batch = Vec::new();
+        // 插入 10 个高频项（10 次）+ 1140 个低频项（1 次），总计 1150 项
+        for i in 0..10 {
+            batch.push(make_rank_event("lookup_word", "word", &format!("hot_{i:02}"), &format!("hot_{i:02}"), 10, 5, false));
+        }
+        for i in 0..1140 {
+            batch.push(make_rank_event("lookup_word", "sentence_word", &format!("cold_{i:04}"), &format!("cold_{i:04}"), 1, 1, false));
+        }
+        cache
+            .record_study_events_on_day(&batch, "2026-12-27", "2026-12-27", 10_000)
+            .expect("批量写入");
+
+        let res = cache
+            .list_rankings_on_day("lookup_word", None, None, None, "2026-12-27", 10_000)
+            .expect("查榜");
+        assert_eq!(res.board_total, RANKING_MAX_ENTRIES);
+        assert_eq!(res.items.len(), RANKING_MAX_ENTRIES as usize);
+        // 所有 10 个高频项必须稳居前 10，绝不被淘汰
+        for i in 0..10 {
+            assert_eq!(res.items[i].total_hits, 10);
+            assert!(res.items[i].item_key.starts_with("hot_"));
+        }
+    }
+
+    #[test]
+    fn rankings_enrich_only_adds_metadata_without_double_counting_and_search_preserves_true_rank() {
+        let cache = Cache::in_memory().expect("内存库");
+        let mut sentence_word =
+            make_rank_event("lookup_word", "sentence_word", "resilient", "resilient", 3, 3, false);
+        sentence_word.explanation.clear();
+        let base = vec![
+            sentence_word,
+            make_rank_event("lookup_word", "word", "schedule", "schedule", 5, 2, false),
+        ];
+        cache.record_study_events_on_day(&base, "2026-12-27", "2026-12-27", 1_000).expect("写");
+
+        // 学习笔记补充词性与释义（enrich_only = true）：不得把 resilient 从 3 变成 4
+        let mut enrich = make_rank_event("lookup_word", "sentence_word", "resilient", "resilient", 1, 1, true);
+        enrich.secondary_label = "adj".to_string();
+        enrich.explanation = "有韧性的".to_string();
+        cache.record_study_events_on_day(&[enrich], "2026-12-27", "2026-12-27", 2_000).expect("补充");
+
+        let search = cache
+            .list_rankings_on_day("lookup_word", None, Some("有韧性"), None, "2026-12-27", 3_000)
+            .expect("搜");
+        assert_eq!(search.board_total, 2);
+        assert_eq!(search.matched_total, 1);
+        assert_eq!(search.items[0].item_key, "resilient");
+        assert_eq!(search.items[0].rank, 2, "搜索后仍保留榜单真实排名 #2");
+        assert_eq!(search.items[0].total_hits, 3, "enrich_only 不得重复计数");
+        assert_eq!(search.items[0].secondary_label, "adj");
+        assert_eq!(search.items[0].explanation, "有韧性的");
+
+        // 已有音标/词性的直接查词项，enrich_only 不得把音标覆盖成纯词性
+        let mut with_ipa = make_rank_event("lookup_word", "word", "schedule", "schedule", 1, 0, false);
+        with_ipa.secondary_label = "/ˈskedʒuːl/ · n. / v.".to_string();
+        cache.record_study_events_on_day(&[with_ipa], "2026-12-27", "2026-12-27", 3_500).expect("写音标");
+        let mut plain_vocab = make_rank_event("lookup_word", "sentence_word", "schedule", "schedule", 1, 1, true);
+        plain_vocab.secondary_label = "n".to_string();
+        cache.record_study_events_on_day(&[plain_vocab], "2026-12-27", "2026-12-27", 4_000).expect("补词");
+        let check_ipa = cache
+            .list_rankings_on_day("lookup_word", None, Some("schedule"), None, "2026-12-27", 4_500)
+            .expect("查");
+        assert_eq!(check_ipa.items[0].secondary_label, "/ˈskedʒuːl/ · n. / v.");
+    }
+
+    #[test]
+    fn rankings_sub_kind_filter_delete_clear_and_history_backfill_stay_isolated() {
+        let cache = Cache::in_memory().expect("内存库");
+        // 先写历史和词条缓存
+        let key = entry_key("charge", "en", "m", "u", None, "h");
+        cache.put(&key, "charge", "en", "m", "{\"ok\":1}").expect("写缓存");
+        let mut h_text = sample_history(
+            "text",
+            "Although it rained, we have already finished the resilient migration.",
+            "虽然下雨了，但我们已经完成了这次高韧性迁移。",
+            Some("zh"),
+        );
+        h_text.study_notes_json = Some(
+            serde_json::json!({
+                "version": 1,
+                "check": true,
+                "notes": {
+                    "english": true,
+                    "issues": [{
+                        "fragment": "I very like",
+                        "replacement": "I really like",
+                        "category": "chinese_english",
+                        "explanation": "very 不能直接修饰动词。"
+                    }],
+                    "vocab": [{
+                        "term": "resilient",
+                        "pos": "adj",
+                        "meaning": "有韧性的",
+                        "synonyms": ["tough"]
+                    }]
+                }
+            })
+            .to_string(),
+        );
+        cache.save_history(&h_text).expect("写历史");
+
+        assert_eq!(cache.backfill_rankings_from_history_once().expect("首次回填"), 1);
+        assert_eq!(cache.backfill_rankings_from_history_once().expect("二次回填应幂等"), 0);
+
+        let grammar = cache.list_rankings("lookup_grammar", None, None, None).expect("语法榜");
+        assert!(grammar.items.iter().any(|i| i.item_key == "grammar:concession-clause"));
+        assert!(grammar.items.iter().any(|i| i.item_key == "grammar:present-perfect"));
+
+        let mistake_pat = cache
+            .list_rankings("mistake", Some("mistake_pattern"), None, None)
+            .expect("易错句型");
+        assert_eq!(mistake_pat.items.len(), 1);
+        assert_eq!(mistake_pat.items[0].item_key, "mistake_pattern:very-verb");
+
+        assert!(cache.delete_ranking_item("mistake", "mistake_pattern:very-verb").expect("删单条"));
+        assert!(cache.clear_rankings(Some("lookup_grammar")).expect("清语法榜") >= 1);
+        assert_eq!(cache.list_rankings("lookup_grammar", None, None, None).expect("语法空").board_total, 0);
+        // 历史与查词缓存完全不受影响
+        assert_eq!(cache.list_history(None, None, None).expect("历史仍在").total, 1);
+        assert_eq!(cache.get(&key).expect("缓存仍在").as_deref(), Some("{\"ok\":1}"));
     }
 }

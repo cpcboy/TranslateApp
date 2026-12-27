@@ -181,9 +181,11 @@ describe("App", () => {
     expect(app).toMatch(/route === "long"\) void runLong\(input\);\s*else if \(route === "word"\) void run\(input\);/);
   });
 
-  it("顶栏有「历史」按钮，Esc 能从历史退回查词，历史页能重新发起查询", () => {
+  it("顶栏有「历史」和「排行」按钮，Esc 能从历史/排行退回查词，两页都能跳回查词", () => {
     expect(app).toContain('<Tab active={view === "history"} onClick={() => setView("history")}> 历史 </Tab>');
-    expect(app).toContain('if (view === "settings" || view === "history") { setView("lookup"); return; }');
+    expect(app).toContain('<Tab active={view === "rankings"} onClick={() => setView("rankings")}> 排行 </Tab>');
+    expect(app).toContain('if (view === "settings" || view === "history" || view === "rankings") { setView("lookup"); return; }');
     expect(app).toContain("<HistoryView");
+    expect(app).toContain("<RankingsView");
   });
 });

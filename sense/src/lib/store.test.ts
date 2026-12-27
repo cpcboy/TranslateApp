@@ -15,6 +15,8 @@ const mocks = vi.hoisted(() => ({
   cancelTranslate: vi.fn(async () => {}),
   invalidateLookup: vi.fn(async () => {}),
   saveHistory: vi.fn(async () => 1),
+  recordWordStudy: vi.fn(async () => true),
+  recordTextStudy: vi.fn(async () => true),
 }));
 
 vi.mock("@tauri-apps/api/event", () => ({
@@ -34,6 +36,8 @@ vi.mock("./ipc", () => ({
     cancelTranslate: mocks.cancelTranslate,
     invalidateLookup: mocks.invalidateLookup,
     saveHistory: mocks.saveHistory,
+    recordWordStudy: mocks.recordWordStudy,
+    recordTextStudy: mocks.recordTextStudy,
   },
   onDelta: vi.fn(async (handler: (payload: unknown) => void) => {
     if (mocks.holdDeltaListen) await mocks.holdDeltaListen;
@@ -793,6 +797,14 @@ describe("历史记录自动写入", () => {
 
     await useLookup.getState().run("charge");
     expect(mocks.saveHistory).toHaveBeenCalledTimes(1);
+    expect(mocks.recordWordStudy).toHaveBeenCalledTimes(1);
+    expect(mocks.recordWordStudy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        query: "charge",
+        headword: "charge",
+        untranslated: false,
+      }),
+    );
     expect(mocks.saveHistory).toHaveBeenCalledWith(
       expect.objectContaining({
         kind: "word",
@@ -850,6 +862,15 @@ describe("历史记录自动写入", () => {
     });
     await useLookup.getState().runLong("Long passage here.");
     expect(mocks.saveHistory).toHaveBeenCalledTimes(1);
+    expect(mocks.recordTextStudy).toHaveBeenCalledTimes(1);
+    expect(mocks.recordTextStudy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        source: "Long passage here.",
+        translation: "完整译文",
+        sourceLang: "en",
+        targetLang: "zh",
+      }),
+    );
     expect(mocks.saveHistory).toHaveBeenCalledWith(
       expect.objectContaining({
         kind: "text",
