@@ -4,6 +4,29 @@
 
 ## [Unreleased]
 
+### 新增 · 2026-12-27 — 顶栏「排行」入口：近 30 天滚动学习排行榜（高频查词、高频语法、高频易错）
+
+**起因**：负责人要求在 SENSE 中增加近 30 天滚动学习排行榜：统计高频查词与高频语法（包含不同句子中反复出现的同一个词、同一种语法结构），同时统计经常输入出错的单词、语法、句型等易错榜；所有榜单按近 30 天滚动窗口每天自动更新排序，每榜上限 1000 条。
+
+**改了什么**
+- **本地词形/语法/易错抽取器（Rust，零新增依赖）**（`sense/src-tauri/src/study_analyzer.rs`）：
+  - 实现句子切分（保护常见缩写、小数与 URL，单次提交上限 200 句）、英文实词提取与安全词形还原 `lemmatize_en`（含多字节 UTF-8 守卫、3 字母不规则动词表、例外词表与虚词过滤），将不同句子中出现的同一词形（如 `go / went / gone / going`、`received / receiving`）归并累加。
+  - 内置 25 条确定性英文语法与句型规则（现在/过去完成时、进行时、被动语态、情态完成式、`used to / be used to`、动名词/不定式、虚拟语气、`if` 条件句、让步/原因/时间/定语/目的结果从句、`not only...but also`、`either/neither`、`It` 形式主语与强调句、`There be`、比较级与最高级等），支持跨句同语法聚合。
+  - 将查词拼写/搭配纠错与学习笔记（`study_notes`）问题归类为 `mistake_word`（易错词）、`mistake_grammar`（易错语法，细分名词单复数/动词形式/代词/缺词等）与 `mistake_pattern`（易错句型，内置 `although...but`、`because...so`、`very like`、`There have`、`can to do`、`enjoy to do`、`discuss about` 等 7 类中式高频错型及归一短语模式）。
+- **本地 SQLite 近 30 天滚动存储与每日自动更新调度**（`sense/src-tauri/src/cache/mod.rs`、`sense/src-tauri/src/commands/rankings.rs`、`sense/src-tauri/src/lib.rs`、`sense/src-tauri/src/capture.rs`）：
+  - 在 `sense.db` 中严格按「只加不删」增量新增 `study_daily_stats`、`study_item_examples`、`study_ranking_meta` 三表与索引，不改动 `entries`、`clicks`、`history`；清榜不影响查词缓存与历史记录。
+  - 统一基于本地日历（SQLite `date('now', 'localtime')` 与 `date(?1, '-29 days')`）维护近 30 天滚动窗口（`RANKING_WINDOW_DAYS = 30`、`RANKING_MAX_ENTRIES = 1000`），超期日桶自动清理并实时重排；启动时按 `history_backfilled_v1` 幂等从现有历史记录回填一次；后台每 15 分钟检查本地跨日（抗系统休眠），跨日自动刷新窗口并广播 `sense://rankings-updated`；查榜时亦做惰性跨日刷新兜底。
+  - `record_study_events` 支持 `enrich_only` 仅在缺失字段时补齐释义/音标而不重复计数，且不覆写已有音标/释义；新增 8 个 Tauri 命令（`list_rankings`、`refresh_rankings`、`record_word_study`、`record_gloss_study`、`record_text_study`、`record_notes_study`、`delete_ranking_item`、`clear_rankings`），并在查词、长文、截屏、阅读/历史划词查义与学习笔记五条链路自动上报信号。
+- **前端学习笔记去重上报与「排行」界面**（`sense/src/App.tsx`、`sense/src/lib/ipc.ts`、`sense/src/lib/rankings.ts`、`sense/src/lib/store.ts`、`sense/src/features/lookup/useStudyNotes.ts`、`sense/src/features/lookup/LongTextView.tsx`、`sense/src/features/history/HistoryTextReview.tsx`、`sense/src/features/rankings/RankingsView.tsx`）：
+  - `useStudyNotes` 按条目指纹做 per-key 去重上报（`recordedNotes`），兼顾「初始失败重试恢复 / 部分成功补齐新错项时补记增量」与「相同结果重试绝不重复加次」。
+  - 顶栏新增「排行」入口：提供 `高频查词 / 高频语法 / 高频易错` 三榜切换，易错榜支持 `全部 / 易错词 / 易错语法 / 易错句型` 细分筛选；顶部展示近 30 天起止日期、每日自动更新标识与 `共 N / 1000 条` 计数；内置 WKWebView 安全的自绘中文占位符搜索框（过滤时保留条目在全榜中的真实 `#排名`）、每页 100 条渐进加载（最高 1000 条）、展开查看最近真实例句或「错 → 正」对照（带朗读与「查词」跳转）、单条移除与两步内联确认「清空本榜」（`Esc` 优先取消清空确认再退回查词页）。
+
+**影响面**：仅新增本地学习统计三表、排行榜 IPC 命令、上报钩子与前端「排行」视图；`SENSE-v1.0/spec/` 契约、`entries` 缓存表、`history` 历史表与既有查词/长文/截屏主流程无破坏性变更；零新增 npm/Cargo 依赖、零服务端成本。
+
+**Review 与验证**：独立对抗复核（`code-reviewer`，Gemini 4 Neon / Extra High）两轮：第一轮指出 1 条 P0（`lemmatize_en` 对非 ASCII 多字节尾字按字节切片会 panic）、2 条 P1（① `w.len() < 4` 早于不规则词表导致 9 个 3 字母不规则过去式 `met/ate/won/...` 不可达；② `useStudyNotes` 仅在首次非重试分支上报，初始报错重试或部分成功重试恢复的新问题会被漏记）与 3 条 P2（纠错词未统一词形还原、`enrich_only` 可能用词性覆盖已有音标、`analyze_study_notes` 存在重复分支），全部修复并补回归测试后第二轮 3 片全绿 **NO_BLOCKERS**（0 P0 / 0 P1 / 0 建议）；独立质检（`verifier`，隔离副本）两轮均全绿（第二轮 9/9 **PASS**：`npm run typecheck` 0 错误、`npm test` 49 文件 / 1163 用例、`npm run build`、`cargo check --lib --offline --locked` 0 警告、`cargo test --offline --locked` 524 用例）。
+
+**回滚**：`git revert 4c23734`（`sense.db` 中新增的三张 `study_*` 表为独立表，旧版本忽略它们，无数据迁移风险）。
+
 ### 新增 · 2026-12-27 — 顶栏「历史」入口：离线复习最近 100 条翻译与查词记录
 
 **起因**：负责人要求在 SENSE 中增加「历史」按钮，点开后可回顾最近 100 条翻译记录与完整结果，便于日常学习与复习。
