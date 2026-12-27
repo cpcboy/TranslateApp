@@ -4,6 +4,54 @@
 
 ## [Unreleased]
 
+### 修复 · 2026-12-27 — 小区域截屏翻译失败：小图补边放大 OCR、品牌词防误判、短数字放行、单块 JSON 与覆盖层竞态
+
+**起因**：负责人反馈框选小区域截屏翻译经常失败。实测复现定位到 5 处串联缺陷：① `ocr.swift` 对 `<= 1280×820` 小选区直接裸送 1:1 原图给 Vision、无补边放大且跳过阶段二补救，且 `hasRealWord` 漏判常用双字 UI 词、中文选优拒绝单字高置信汉字与带数字间隔词、低置信（0.3）汉字幻觉压过韩文小图；② `capture.rs` 把小段中文里夹带的单个首字母大写英文品牌词（如 `打开 Safari`、`Photoshop 打不开`）误判为混排（`zh → zh` 原样返回）；③ `screen.rs` 的 `is_untranslated_prose` 把短 `<数字> + <单位>` 合法译文（如 `2 years → 2年`、`Score: 95 → 95分`、`No. 5 → 5号`、`No. 1 → #1`）整条判为未翻译，单块小图直接红错失败；④ `protocol.rs` 拒收模型单块回复的裸 JSON 对象 `{"i":0,"t":"..."}` 与大写 ```` ```JSON ```` 围栏；⑤ `TranslateOverlay.tsx` 存在先拉状态后订阅的事件竞态（毫秒级小图可能卡在「识别中…」/「翻译中…」），且高度 `< 68pt` 的矮选区底栏 `z-30` 工具条会盖住顶部错误/空选区提示条。
+
+**改了什么**
+- **小选区补边放大 OCR 与中文/韩文选优修复**（`sense/src-tauri/tools/ocr.swift`）：
+  - 对非分带小选区在裸扫为空、置信度 `< 0.85`、薄条（`<= 48px`）碎成多行或极小紧裁图（`<= 180×72`）时，自动按边缘背景中位色补边并 2× 放大重跑 Vision，再将识别框映射回原始像素坐标，保留原图用于前景/底色/留白采样。
+  - 在 `hasRealWord` 中补入 29 个 Apple `NLTokenizer` 常拆成 1+1 的常见双字中文 UI 词（如 `我的`、`已选`、`更多`、`账单`）；在 `pickRecognitionChoice` 英文优先无可读字母时允许单字极高置信（`>= 0.99`）非方框/非星标汉字（如 `助`）及间隔/带数字汉字短语（`>= 0.5`，如 `第 1 步`），并排除星标/方框形近字占比过半的幻觉行；将 `chineseHanCount` 过滤为 `confidence >= 0.5`，使 0.3 置信度汉字幻觉不再压掉真实韩文小图（`팀 채팅`）。补充 `runSelfTest()` 回归用例。
+- **中文小块单个品牌词防误判与真实 Vision 回归测试**（`sense/src-tauri/src/capture.rs`）：
+  - `analyze_mixed_and_sample` 对块内含 `>= 2` 汉字且仅有 1 个孤立首字母大写英文品牌/产品词（前后不接其他拉丁词）的小块保持单语中文路由（`zh → en`），避免回落为 `zh → zh` 空转；新增路由单测与 5 组实拍小区域 Vision 回归测试（`助`、`我的`、`팀 채팅`、薄条英文与法文 `Déconnexion`）。
+- **短数字+单位合法译文放行**（`sense/src-tauri/src/capture/screen.rs`）：
+  - 在 `dst_is_bare_num` 拦截前新增 `is_valid_short_numeric_unit_translation`，严格按原始十进制数字与符号元组（`extract_strict_numbers`，规避 `f64` 精度丢失，拒绝前导 `.5`、非法千分位 `1,5`/`38,40`、吞掉 `/` 速率单位、吞掉负号与 `No size 38` 等否定词绕过）放行原子短 `<数字> + <单位/标签>` 译文（`年/月/分/号/块/#`），并补齐正反单测。
+- **单块裸 JSON 与围栏解析加固**（`sense/src-tauri/src/capture/protocol.rs`）：
+  - `strip_fence` 使用 UTF-8 边界安全的 `rest.get(..4)` 兼容大小写 ```` ```json ```` / ```` ```JSON ```` 及多字节非 ASCII 围栏头（不 panic）；`parse_reply` 对单块场景容忍裸对象或前缀包裹的 `{"i":0,"t":"..."}`（含译文内嵌 `[` / `[]` 的场景）。
+- **覆盖层订阅竞态与矮选区横幅避让**（`sense/src/features/capture/TranslateOverlay.tsx`、`sense/src/features/capture/TranslateOverlay.runtime.test.tsx`）：
+  - 在 `onCaptureUpdate` 订阅完成且仍非终态时补拉一次 `api.captureBlocks()` 关闭事件窗口竞态；选区高度 `< 68pt` 且工具条停底时自动下推底栏避开顶部告警/空选区/无变更提示条。
+
+**影响面**：仅改进小区域截屏 OCR 兜底、语种路由、单块协议解析、短数字质检与覆盖层交互；大图（`> 1280×820`）分带/阶段二补救路径及既有 30+ 真实 Vision 夹具无回退；零新增依赖、不触碰 `SENSE-v1.0/spec/`。
+
+**Review 与验证**：与下方排行榜审计整改同批完成三轮独立对抗复核（`code-reviewer`，Gemini 4 Neon / Extra High）与三轮独立隔离质检（`verifier`）：第一轮修完小图星标形近字绕过、大小写 JSON 围栏与内嵌 `[]`、数字小数/千分位/符号/速率/否定词边界 6 处 P1；第二轮修完 `strip_fence` 多字节 UTF-8 切片 panic（1 处 P1）；第三轮 **NO_BLOCKERS**（0 P0 / 0 P1 / 0 建议）且 `verifier` 全绿（`npm run typecheck` 0 错误、`npm test` 49 文件 / 1164 用例、`cargo check --lib --offline --locked` 0 警告、重编 `sense-ocr --selftest` 通过、`cargo test --offline --locked` 527 用例含 31/31 真 Vision 回归且 0 跳过）。
+
+**回滚**：`git revert 487371a`（无数据迁移）。
+
+### 修复 · 2026-12-27 — 学习排行榜审计整改：词形还原、查词归并、音标优先级、例句朗读与语法识别
+
+**起因**：对照独立交付审计报告（`deliverables_review_report.md`）确认的 5 项缺陷（2 项 P1 + 3 项 P2）逐项整改，避免高频词榜出现断词假词干、变形查词未归并、音标重复或误覆盖、易错榜误挂朗读按钮及形容词 `-ed` / 缩写完成时语法误判。
+
+**改了什么**
+- **统一静音 `-e` 规则与词形还原修复（P1 #1，`sense/src-tauri/src/study_analyzer.rs`）**：
+  - 重写 `lemmatize_en`，将 `-ed` 与 `-ing` 收敛到统一的静音 `-e` 规则（`needs_silent_e` + `SILENT_E_EXACT_STEMS` + `NON_SILENT_E_STEMS`），修复 `charged / shared / moved / saved / noted / based / improved / scheduled` 等不再截成 `charg / shar / improv`；补齐 5 字母 `-ed`（`added/erred/ebbed/arced`）、`-zes`/`-zzes`、`-ches`（去除误加的 `brooches`）、双写辅音回退门槛 `b.len() >= 4`（豁免 `boycott/butt/purr/readd`）及不规则项 `"putted" => "putt"`（同时保住 `putting → put`）。
+- **查词卡单词词头词形归并与变形音标隔离（P1 #2，`sense/src-tauri/src/study_analyzer.rs`）**：
+  - `build_word_lookup_events` 对单词查词卡词头按原词形还原归并（如 `charges / policies / children` 统一记到 `charge / policy / child`，专有名词如 `WeChat` 保持大小写）；发生词形归并时剥离变形词的音标（仅保留 `·` 后词性），避免把 `/ˈtʃɪldrən/` 写到 `child` 上。
+- **音标识别收敛、释义去重与跨日升级对齐（P2 #3，`sense/src-tauri/src/cache/mod.rs`、`sense/src-tauri/src/study_analyzer.rs`、`sense/src/lib/rankings.ts`、`sense/src/lib/rankings.test.ts`）**：
+  - `buildWordStudyInput` 不再把 IPA 重复拼入 `glossSummary`；`build_gloss_lookup_event` 将单字划词查义的 `display_label` 归一为词元（`received → receive`）。
+  - `cache/mod.rs` 新增严格 `has_phonetic_notation`（要求成对 `/.../` 或 `[...]` 且内部非空、无 CJK、无句点、外侧非字母边界，不再被 `n./v.`、`利用/借助`、`[正式] 缓解` 误命中），在同日事务内读后更新与跨日 `meta_map` 聚合两条路径采用同一判定，并补齐跨日从非查词源升级为 `word` 时的 `display_label` 同步升级。
+- **易错榜例句清理、朗读按钮收口、词边界匹配与历史回填语言修复（P2 #4，`sense/src-tauri/src/study_analyzer.rs`、`sense/src-tauri/src/cache/mod.rs`、`sense/src/features/rankings/RankingsView.tsx`、`sense/src/features/rankings/RankingsView.test.tsx`）**：
+  - 查词拼写纠错不再给 `mistake_word` 写入冗余的 `"wrong → right"` 假例句，也不再把拼错词放进 `lookup_word` 例句（中译英如 `充电 → recharge` 照常保留）；`find_sentence_for_vocab` 改用 ASCII 词边界匹配（`contains_ascii_word_phrase`），避免 `cover` 误命中 `discovered` 或 `act` 误命中 `React`。
+  - `backfill_rankings_from_history_once` 在中译英历史（`check == false`）回填时改为分析英文译文 `&result_text` 而非中文原文；`RankingsView` 在易错榜中禁止给含错误的 `ex.sentence_text` 或带 `"→"` 的对照行挂 `<SpeakButton>`，仅保留绿色正确写法与非易错例句的朗读按钮。
+- **现在完成时 / 缩写完成时 / 关联连词语法规则加固与顶栏 160% 缩放收口（P2 #5，`sense/src-tauri/src/study_analyzer.rs`、`sense/src/App.tsx`）**：
+  - `extract_sentence_grammar` 新增 `is_have_perfect_v3`（排除 `have limited time` / `has advanced skills` / `had mixed feelings` 等形容词 `-ed`，同时接纳句末不及物 `He has retired.`、代词/反身代词宾语 `He has fixed it.` / `dedicated herself` 与短语动词/介词延续 `broken down`）与 `is_contraction_present_perfect`（识别 `He's finished the report.`、`She's gone home.` 并区分被动 `It's designed by Apple.`）；`not only ... but` 与 `either ... or / neither ... nor` 增加先后顺序校验。
+  - `App.tsx` 略微收紧顶栏间距与按钮内边距，确保 `760×720` 最小窗口叠加 `160%` 界面缩放时 4 个顶栏标签（`查词 / 历史 / 排行 / 设置`）仍完整容纳、不裁切「设置」。
+
+**影响面**：仅收紧本地词形/语法分析、排行榜元数据合并、易错例句朗读与顶栏窄屏缩放间距；不改数据库表结构、不触碰 `entries` / `history` 数据、不改动 `SENSE-v1.0/spec/`。
+
+**Review 与验证**：与上方小区域截屏修复同批完成三轮独立对抗复核（`code-reviewer`，Gemini 4 Neon / Extra High）与三轮独立隔离质检（`verifier`）：第一轮修完 `has_phonetic_notation`、`added/erred/ebbed/arced/clouded/synced/combated/murmured/brooches`、`is_have_perfect_v3` 不及物/代词/短语动词、变形词音标剥离与 `find_sentence_for_vocab` 词边界 8 处 P1；第二轮修完 `"putt"` 误伤 `putting → put` 回归（1 处 P1）；第三轮 **NO_BLOCKERS**（0 P0 / 0 P1 / 0 建议）且 `verifier` 全绿（`npm run typecheck` 0 错误、`npm test` 49 文件 / 1164 用例、`cargo check --lib --offline --locked` 0 警告、`cargo test --offline --locked` 527 用例）。
+
+**回滚**：`git revert f343d30`（无数据迁移）。
+
 ### 新增 · 2026-12-27 — 顶栏「排行」入口：近 30 天滚动学习排行榜（高频查词、高频语法、高频易错）
 
 **起因**：负责人要求在 SENSE 中增加近 30 天滚动学习排行榜：统计高频查词与高频语法（包含不同句子中反复出现的同一个词、同一种语法结构），同时统计经常输入出错的单词、语法、句型等易错榜；所有榜单按近 30 天滚动窗口每天自动更新排序，每榜上限 1000 条。
