@@ -217,40 +217,7 @@ fn refresh_rankings_in_tx(
     Ok((true, cutoff))
 }
 
-/// 精准判断次级标签是否真正携带音标（匹配独立 `/.../` 或 `[...]` 音标段，内部非空、不含汉字与句点、且首尾不被字母紧贴），
-/// 防止把 `n./v.`、`v/n/adj`、`利用/借助`、`[正式] 缓解` 等词性/中文简释误认成词典音标而覆盖真实音标。
-fn has_phonetic_notation(s: &str) -> bool {
-    let chars: Vec<(usize, char)> = s.char_indices().collect();
-    let is_han = |c: char| matches!(c, '\u{3400}'..='\u{4DBF}' | '\u{4E00}'..='\u{9FFF}' | '\u{F900}'..='\u{FAFF}');
-    for idx in 0..chars.len() {
-        let (open_byte, open_ch) = chars[idx];
-        let close_ch = match open_ch {
-            '/' => '/',
-            '[' => ']',
-            _ => continue,
-        };
-        if idx > 0 && chars[idx - 1].1.is_alphabetic() {
-            continue;
-        }
-        let Some(end_idx) = ((idx + 1)..chars.len()).find(|&j| chars[j].1 == close_ch) else {
-            continue;
-        };
-        if end_idx + 1 < chars.len() && chars[end_idx + 1].1.is_alphabetic() {
-            continue;
-        }
-        let inner = s[open_byte + open_ch.len_utf8()..chars[end_idx].0].trim();
-        let len = inner.chars().count();
-        if len >= 1
-            && len <= 48
-            && inner.chars().any(char::is_alphabetic)
-            && !inner.chars().any(is_han)
-            && !inner.contains('.')
-        {
-            return true;
-        }
-    }
-    false
-}
+use crate::study_analyzer::has_phonetic_notation;
 
 fn write_events_in_tx(
     tx: &rusqlite::Transaction<'_>,
@@ -319,30 +286,38 @@ fn write_events_in_tx(
             .ok();
 
         if let Some((cur_sub, cur_label, cur_sec, cur_expl)) = existing_same_day {
+            let cur_word = cur_sub == "word";
+            let ev_word = ev.sub_kind == "word";
             let cur_rich = has_phonetic_notation(&cur_sec);
             let ev_rich = has_phonetic_notation(ev_sec);
-            let upgrading_to_word = ev.sub_kind == "word" && cur_sub != "word";
-            let next_sub = if cur_sub == "word" {
+            let upgrading_to_word = ev_word && !cur_word;
+            let demoting_word = cur_word && !ev_word;
+            let next_sub = if cur_word {
                 cur_sub
             } else {
                 ev.sub_kind.clone()
             };
+            // 词典直查（word）与真实音标严格优先于划词/句中简释（sentence_word）：
+            // 1) 从 sentence_word 升级为 word 时，无条件升级 sub_kind、非空 display_label 与非空 explanation；
+            //    secondary_label 仅在原值无真实音标或新值也带真实音标时更新，避免丢失已有音标。
+            // 2) 非 word（划词/句中）绝不能覆盖已有 word 的词头与摘要，防止 `v / n / adj` 或 `[formal]` 污染词典卡。
             let next_label = if cur_label.is_empty()
-                || (ev_rich && !cur_rich)
-                || (upgrading_to_word && !cur_rich)
+                || (!demoting_word && (upgrading_to_word || (ev_rich && !cur_rich)))
             {
                 display_label.to_string()
             } else {
                 cur_label
             };
-            let next_sec = if cur_sec.is_empty() || ev_rich || (!cur_rich && !ev_sec.is_empty()) {
+            let next_sec = if cur_sec.is_empty()
+                || (demoting_word && ev_rich && !cur_rich)
+                || (!demoting_word && !ev_sec.is_empty() && (ev_rich || !cur_rich))
+            {
                 ev_sec.to_string()
             } else {
                 cur_sec
             };
             let next_expl = if cur_expl.is_empty()
-                || (ev_rich && !ev_expl.is_empty())
-                || (!cur_rich && !ev_expl.is_empty())
+                || (!demoting_word && !ev_expl.is_empty() && (upgrading_to_word || ev_rich || !cur_rich))
             {
                 ev_expl.to_string()
             } else {
@@ -1243,14 +1218,27 @@ impl Cache {
                 meta_map
                     .entry(key)
                     .and_modify(|(cur_sub, cur_label, cur_sec, cur_expl)| {
+                        let cur_word = cur_sub == "word";
+                        let row_word = sub == "word";
                         let cur_rich = has_phonetic_notation(cur_sec);
                         let row_rich = has_phonetic_notation(&sec);
-                        let upgrading_to_word = sub == "word" && cur_sub != "word";
+                        let upgrading_to_word = row_word && !cur_word;
+                        let demoting_word = cur_word && !row_word;
                         if upgrading_to_word {
+                            // 完整词典直查（word）权威高于后来某天的划词/句中简释（sentence_word）：
+                            // 无条件升级 sub_kind、非空 display_label 与非空 explanation；仅对已有真实音标的 secondary_label 保留不丢
                             *cur_sub = sub.clone();
-                        }
-                        if row_rich && !cur_rich {
-                            // 完整词典查词（带音标）的展示词头、音标与多义项摘要优先于后来某天的划词简释
+                            if !label.is_empty() {
+                                *cur_label = label.clone();
+                            }
+                            if !sec.is_empty() && (cur_sec.is_empty() || row_rich || !cur_rich) {
+                                *cur_sec = sec.clone();
+                            }
+                            if !expl.is_empty() {
+                                *cur_expl = expl.clone();
+                            }
+                        } else if !demoting_word && row_rich && !cur_rich {
+                            // 同权威级别下，携带真实音标的词条优先于无音标简释
                             if !label.is_empty() {
                                 *cur_label = label.clone();
                             }
@@ -1259,10 +1247,12 @@ impl Cache {
                                 *cur_expl = expl.clone();
                             }
                         } else {
-                            if (cur_label.is_empty() || (upgrading_to_word && !cur_rich)) && !label.is_empty() {
+                            if cur_label.is_empty() && !label.is_empty() {
                                 *cur_label = label.clone();
                             }
-                            if cur_sec.is_empty() && !sec.is_empty() {
+                            if (cur_sec.is_empty() || (demoting_word && row_rich && !cur_rich))
+                                && !sec.is_empty()
+                            {
                                 *cur_sec = sec.clone();
                             }
                             if cur_expl.is_empty() && !expl.is_empty() {
@@ -2251,5 +2241,144 @@ mod tests {
         // 历史与查词缓存完全不受影响
         assert_eq!(cache.list_history(None, None, None).expect("历史仍在").total, 2);
         assert_eq!(cache.get(&key).expect("缓存仍在").as_deref(), Some("{\"ok\":1}"));
+    }
+
+    #[test]
+    fn spaced_pos_and_ascii_bracket_tags_never_overwrite_dictionary_ipa_same_day_or_cross_day() {
+        let cache = Cache::in_memory().expect("内存库");
+
+        let dict_ev = StudyEventInput {
+            board: "lookup_word".into(),
+            sub_kind: "word".into(),
+            item_key: "receive".into(),
+            display_label: "receive".into(),
+            secondary_label: "/rɪˈsiːv/ · 动".into(),
+            explanation: "收到；接收；接待".into(),
+            hit_delta: 1,
+            sentence_delta: 0,
+            enrich_only: false,
+            example: None,
+        };
+        cache
+            .record_study_events_on_day(&[dict_ev], "2026-12-26", "2026-12-26", 1_000)
+            .expect("写词典查词");
+
+        // 同日与跨日分别用带空格多词性与 ASCII 方括号标签作为划词简释写入，绝不得覆盖词典 IPA 与多义项摘要
+        for (idx, (day, bad_sec)) in [
+            ("2026-12-26", "v / n / adj"),
+            ("2026-12-26", "[formal]"),
+            ("2026-12-27", "verb / noun / adj"),
+            ("2026-12-27", "[v] run"),
+            ("2026-12-27", "[US] color"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let gloss_ev = StudyEventInput {
+                board: "lookup_word".into(),
+                sub_kind: "sentence_word".into(),
+                item_key: "receive".into(),
+                display_label: "received".into(),
+                secondary_label: bad_sec.into(),
+                explanation: format!("单句简释 {idx}"),
+                hit_delta: 1,
+                sentence_delta: 1,
+                enrich_only: false,
+                example: None,
+            };
+            cache
+                .record_study_events_on_day(&[gloss_ev], day, "2026-12-27", 2_000 + idx as i64)
+                .expect("写划词");
+        }
+
+        let board = cache
+            .list_rankings_on_day("lookup_word", None, None, None, "2026-12-27", 9_000)
+            .expect("查榜");
+        assert_eq!(board.items.len(), 1);
+        let item = &board.items[0];
+        assert_eq!(item.sub_kind, "word");
+        assert_eq!(item.display_label, "receive");
+        assert_eq!(item.secondary_label, "/rɪˈsiːv/ · 动");
+        assert_eq!(item.explanation, "收到；接收；接待");
+        assert_eq!(item.total_hits, 6);
+
+        // [R1-CodeReview P1 #1] sentence_word 带音标 + word 不带音标（同日 & 跨日）：
+        // 升级为 word 时必须把 display_label 与 explanation 无条件升为词典权威值，同时保留已有真实音标不丢
+        let gloss_with_ipa_same_day = StudyEventInput {
+            board: "lookup_word".into(),
+            sub_kind: "sentence_word".into(),
+            item_key: "run".into(),
+            display_label: "running".into(),
+            secondary_label: "/ˈrʌnɪŋ/".into(),
+            explanation: "句中简释".into(),
+            hit_delta: 1,
+            sentence_delta: 1,
+            enrich_only: false,
+            example: None,
+        };
+        let word_no_ipa_same_day = StudyEventInput {
+            board: "lookup_word".into(),
+            sub_kind: "word".into(),
+            item_key: "run".into(),
+            display_label: "run".into(),
+            secondary_label: "v. / n.".into(),
+            explanation: "完整词典多义项释义".into(),
+            hit_delta: 1,
+            sentence_delta: 0,
+            enrich_only: false,
+            example: None,
+        };
+        cache
+            .record_study_events_on_day(&[gloss_with_ipa_same_day], "2026-12-27", "2026-12-27", 3_000)
+            .expect("同日先写带音标划词");
+        cache
+            .record_study_events_on_day(&[word_no_ipa_same_day], "2026-12-27", "2026-12-27", 4_000)
+            .expect("同日后写无音标词典直查");
+
+        let word_no_ipa_day1 = StudyEventInput {
+            board: "lookup_word".into(),
+            sub_kind: "word".into(),
+            item_key: "walk".into(),
+            display_label: "walk".into(),
+            secondary_label: "v. / n.".into(),
+            explanation: "词典：步行；散步".into(),
+            hit_delta: 1,
+            sentence_delta: 0,
+            enrich_only: false,
+            example: None,
+        };
+        let gloss_with_ipa_day2 = StudyEventInput {
+            board: "lookup_word".into(),
+            sub_kind: "sentence_word".into(),
+            item_key: "walk".into(),
+            display_label: "walking".into(),
+            secondary_label: "/ˈwɔːkɪŋ/".into(),
+            explanation: "句中简释：走着".into(),
+            hit_delta: 1,
+            sentence_delta: 1,
+            enrich_only: false,
+            example: None,
+        };
+        cache
+            .record_study_events_on_day(&[word_no_ipa_day1], "2026-12-26", "2026-12-26", 3_100)
+            .expect("前一日写无音标词典直查");
+        cache
+            .record_study_events_on_day(&[gloss_with_ipa_day2], "2026-12-27", "2026-12-27", 4_100)
+            .expect("次日写带音标划词");
+
+        let board2 = cache
+            .list_rankings_on_day("lookup_word", None, None, None, "2026-12-27", 9_100)
+            .expect("查榜2");
+        let run_item = board2.items.iter().find(|i| i.item_key == "run").expect("run 存在");
+        assert_eq!(run_item.sub_kind, "word");
+        assert_eq!(run_item.display_label, "run");
+        assert_eq!(run_item.explanation, "完整词典多义项释义");
+        assert_eq!(run_item.secondary_label, "/ˈrʌnɪŋ/");
+
+        let walk_item = board2.items.iter().find(|i| i.item_key == "walk").expect("walk 存在");
+        assert_eq!(walk_item.sub_kind, "word");
+        assert_eq!(walk_item.display_label, "walk");
+        assert_eq!(walk_item.explanation, "词典：步行；散步");
+        assert_eq!(walk_item.secondary_label, "/ˈwɔːkɪŋ/");
     }
 }
