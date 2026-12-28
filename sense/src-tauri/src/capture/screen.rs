@@ -3599,7 +3599,9 @@ fn is_valid_short_numeric_unit_translation(src: &str, dst: &str, target_code: &s
                 && chars
                     .get(i + 1)
                     .is_some_and(|n| n.is_ascii_digit() || (*n == '.' && chars.get(i + 2).is_some_and(|d| d.is_ascii_digit())));
-            let starts_dot = c == '.' && chars.get(i + 1).is_some_and(|n| n.is_ascii_digit());
+            let starts_dot = c == '.'
+                && (i == 0 || !chars[i - 1].is_ascii_alphabetic())
+                && chars.get(i + 1).is_some_and(|n| n.is_ascii_digit());
             if starts_signed || starts_dot || c.is_ascii_digit() {
                 let mut neg = false;
                 if starts_signed {
@@ -3668,12 +3670,72 @@ fn is_valid_short_numeric_unit_translation(src: &str, dst: &str, target_code: &s
         return false;
     }
 
+    let is_num_tok = |tok: &str| {
+        tok.chars().any(|c| c.is_ascii_digit())
+            && tok
+                .chars()
+                .all(|c| c.is_ascii_digit() || matches!(c, '.' | ',' | '#' | '-' | '−'))
+    };
+
     let src_lower = src_t.to_ascii_lowercase();
-    let tokens: Vec<&str> = src_lower
+    let mut tokens: Vec<&str> = Vec::new();
+    for raw_tok in src_lower
         .split(|c: char| c.is_whitespace() || matches!(c, ':' | '：'))
         .map(|t| t.trim_matches(|c: char| matches!(c, ',' | ';' | '!' | '?' | '(' | ')' | '[' | ']' | '"')))
         .filter(|t| !t.is_empty())
-        .collect();
+    {
+        if is_num_tok(raw_tok) || !raw_tok.chars().any(|c| c.is_ascii_digit()) {
+            tokens.push(raw_tok);
+            continue;
+        }
+        // 支持无空格紧贴的短数字+单位徽章（如 `No.5` / `No.1` / `No5` / `size38` / `2yr` / `3mo` / `5pts` / `3pcs`）
+        let bytes = raw_tok.as_bytes();
+        let split_attached = if bytes[0].is_ascii_alphabetic() {
+            let mut idx = 0usize;
+            while idx < bytes.len() && bytes[idx].is_ascii_alphabetic() {
+                idx += 1;
+            }
+            if idx < bytes.len() && bytes[idx] == b'.' {
+                idx += 1;
+            }
+            if idx < bytes.len()
+                && (bytes[idx].is_ascii_digit() || matches!(bytes[idx], b'#' | b'-'))
+                && is_num_tok(&raw_tok[idx..])
+            {
+                Some((&raw_tok[..idx], &raw_tok[idx..]))
+            } else {
+                None
+            }
+        } else {
+            let mut idx = 0usize;
+            while idx < bytes.len()
+                && (bytes[idx].is_ascii_digit() || matches!(bytes[idx], b'.' | b',' | b'#' | b'-'))
+            {
+                idx += 1;
+            }
+            if idx > 0
+                && idx < bytes.len()
+                && !matches!(bytes[idx - 1], b'.' | b',')
+                && is_num_tok(&raw_tok[..idx])
+            {
+                let suffix = &raw_tok[idx..];
+                let suffix_body = suffix.strip_suffix('.').unwrap_or(suffix);
+                if !suffix_body.is_empty() && suffix_body.bytes().all(|b| b.is_ascii_alphabetic()) {
+                    Some((&raw_tok[..idx], suffix))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+        if let Some((a, b)) = split_attached {
+            tokens.push(a);
+            tokens.push(b);
+        } else {
+            tokens.push(raw_tok);
+        }
+    }
     if tokens.is_empty() || tokens.len() > 3 {
         return false;
     }
@@ -3722,19 +3784,16 @@ fn is_valid_short_numeric_unit_translation(src: &str, dst: &str, target_code: &s
     enum ShortUnitGroup {
         Year,
         Month,
+        Point,
         Score,
         NumberOrSize,
         Piece,
+        People,
+        Star,
+        Device,
     }
 
-    let is_num_tok = |tok: &str| {
-        tok.chars().any(|c| c.is_ascii_digit())
-            && tok
-                .chars()
-                .all(|c| c.is_ascii_digit() || matches!(c, '.' | ',' | '#' | '-' | '−'))
-    };
-
-    // 裸词 `no`（不带句点）只允许紧挨在数字前且无其它单位词（如 `No 5`）；`No size 38` / `No item 5` / `No rank 1` 属于否定，必须拦截
+    // 裸词 `no`（不带句点）只允许紧挨在数字前且无其它单位词（如 `No 5` / `No5`）；`No size 38` / `No item 5` / `No people 2` 属于否定，必须拦截
     let mut non_num_tokens = Vec::new();
     for (idx, &tok) in tokens.iter().enumerate() {
         if is_num_tok(tok) {
@@ -3760,11 +3819,17 @@ fn is_valid_short_numeric_unit_translation(src: &str, dst: &str, target_code: &s
         let g = match tok {
             "year" | "years" | "yr" | "yrs" | "yr." | "yrs." => Some(ShortUnitGroup::Year),
             "month" | "months" | "mo" | "mos" | "mo." | "mos." => Some(ShortUnitGroup::Month),
-            "point" | "points" | "pt" | "pts" | "pt." | "pts." | "score" | "rating" => Some(ShortUnitGroup::Score),
+            "point" | "points" | "pt" | "pts" | "pt." | "pts." => Some(ShortUnitGroup::Point),
+            "score" | "rating" => Some(ShortUnitGroup::Score),
             "no." | "no" | "number" | "size" | "item" | "rank" => Some(ShortUnitGroup::NumberOrSize),
             "piece" | "pieces" | "pc" | "pcs" | "pc." | "pcs." | "block" | "blocks" | "slice" | "slices" => {
                 Some(ShortUnitGroup::Piece)
             }
+            "person" | "people" | "user" | "users" | "member" | "members" | "guest" | "guests" => {
+                Some(ShortUnitGroup::People)
+            }
+            "star" | "stars" => Some(ShortUnitGroup::Star),
+            "device" | "devices" | "machine" | "machines" | "unit" | "units" => Some(ShortUnitGroup::Device),
             _ => None,
         };
         let g = match g {
@@ -3790,11 +3855,15 @@ fn is_valid_short_numeric_unit_translation(src: &str, dst: &str, target_code: &s
     match (target_code, group) {
         ("zh" | "zh-Hant", ShortUnitGroup::Year) => matches!(dst_rest.as_str(), "年" | "周年" | "週年"),
         ("zh" | "zh-Hant", ShortUnitGroup::Month) => matches!(dst_rest.as_str(), "月" | "个月" | "個月"),
+        ("zh" | "zh-Hant", ShortUnitGroup::Point) => matches!(dst_rest.as_str(), "分" | "点" | "點" | "积分" | "積分"),
         ("zh" | "zh-Hant", ShortUnitGroup::Score) => matches!(dst_rest.as_str(), "分" | "积分" | "積分" | "评分" | "評分"),
         ("zh" | "zh-Hant", ShortUnitGroup::NumberOrSize) => {
             matches!(dst_rest.as_str(), "号" | "號" | "第号" | "第號" | "码" | "碼" | "#")
         }
         ("zh" | "zh-Hant", ShortUnitGroup::Piece) => matches!(dst_rest.as_str(), "块" | "塊" | "件" | "片" | "个" | "個"),
+        ("zh" | "zh-Hant", ShortUnitGroup::People) => matches!(dst_rest.as_str(), "人" | "位" | "名"),
+        ("zh" | "zh-Hant", ShortUnitGroup::Star) => matches!(dst_rest.as_str(), "星" | "颗星" | "顆星"),
+        ("zh" | "zh-Hant", ShortUnitGroup::Device) => matches!(dst_rest.as_str(), "台" | "臺" | "部" | "件"),
         (_, ShortUnitGroup::NumberOrSize) => dst_rest == "#",
         _ => false,
     }
@@ -6137,6 +6206,22 @@ mod tests {
             ("Size 38", "38号", "zh"),
             ("No. 1", "#1", "zh"),
             ("3 pieces", "3块", "zh"),
+            // [R2-Report P1 #1] 无空格紧贴数字+单位徽章 & 与 flush_han 撞字的常见中文 UI 量词
+            ("No.5", "5号", "zh"),
+            ("No.1", "#1", "zh"),
+            ("No5", "5号", "zh"),
+            ("Size38", "38号", "zh"),
+            ("2yr", "2年", "zh"),
+            ("3mo", "3月", "zh"),
+            ("5pts", "5分", "zh"),
+            ("3pcs", "3块", "zh"),
+            ("2 people", "2人", "zh"),
+            ("10 users", "10人", "zh"),
+            ("5 stars", "5星", "zh"),
+            ("2 devices", "2台", "zh"),
+            ("3 machines", "3台", "zh"),
+            ("3 points", "3点", "zh"),
+            ("5pts", "5点", "zh"),
         ] {
             assert!(
                 !is_untranslated_prose(src, dst, target),
@@ -6147,6 +6232,15 @@ mod tests {
         assert!(is_untranslated_prose("2 years", "3年", "zh"));
         assert!(is_untranslated_prose("2 years", "2元", "zh"));
         assert!(is_untranslated_prose("100 points", "100年", "zh"));
+        assert!(is_untranslated_prose("Score: 95", "95点", "zh"));
+        assert!(is_untranslated_prose("No.5", "0.5号", "zh"));
+        assert!(is_untranslated_prose("No.5", "4号", "zh"));
+        assert!(is_untranslated_prose("-2yr", "2年", "zh"));
+        assert!(is_untranslated_prose("100/mo", "100月", "zh"));
+        assert!(is_untranslated_prose("No size38", "38号", "zh"));
+        assert!(is_untranslated_prose("No people 2", "2人", "zh"));
+        assert!(is_untranslated_prose("Max 5 stars", "5星", "zh"));
+        assert!(is_untranslated_prose("At least 2 people", "2人", "zh"));
         assert!(is_untranslated_prose("Refund up to $50", "$50", "zh"));
         assert!(is_untranslated_prose("满一百元减二十元", "¥20", "en"));
         assert!(is_untranslated_prose("每人限购三件", "3", "en"));

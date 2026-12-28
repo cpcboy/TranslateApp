@@ -3397,5 +3397,64 @@ describe("TranslateOverlay 运行时状态机与工具条回归测试", () => {
     const errRoot = renderOverlay();
     const errToolbar = findElement(errRoot, (el) => el.props["data-testid"] === "capture-toolbar-anchor")!;
     expect((errToolbar.props.style as { top: number }).top).toBeGreaterThanOrEqual(76);
+
+    // 场景 3（[R2-Report P2 #5]）：20pt 贴顶选区（y=0, h=20）出现保存/重译 actionError 时，底部工具条同样下推避让不压横幅
+    resetHooks();
+    setupMockGlobals();
+    windowState.innerWidth = 640;
+    windowState.innerHeight = 288;
+    const actionErrView: CaptureView = {
+      generation: 32,
+      revision: 1,
+      stage: "done",
+      blocks: [{ text: "设置", x: 4, y: 2, w: 40, h: 16, line_h: 16, lines: 1, translated: true, unchanged: false }],
+      error: null,
+      notice: null,
+      bounds: { w: 640, h: 288 },
+      image_rect: { x: 260, y: 0, w: 120, h: 20 },
+      target_lang: "zh",
+      has_image: true,
+    };
+    ipcMock.captureBlocks.mockResolvedValue(actionErrView);
+    ipcMock.retranslateCapture.mockRejectedValueOnce(new Error("网络断开"));
+    renderOverlay();
+    await flush();
+    let actRoot = renderOverlay();
+    expect((findElement(actRoot, (el) => el.props["data-testid"] === "capture-toolbar-anchor")!.props.style as { top: number }).top).toBe(28);
+    (findToolbarProps(actRoot)!.onSelectLang as (code: string) => void)("en");
+    await flush();
+    actRoot = renderOverlay();
+    expect((findElement(actRoot, (el) => el.props["data-testid"] === "capture-toolbar-anchor")!.props.style as { top: number }).top).toBeGreaterThanOrEqual(76);
+
+    // 场景 4（[R2-Report P2 #5]）：20pt 贴顶选区（y=0, h=20）出现 notice 时，底部工具条下推到 76 且 notice 底边 <= toolbarTop - 8（零重叠）
+    resetHooks();
+    setupMockGlobals();
+    windowState.innerWidth = 640;
+    windowState.innerHeight = 288;
+    const topNoticeShortView: CaptureView = {
+      generation: 33,
+      revision: 1,
+      stage: "done",
+      blocks: [{ text: "Settings", x: 4, y: 2, w: 60, h: 16, line_h: 16, lines: 1, translated: false, unchanged: false }],
+      error: null,
+      notice: "有 1 块没能译出：模型原样返回了原文",
+      bounds: { w: 640, h: 288 },
+      image_rect: { x: 260, y: 0, w: 120, h: 20 },
+      target_lang: "zh",
+      has_image: true,
+    };
+    ipcMock.captureBlocks.mockResolvedValue(topNoticeShortView);
+    renderOverlay();
+    await flush();
+    const shortNoticeRoot = renderOverlay();
+    const snToolbarTop = (findElement(shortNoticeRoot, (el) => el.props["data-testid"] === "capture-toolbar-anchor")!.props.style as { top: number }).top;
+    const snChrome = findElement(shortNoticeRoot, (el) => el.props["data-testid"] === "capture-chrome")!;
+    const snChromeStyle = snChrome.props.style as { top: number; minHeight: number };
+    const snChromeComp = findElement(snChrome, (el) => typeof el.type === "function")!;
+    const snChromeTree = (snChromeComp.type as (props: unknown) => El)(snChromeComp.props);
+    const snNotice = findElement(snChromeTree, (el) => el.props["data-testid"] === "capture-notice")!;
+    const snNoticeBottomY = snChromeStyle.top + snChromeStyle.minHeight - Number(snNotice.props["data-notice-bottom"]);
+    expect(snToolbarTop).toBeGreaterThanOrEqual(76);
+    expect(snNoticeBottomY).toBeLessThanOrEqual(snToolbarTop - 8);
   });
 });

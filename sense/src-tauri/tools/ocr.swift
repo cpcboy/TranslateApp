@@ -714,6 +714,7 @@ func pickRecognitionChoice<T>(chineseFirst: [T], englishFirst: [T], line: (T) ->
                     if hanScalars.count == 1 {
                         return candidate.confidence >= 0.99
                             && !starLookalikeHan.contains(Character(hanScalars[0]))
+                            && !isExplainedByEnglishPass(candidate, englishFirst: english)
                     }
                     // 多字兜底同样排除星级/方框形近字占多数的伪汉字行（如「實責責次次」「大實責」「众次」「口众」）
                     let lookalikeCount = hanScalars.filter { scalar in
@@ -4635,7 +4636,7 @@ func padAndUpscaleForSmallCrop(_ cg: CGImage, raster: Raster, pad: Int, scale: I
     let outW = (cg.width + 2 * pad) * scale
     let outH = (cg.height + 2 * pad) * scale
     guard outW > 0, outH > 0, outW <= 4096, outH <= 4096 else { return nil }
-    let colorSpace = CGColorSpaceCreateDeviceRGB()
+    let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
     let bitmapInfo = CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
     guard let ctx = CGContext(
         data: nil, width: outW, height: outH, bitsPerComponent: 8,
@@ -7716,6 +7717,8 @@ func recognizeImage(_ cg: CGImage, startedAt: Date, environment: [String: String
             } else if shatteredThinStrip && padded.lines.count < chosen.count && padAvgConf >= rawAvgConf - 0.05 && padLetters >= rawLetters {
                 shouldAdopt = true
             } else if padAvgConf > rawAvgConf + 0.05 && padLetters >= rawLetters {
+                shouldAdopt = true
+            } else if padAvgConf >= 0.85 && rawAvgConf < 0.55 && padLetters >= 2 && padLetters + 2 >= rawLetters {
                 shouldAdopt = true
             } else if isTinyTight && padLetters > rawLetters && padAvgConf >= rawAvgConf {
                 shouldAdopt = true

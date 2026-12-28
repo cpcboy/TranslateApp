@@ -102,13 +102,12 @@ fn strip_fence(raw: &str) -> &str {
 }
 
 /// 解析模型回复。先按严格 JSON 解析整个数组（并在 1 块小选区容忍模型省略方括号回单个 `{"i":0,"t":"…"}`，即使带前缀或 `t` 内含 `[]`）；
-/// 不行再逐元素扫描——一个元素坏了（模型把第一条写成 `"">…`、
-/// 回复被截断、字符串里有没转义的引号）只丢那一个，别的照收，不再整次作废。什么都认不出来才是 Err。
+/// 不行再逐元素扫描（含多行裸对象 NDJSON 与译文内含未转义引号的裸对象）——一个元素坏了只丢那一个，别的照收，不再整次作废。什么都认不出来才是 Err。
 pub(super) fn parse_reply(raw: &str) -> Result<Parsed, String> {
     let text = strip_fence(raw);
     let obj_pos = text.find('{');
     let arr_pos = text.find('[');
-    // 若 `{` 出现在 `[` 之前（或没有 `[`），优先尝试单对象解析，避免 `{"i":0,"t":"返回空列表 []"}` 被误从内部 `[` 切开
+    // 若 `{` 出现在 `[` 之前（或没有 `[`），优先尝试单对象严格解析，避免 `{"i":0,"t":"返回空列表 []"}` 被误从内部 `[` 切开
     if let Some(o) = obj_pos {
         if arr_pos.is_none_or(|a| o < a) {
             if let Some(entry) = strict_single_entry(text) {
@@ -116,25 +115,33 @@ pub(super) fn parse_reply(raw: &str) -> Result<Parsed, String> {
             }
         }
     }
-    let Some(start) = arr_pos else {
-        if let Some(entry) = strict_single_entry(text) {
-            return Ok(Parsed { entries: vec![entry], dropped: Vec::new(), last: None });
-        }
-        return Err("译文里没有 JSON 数组".to_string());
-    };
-    if let Some(end) = text.rfind(']').filter(|end| *end > start) {
-        if let Some(entries) = strict_entries(&text[start..=end]) {
-            if !entries.is_empty() || strict_single_entry(text).is_none() {
-                return Ok(Parsed { entries, dropped: Vec::new(), last: None });
+    if let Some(start) = arr_pos {
+        if let Some(end) = text.rfind(']').filter(|end| *end > start) {
+            if let Some(entries) = strict_entries(&text[start..=end]) {
+                // 仅当数组非空、或全文确实不含 `{`（真正空数组 `[]`）时才采纳；
+                // 避免 `{"i":0,"t":"甲 []"}\n{"i":1,"t":"乙"}` 把字段内部的 `[]` 当作顶层空数组静默成功
+                if !entries.is_empty() || obj_pos.is_none() {
+                    return Ok(Parsed { entries, dropped: Vec::new(), last: None });
+                }
             }
         }
     }
-    let parsed = lenient_scan(&text[start..]);
+    let scan_start = match (obj_pos, arr_pos) {
+        (Some(o), Some(a)) => o.min(a),
+        (Some(o), None) => o,
+        (None, Some(a)) => a,
+        (None, None) => return Err("译文里没有 JSON 数组".to_string()),
+    };
+    let parsed = lenient_scan(&text[scan_start..]);
     if parsed.entries.is_empty() {
         if let Some(entry) = strict_single_entry(text) {
             return Ok(Parsed { entries: vec![entry], dropped: Vec::new(), last: None });
         }
-        return Err("译文里认不出带编号的条目".to_string());
+        return Err(if arr_pos.is_none() {
+            "译文里没有 JSON 数组".to_string()
+        } else {
+            "译文里认不出带编号的条目".to_string()
+        });
     }
     Ok(parsed)
 }
@@ -2445,6 +2452,38 @@ mod tests {
         assert_eq!((utf8_fence.entries[0].i, utf8_fence.entries[0].t.as_str()), (0, "设置"));
         let crlf_utf8_fence = parse_reply("```\r\n译文：{\"i\":0,\"t\":\"设置\"}\n```").expect("CRLF+UTF-8 围栏不 panic");
         assert_eq!((crlf_utf8_fence.entries[0].i, crlf_utf8_fence.entries[0].t.as_str()), (0, "设置"));
+
+        // [R2-Report P2 #4] 多行裸对象 NDJSON、带内嵌 `[]` 的多对象/尾注、未转义引号裸对象均不可静默返回 Ok([]) 或误判无数组
+        let multi_with_brackets = parse_reply("{\"i\":0,\"t\":\"甲 []\"}\n{\"i\":1,\"t\":\"乙\"}")
+            .expect("含 [] 的多对象不可静默返回空数组");
+        assert_eq!(multi_with_brackets.entries.len(), 2);
+        assert_eq!((multi_with_brackets.entries[0].i, multi_with_brackets.entries[0].t.as_str()), (0, "甲 []"));
+        assert_eq!((multi_with_brackets.entries[1].i, multi_with_brackets.entries[1].t.as_str()), (1, "乙"));
+
+        let trailing_brace_with_brackets = parse_reply("{\"i\":0,\"t\":\"甲 []\"}\n{注}")
+            .expect("含 [] 且尾部有杂注的裸对象不可静默返回空数组");
+        assert_eq!(trailing_brace_with_brackets.entries.len(), 1);
+        assert_eq!(
+            (trailing_brace_with_brackets.entries[0].i, trailing_brace_with_brackets.entries[0].t.as_str()),
+            (0, "甲 []")
+        );
+
+        let ndjson_two = parse_reply("{\"i\":0,\"t\":\"甲\"}\n{\"i\":1,\"t\":\"乙\"}")
+            .expect("NDJSON 两行裸对象应经宽松扫描恢复");
+        assert_eq!(ndjson_two.entries.len(), 2);
+        assert_eq!((ndjson_two.entries[0].i, ndjson_two.entries[0].t.as_str()), (0, "甲"));
+        assert_eq!((ndjson_two.entries[1].i, ndjson_two.entries[1].t.as_str()), (1, "乙"));
+
+        let bare_unescaped = parse_reply("{\"i\":0,\"t\":\"他说\"你好\"\"}")
+            .expect("含未转义引号的单裸对象应经宽松扫描恢复");
+        assert_eq!(bare_unescaped.entries.len(), 1);
+        assert_eq!((bare_unescaped.entries[0].i, bare_unescaped.entries[0].t.as_str()), (0, "他说\"你好\""));
+
+        let prefixed_note_array = parse_reply("前缀 {note} [{\"i\":0,\"t\":\"甲\"}]")
+            .expect("前缀带花括号注释的合法数组应走严格解析");
+        assert_eq!(prefixed_note_array.entries.len(), 1);
+        assert!(!prefixed_note_array.entries[0].lenient);
+        assert_eq!(parse_reply("[]").expect("纯空数组").entries.len(), 0);
     }
 
     fn futures_executor_block_on<F: Future>(fut: F) -> F::Output {

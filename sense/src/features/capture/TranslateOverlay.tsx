@@ -1310,14 +1310,19 @@ export function TranslateOverlay() {
     stageRect.h,
     Math.min(Math.max(0, (viewH > 0 ? viewH : 84) - stageRect.y), 84),
   );
-  // 超矮选区（如 20–48pt）出现顶部告警横幅（报错 / 没识别到文字 / 译文和原文一样）时，
-  // 底部工具条顺延到横幅下方，避免 z-30 工具条压住横幅下半截。
+  // 超矮选区（如 20–48pt）出现顶部告警横幅（报错 / 操作报错 / 没识别到文字 / 译文和原文一样）
+  // 或贴顶超矮选区（上方不足以把 notice 抬到工具条之上 8px，即 stageRect.y + stageRect.h + 8 < 44）出现提示条时，
+  // 底部工具条顺延到横幅下方，避免 z-30 工具条压住横幅或与 notice 重叠。
+  const effectiveError = actionError ?? error;
+  const effectiveNotice = saveToast ?? notice;
   const hasTopAlertBanner =
-    Boolean(error) ||
+    Boolean(effectiveError) ||
     (stage === "done" && blocks !== null && blocks.length === 0) ||
-    (stage === "done" && !error && !showOriginal && isNothingToReplace(blocks));
+    (stage === "done" && !effectiveError && !showOriginal && isNothingToReplace(blocks));
+  const hasShortTopNotice =
+    Boolean(effectiveNotice) && stageRect.h < 68 && stageRect.y + stageRect.h + 8 < 44;
   const bottomToolbarAnchorBottom =
-    hasTopAlertBanner && stageRect.h < 68
+    (hasTopAlertBanner || hasShortTopNotice) && stageRect.h < 68
       ? Math.max(stageRect.y + stageRect.h, stageRect.y + Math.min(chromeMinHeight, 68))
       : stageRect.y + stageRect.h;
   const spaceBelow = Math.max(0, viewH - bottomToolbarAnchorBottom);
