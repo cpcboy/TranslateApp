@@ -4,6 +4,14 @@
 
 ## [0.1.12] - 2026-12-27
 
+### 正式发布 · 2026-12-27 — GitHub Release `v0.1.12`
+
+- 经负责人当次明确授权（「push+publish」）。把 `3a09a24..eabbd45` 快进推送到 `origin/main`（未用 `--force`），在干净临时 worktree 内以 `release.sh --notes-file dist-release/notes-v0.1.12.md --publish --yes` 发布 **`v0.1.12`（Latest）**：`https://github.com/cpcboy/TranslateApp/releases/tag/v0.1.12`（标签指向 `eabbd45`，发布时间 `2026-12-28T05:56:56Z`）。
+- 发布前终检（对象均为版本号升至 `0.1.12` 后的同一提交 `eabbd45`）：独立跨模型终检（`code-reviewer`，Gemini 4 Neon / Extra High）**PASS / NO_BLOCKERS**；独立质检（`verifier`，隔离克隆）8/8 **PASS**（五处版本声明一致且零依赖漂移、`SENSE-v1.0/spec/` 零改动、更新安全开关、`notes-v0.1.12.md` 336 字符与 `CHANGELOG.md` 逐项核对、`tsc`、Vitest 49 文件 / 1164 用例、`npm run build`、重编 `sense-ocr --selftest`、`cargo check --lib --offline --locked` 0 警告、`cargo test --offline --locked` 529 用例含 31/31 真 Vision 回归且 0 跳过）。
+- 发布脚本内 `tsc --noEmit`、Vitest 49 文件 / 1164 用例、`cargo test --locked` 529 用例全过；`darwin-aarch64`（`arm64`，`sense-ocr` minOS `13.0`）与 `darwin-x86_64`（`x86_64`，`sense-ocr` minOS `13.0`）双架构均以 `SENSE Dev`（`9F6C3A9CDDC20D25411694388609F1D87B3EA4F0`）签名并绑定版本 `0.1.12` 用更新私钥签名验签通过；线上 `latest.json`（版本 `0.1.12`，`pub_date = 2026-12-28T05:56:15Z`）和两个安装包下载回来用应用内置公钥复验通过。`SENSE_0.1.12_aarch64.app.tar.gz` 7,146,115 字节 / SHA-256 `d69988c6f2e76acdd0f2759d25a474a9d2725266a407dcf3d627a533c419d429`；`SENSE_0.1.12_x64.app.tar.gz` 7,845,915 字节 / SHA-256 `59b91cac9046b5815b1393fd0eb433ba5035db0f3bda150c4ab88af505f5cf77`。
+- 同步将本机 `/Applications/SENSE.app` 更新为此次发布的 `0.1.12` 签名 `aarch64` 包（旧包备份于 `~/cpcsoft/SENSE-app-backups/SENSE-0.1.11-before-v0.1.12.app`），`codesign --verify --deep --strict` 通过、版本号 `0.1.12`、`sense-ocr --selftest` 通过、进程 PID `64819` 存活。
+- 没验证：真实远端 `deepseek-flash` API 实测（未擅自动用生产 Key 计费）、真机从 `0.1.11` 自动更新到 `0.1.12` 的过程、物理桌面手拖小框截屏。
+
 ### 修复 · 2026-12-27 — 二轮审计整改：小选区紧贴数字/量词与多对象协议、`-iate/-uate` 词形还原、词典音标权威优先级与被动缩写语法
 
 **起因**：对照第二轮独立交付审计报告（`deliverables_review_report_round2.md`）确认的 3 项 P1、3 项 P2 与 1 项 P3 问题逐项收口，消除发版 `v0.1.12` 前剩余的小选区误拒、词形截断与音标覆写漏洞。
