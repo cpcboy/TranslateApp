@@ -4,6 +4,27 @@
 
 ## [Unreleased]
 
+### 修复 · 2026-12-27 — 二轮审计整改：小选区紧贴数字/量词与多对象协议、`-iate/-uate` 词形还原、词典音标权威优先级与被动缩写语法
+
+**起因**：对照第二轮独立交付审计报告（`deliverables_review_report_round2.md`）确认的 3 项 P1、3 项 P2 与 1 项 P3 问题逐项收口，消除发版 `v0.1.12` 前剩余的小选区误拒、词形截断与音标覆写漏洞。
+
+**改了什么**
+- **小区域截屏短数字徽章、多对象解析、覆盖层与 OCR 细节加固**（`sense/src-tauri/src/capture/screen.rs`、`protocol.rs`、`tools/ocr.swift`、`sense/src/features/capture/TranslateOverlay.tsx`、`TranslateOverlay.runtime.test.tsx`）：
+  - `extract_strict_numbers` 守卫字母后紧跟句点（避免把 `No.5`/`No.1` 误解为 `0.5`/`0.1`），`is_valid_short_numeric_unit_translation` 支持无空格紧贴数字+单位徽章（`No.5 → 5号`、`No.1 → #1`、`2yr → 2年`、`3mo → 3月`、`5pts → 5分`、`3pcs → 3块`、`Size38 → 38号`）并补齐与 `flush_han` 撞字的常见 UI 量词组（`2 people / 10 users → 2人 / 10人`、`5 stars → 5星`、`2 devices / 3 machines → 2台 / 3台`、`3 points → 3点`），同时保持 `Score: 95 → 95点`、`No size38 → 38号`、`Max 5 stars → 5星`、`100/mo → 100月` 严格拦截。
+  - `parse_reply` 仅在全文不含 `{` 时才把空数组 `[]` 当作顶层空结果，并在严格解析失败后从 `min(obj_pos, arr_pos)` 回退 `lenient_scan`，修复多对象/尾注内嵌 `[]`（`{"i":0,"t":"甲 []"}\n{"i":1,"t":"乙"}`）静默返回 `Ok([])` 及 NDJSON 两行裸对象、未转义引号单裸对象报错问题。
+  - `TranslateOverlay.tsx` 将 `actionError` 纳入 `hasTopAlertBanner`，并对贴顶超矮选区（`stageRect.h < 68 && stageRect.y + stageRect.h + 8 < 44`）出现 `notice`/`saveToast` 时下推底栏，消除 8px 重叠且不改动借高选区布局。
+  - `ocr.swift` 在单字汉字小选区兜底补齐 `!isExplainedByEnglishPass`、`padAndUpscaleForSmallCrop` 改用 sRGB 色彩空间，且当 1:1 裸扫低置信（`< 0.55`）夹带 1–2 个图标幻觉字母而补边 2× 结果高置信（`>= 0.85`）时允许采纳。
+- **词形还原、词典音标权威优先级与被动缩写语法修复**（`sense/src-tauri/src/study_analyzer.rs`、`sense/src-tauri/src/cache/mod.rs`）：
+  - `needs_silent_e` 修复 `-iate`/`-uate` 动词族（`!matches!(b[n-3], b'a'|'e'|'o')`，覆盖 `appreciated/evaluated/initiated/negotiated/associated/graduated` 等）并补全 `-os/-us(非-ous)/-as/-ced(非-ceed)/-ers/-urs/-ens/-aps/-u(非-au/-eu)/-queu` 规则与常见静音 `-e` 词干（`determined/examined/imagined/preceded/interfered/disclosed/choosing/alleged/intrigued/enqueued/overvalued` 等），全词典（`/usr/share/dict/words`）假补 `-e` 率压至 `0.09%`（0 常见实词误伤）；从 `strip_doubled_consonant` 移除 `enroll` 统一美式拼写，补全 `buses/gases/lenses/quizzes/died/lied/tied/agreed/disagreed/guaranteed`。
+  - 抽取单一权威 `study_analyzer::has_phonetic_notation` 供 `study_analyzer` 与 `cache` 共用：拒绝内侧带空格多词性（`v / n / adj`）与纯 ASCII 方括号标签（`[formal]`、`[v]`、`[US]`），同时支持带 IPA 音节分隔点（`/ˈtʃɪl.drən/`、`[ˈtʃɪl.drən]`）及中文词典前缀（`英/ˈtʃɪldrən/`、`美[ˈtʃɪldrən]`）；`build_word_lookup_events` 对屈折词按 `·` 逐段过滤全部音标段并保留无音标多词性（`n. / v.`）；`cache/mod.rs` 在同日与跨日两条合并路径统一按 `word > sentence_word` 权威优先级合并，升级为 `word` 时无条件升级词头与完整释义且不丢已有真实音标。
+  - `is_contraction_present_perfect` 排除 `He's told to wait.` / `She's asked to leave.` / `He's paid to do this.` / `He's known for his honesty.` 等被动不定式与介词结构，扩展 `HAVE_ADJECTIVAL_ED` 拦截 `They have closed doors.` / `She has proven results.` / `We have automated tests.`。
+
+**影响面**：仅收紧小区域截屏质检/协议/覆盖层/OCR 与排行榜词形/音标/语法逻辑；不改表结构、不触碰 `SENSE-v1.0/spec/`、零新增依赖。
+
+**Review 与验证**：独立对抗复核（`code-reviewer`，Gemini 4 Neon / Extra High）两轮：第一轮放行全部截屏改动并指出 3 条 P1（`cache/mod.rs` `word` 无音标升级时未覆盖 `sentence_word` 词头与简释；`has_phonetic_notation` 拒绝 IPA 音节点 `/ˈtʃɪl.drən/` 与中文前缀 `英/ˈtʃɪldrən/` 导致屈折音标回漏）及 1 条 P2（多 `·` 双音标段过滤），全部修复并补单测后第二轮 **PASS / NO_BLOCKERS**（0 P0 / 0 P1 / 0 建议）；独立质检（`verifier`，隔离克隆）两轮均全绿（第二轮 9/9 **PASS**：`npm run typecheck` 0 错误、`npm test` 49 文件 / 1164 用例、重编 `sense-ocr --selftest` 通过、`cargo check --lib --offline --locked` 0 警告、`cargo test --offline --locked` 529 用例含 31/31 真 Vision 回归且 0 跳过）。
+
+**回滚**：`git revert e47e4c7 92a38a1`（无数据迁移）。
+
 ### 修复 · 2026-12-27 — 小区域截屏翻译失败：小图补边放大 OCR、品牌词防误判、短数字放行、单块 JSON 与覆盖层竞态
 
 **起因**：负责人反馈框选小区域截屏翻译经常失败。实测复现定位到 5 处串联缺陷：① `ocr.swift` 对 `<= 1280×820` 小选区直接裸送 1:1 原图给 Vision、无补边放大且跳过阶段二补救，且 `hasRealWord` 漏判常用双字 UI 词、中文选优拒绝单字高置信汉字与带数字间隔词、低置信（0.3）汉字幻觉压过韩文小图；② `capture.rs` 把小段中文里夹带的单个首字母大写英文品牌词（如 `打开 Safari`、`Photoshop 打不开`）误判为混排（`zh → zh` 原样返回）；③ `screen.rs` 的 `is_untranslated_prose` 把短 `<数字> + <单位>` 合法译文（如 `2 years → 2年`、`Score: 95 → 95分`、`No. 5 → 5号`、`No. 1 → #1`）整条判为未翻译，单块小图直接红错失败；④ `protocol.rs` 拒收模型单块回复的裸 JSON 对象 `{"i":0,"t":"..."}` 与大写 ```` ```JSON ```` 围栏；⑤ `TranslateOverlay.tsx` 存在先拉状态后订阅的事件竞态（毫秒级小图可能卡在「识别中…」/「翻译中…」），且高度 `< 68pt` 的矮选区底栏 `z-30` 工具条会盖住顶部错误/空选区提示条。
