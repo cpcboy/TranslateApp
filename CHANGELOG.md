@@ -6,6 +6,14 @@
 
 ## [0.1.13] - 2026-12-29
 
+### 正式发布 · 2026-12-29 — GitHub Release `v0.1.13`
+
+- 经负责人当次明确授权（「push and publish」）。把 `85451c2..78fad97` 快进推送到 `origin/main`（未用 `--force`），在干净临时 worktree 内以 `release.sh --notes-file dist-release/notes-v0.1.13.md --publish --yes` 发布 **`v0.1.13`（Latest）**：`https://github.com/cpcboy/TranslateApp/releases/tag/v0.1.13`（标签指向 `78fad97`，发布时间 `2026-12-29T16:12:16Z`，全程无桌面弹窗）。
+- 发布前终检（对象均为版本号升至 `0.1.13` 后的同一提交 `78fad97`）：独立跨模型终检（`code-reviewer`，Gemini 4 Neon / Extra High）**PASS / NO_BLOCKERS**；独立质检（`verifier`，隔离副本）8/8 必检 + 15/15 对抗探针 **PASS**（五处版本声明一致且零依赖漂移、`SENSE-v1.0/spec/` 零改动、更新安全开关与公钥配对、`notes-v0.1.13.md` 312 字符与 `CHANGELOG.md` 逐项核对、`tsc`、Vitest 52 文件 / 1200 用例、`npm run build`、`cargo check --lib --offline --locked` 严格 `-D warnings` 0 警告、`cargo test --lib --offline --locked` 549 用例、`ocr.swift` 双架构 `arm64`/`x86_64` macOS `13.0` 编译与 `--selftest` 全部通过）。
+- 发布脚本内 `tsc --noEmit`、Vitest 52 文件 / 1200 用例、`cargo test --locked` 549 用例全过；`darwin-aarch64`（`arm64`，`sense-ocr` minOS `13.0`）与 `darwin-x86_64`（`x86_64`，`sense-ocr` minOS `13.0`）双架构均以 `SENSE Dev`（`9F6C3A9CDDC20D25411694388609F1D87B3EA4F0`）签名并绑定版本 `0.1.13` 用更新私钥签名验签通过；线上 `latest.json`（版本 `0.1.13`，`pub_date = 2026-12-29T16:10:00Z`，2,042 字节 / SHA-256 `b9a60aabaec7db68ca9acf991f8c60a765d5fbfd67a98f2215bffe1ce78cca15`）和两个安装包下载回来用应用内置公钥复验通过。`SENSE_0.1.13_aarch64.app.tar.gz` 7,203,505 字节 / SHA-256 `fb6a9d4d0d1aae311e181aa1dcbe2b0a6dd7604421dd4dedce1195c782bc7057`；`SENSE_0.1.13_x64.app.tar.gz` 7,904,170 字节 / SHA-256 `75c73a04b2dfd9e7d50373bd94196112b32885ad9542c9881669aafbf9c0ec82`。
+- 遵循桌面不抢焦点规范，本次发布未强行杀掉并前台拉起本机正在运行的 `/Applications/SENSE.app`（已装 `2f8ebe7` 同代码构建，可通过应用内自动更新或在负责人确认后手动替换并重启至 `0.1.13` 签名包）。
+- 没验证：真实远端 `api.moonshot.cn` / `api.moonshot.ai` 付费 API Key 实测、真机从 `0.1.12` 自动更新到 `0.1.13` 的过程、物理人工点击 macOS 原生 `NSAlert` 弹窗与钥匙串对话。
+
 ### 修复 · 2026-12-29 — Kimi 复审 7 项整改（4 P1 + 3 P2）：旧版升级显式绑定、回退冲突防护、禁止认证重定向、草稿换号隔离与存储原子性
 
 **起因**：对照独立复审报告（`SENSE-Follow-Up-Review-ef4390d7/Review.html`）逐条实测并确认全部 7 项剩余问题（4 项 P1 发布阻断 + 3 项 P2 修正），全部收口。
