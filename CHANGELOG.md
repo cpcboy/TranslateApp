@@ -4,6 +4,48 @@
 
 ## [Unreleased]
 
+### 修复 · 2026-12-29 — Kimi 复审 7 项整改（4 P1 + 3 P2）：旧版升级显式绑定、回退冲突防护、禁止认证重定向、草稿换号隔离与存储原子性
+
+**起因**：对照独立复审报告（`SENSE-Follow-Up-Review-ef4390d7/Review.html`）逐条实测并确认全部 7 项剩余问题（4 项 P1 发布阻断 + 3 项 P2 修正），全部收口。
+
+**改了什么**
+- **P1 #1 旧版升级绝不向未确认地址转发旧 Key，损坏配置记录 fail-closed 不回退公网默认地址**（`sense/src-tauri/src/secrets.rs`、`providers/mod.rs`、`commands/settings.rs`、`src/lib/ipc.ts`、`src/features/settings/{form.ts,SettingsView.tsx}`）：
+  - `secrets::resolve_bound_key` 彻底移除「无 `key_base_url` 时用已保存 `base_url` 猜测绑定地址」的推断：升级自 `v0.1.12`/`6105307` 且只有 `key_mask` 没有 `key_base_url` 的记录一律返 `BoundKeyError::UnconfirmedLegacy`（设置页标 `key_status = "legacy_unconfirmed"`，零自动拉模型请求），需用户核对 Base URL 后点击新增的「确认绑定至当前地址」（`confirm_legacy_api_key`）显式迁移并清理旧 `provider:<id>`，或直接「更换 Key」。
+  - `providers::validate_provider_record` 与 `active_id_from_doc` 对 `settings.json` 做严格字段类型校验：遇到非对象 `providers`、`providers[id] = null`、字段类型错误（如 `"model": 2026`）或非法 `active_provider`（如 `123` / `null`）一律 fail-closed 报错并标记 `key_status = "damaged"`，绝不静默丢弃自定义网关覆盖而把凭证发往公网默认地址。
+- **P1 #2 256-bit 凭证绑定指纹彻底拦截回退删改后复活/误用旧 Key，并补齐双备份回滚与重升说明**（`secrets.rs`、`commands/settings.rs`、`SettingsView.tsx`）：
+  - 保存/确认 Key 时同步写入完整 256-bit SHA-256 指纹 `key_fingerprint`（绝不依赖 4 位掩码后缀判身份）；`resolve_bound_key` 在 `key_mask` 缺失时零钥匙串读取直接返回 `Missing`（杜绝回退旧版删 Key 后再升级复活残留端点条目），在存在旧 `provider:<id>` 冲突条目或 `key_fingerprint` 不一致时直接报 `BoundKeyError::AccountConflict`（设置页标 `conflict`，零自动请求，提示重新输入或删除旧 Key）。
+- **P1 #3 全部认证 HTTP 客户端禁用自动重定向，杜绝同源 302/307 转发 `Authorization: Bearer`**（`lib.rs`、`providers/openai_compat.rs`、`commands/speech.rs`）：
+  - `lib.rs` 中全部 4 个 `reqwest::Client`（`LOOPBACK_CLIENT`、`FRESH_LOOPBACK_CLIENT`、`FRESH_HTTP_CLIENT`、`HTTP_CLIENT`）统一设置 `.redirect(reqwest::redirect::Policy::none())`；`/models`、`/chat/completions` 与朗读对 `300..=399` 响应明确报错提示「禁止携带 API Key 自动跳转」，并补齐环回 302/307 到同源兄弟路径 `/team-b/` 零命中的集成测试。
+- **P1 #4 更换临时 Key 或正式账号严格隔离旧账号私有模型，且不阻断同账号自定义模型**（`SettingsView.tsx`、`ModelPicker.tsx`）：
+  - `ModelPicker` 新增 `onPick` 区分下拉点选与手填；`SettingsView` 引入四态 `ModelSelectionOrigin`（`saved` / `manual` / `carried` / `picker`）、`DraftKeyRef.prevOrigin` 与会话级 `unconfirmedSavedRef`（所有写/确认/提交/清 Key 路径均入集，仅在已绑定配置真正落盘/激活成功后移出）。
+  - 更换临时 Key（换临时/换正式，含新目录离线失败）或从已保存账号下拉点选后切入草稿/换号，立即恢复基线模型并标记 `carried`；经区域往返、开关草稿、切页往返、Base URL 尾斜杠、恢复未缓存地址或 `commitDraftApiKey` 后 `saveProvider` 失败均不会洗白 `carried`，同账号已保存或手填的自定义模型仍正常放行。
+- **P2 #5 跨未绑定区域放弃临时 Key 时同步恢复原可用地址与原模型，不破环当前配置也不报假成功**（`SettingsView.tsx`）：
+  - 正在使用的服务商切至未绑定区域（如 `.ai`）测临时 Key（含期间在 `.ai` 手填自定义模型）后点「保存配置」→「放弃临时 Key，恢复原地址与模型」，同步恢复原已保存 `base_url` 与 `selected.model`、不再把未绑定 `.ai` 落盘为「配置已保存」；直接切回 `.cn` 时若草稿前模型与原模型不同亦标 `carried` 防静默覆盖。
+- **P2 #6 `/models` 文本错误状态码与歧义状态拦截**（`providers/openai_compat.rs`、`commands/settings.rs`）：
+  - `classify_status_field` 拒绝 HTTP 200 JSON 内的数字字符串非成功状态（如 `"status": "403"`）与错误词/子串（如 `"status": "unauthorized"`、`"permission_denied"`、`"rate_limited"`），将未识别的歧义状态字符串（如 `"status": "degraded_readonly"`）标记为 `status_ambiguous = true` → `test_connection` 返回 `ok: true, model_verified: false`（琥珀色未校验提示，绝不亮绿「连接正常」）。
+- **P2 #7 存储失败与空/畸形 provider 节点保持设置与钥匙串严格一致**（`commands/settings.rs`）：
+  - `clear_api_key_with_ops` 先严格校验节点形状并先写盘 `settings.json`（若 `settings.json.tmp` 被阻断或只读，零钥匙串删除、原 Key 完好可用），再快照并删除钥匙串条目，任一删除失败立即恢复已删钥匙串与原 `settings.json`。
+  - `save_bound_key_with_ops` 先严格校验 `providers[id]`（拒收 `{"providers":{"kimi":null}}`、零钥匙串写入），写盘后回读核验并在 `delete_legacy` 失败时完整回滚 `settings.json` 与新写入钥匙串。
+
+**影响面**：强化旧版升级、版本回退、同源重定向、账号切换模型隔离、HTTP 200 状态校验与磁盘/钥匙串事务一致性；新增 `confirm_legacy_api_key` Tauri 命令；不改 `SENSE-v1.0/spec/` 契约、不改 SQLite 表结构、零新增外部依赖。
+
+**Review 与验证**：四轮独立跨模型对抗复核（`code-reviewer`，Gemini 4 Neon / Extra High）与四轮独立隔离质检（`verifier`）：第一轮放行全部 Rust 安全修复并定位 2 处 `SettingsView` 状态机 P1（已保存账号下拉点选泄漏入草稿、`saved` 与 `carried` 复用误拦同账号自定义模型）；第二、三轮逐一封堵 6 条 `carried` 洗白与跨区手填回写路径（`B1.1–B1.4`、`B2.1–B2.2`、未缓存目录放弃恢复与 `commitDraftAndRefresh` 漏入 `unconfirmedSavedRef`）；第四轮 `code-reviewer` **PASS / NO_BLOCKERS**、`verifier` **PASS**（`npm run typecheck` 0 错误、`npm test` 52 文件 / 1200 用例全绿、`npm run build` 通过、`cargo check --lib --offline --locked` 0 警告、`cargo test --lib --offline --locked` 549 用例全绿，且全部 7 项复审对抗探针与适配版 `ReviewProbes.test.tsx` 全绿）。
+
+**回滚与重升说明（覆盖全部备份，含 P1 #2 更正）**：
+- **退回 `v0.1.12`（`~/cpcsoft/SENSE-app-backups/SENSE-0.1.12-before-kimi-models.app`，提交 `85451c2`）**：
+  1. 若当前 `active_provider` 为 `kimi`，**先在设置页切回 `v0.1.12` 支持的服务商**（DeepSeek / 通义千问 / OpenRouter / Ollama），或在还原后打开旧版设置页切回（无需删除 `settings.json`，快捷键与偏好保留）；
+  2. 凡在新版中保存、更换或确认绑定过 Key 的服务商，其钥匙串条目已迁至地址绑定的 `provider:<id>@<hash>` 并清除了旧 `provider:<id>`，退回后需在旧版设置页重新输入一次该服务商 API Key；
+  3. 还原旧包重启后，执行一次全新查词确认正常。
+- **退回评审整改前本地包（`~/cpcsoft/SENSE-app-backups/SENSE-0.1.12-before-review-fixes.app`，提交 `6105307`）**：
+  1. 该包虽已内置 `kimi`，但仍按旧账号名 `provider:<id>` 读取钥匙串。凡在本版（或 `8081d9b`）保存、更换或确认绑定过 Key 的服务商，**即使旧包设置页仍显示 `key_mask` 掩码，也必须重新输入并保存一次 API Key**，否则查词会因找不到 `provider:<id>` 报错；
+  2. 还原旧包重启后，执行一次全新查词确认正常。
+- **退回复审前本地包（`~/cpcsoft/SENSE-app-backups/SENSE-0.1.12-before-followup-fixes.app`，提交 `8bbe981`）**：
+  1. 与本版共用 `provider:<id>@<hash>` 钥匙串布局，可直接退回重启验证。
+- **若在回退旧版（`v0.1.12` 或 `6105307`）期间更换或删除过 Key，之后再次升级回本版**：
+  - 删除过 Key：本版检测到 `key_mask` 缺失会直接按未设置处理（绝不复活残留旧 Key），重新点击「输入并保存 Key」即可；
+  - 更换过 Key：本版检测到旧 `provider:<id>` 冲突条目或 256-bit `key_fingerprint` 不匹配会立即拦截并提示「钥匙串与配置冲突」，在设置页点击「更换 Key」或先点「删除旧 Key」再重设即可安全恢复。
+- **代码回滚**：`git revert 2f8ebe7`（无 SQLite 数据迁移）。
+
 ### 修复 · 2026-12-29 — Kimi 交付评审 8 项整改：目标地址绑定密钥、原生安全弹窗、错误脱敏、并发竞态与 Kimi K3 兼容
 
 **起因**：对照独立交付评审报告（`SENSE-Delivery-Review-ef4390d7/Review.html`）逐条核实并确认了全部 8 项问题（4 项 P1 + 4 项 P2），一次性彻底收口。
