@@ -145,26 +145,27 @@ pub async fn lookup(
         }
     }
 
-    let api_key = if provider.requires_key {
-        match secrets::get_key(&provider.id) {
-            Ok(Some(key)) => Some(key),
-            Ok(None) => {
-                return Err(LookupError::new(
-                    "no_key",
-                    "还没接入模型。去设置填一个 API Key，30 秒搞定。",
-                ))
-            }
-            Err(err) => return Err(LookupError::new("keychain", err)),
+    let api_key = match secrets::key_for_app(&app, &provider) {
+        Ok(key) => key,
+        Err(secrets::BoundKeyError::Missing) => {
+            return Err(LookupError::new(
+                "no_key",
+                secrets::BoundKeyError::Missing.message(),
+            ))
         }
-    } else {
-        None
+        Err(err @ secrets::BoundKeyError::DestinationMismatch { .. }) => {
+            return Err(LookupError::new("no_key", err.message()))
+        }
+        Err(secrets::BoundKeyError::Keychain(err)) => {
+            return Err(LookupError::new("keychain", err))
+        }
     };
 
     // 中文输入：提示词要求先译成英文、再解析那个英文词（词条里的 word 是英文）
     let (system, user) = lookup_messages(&word, &lang, req.context.as_deref());
-    let temperature = req.temperature.unwrap_or(0.3);
-    // 关掉思考：DeepSeek V4 默认开着 thinking（effort=high），
-    // 一次查词光思维链就要几秒，卡片等于转圈。
+    let temperature = provider_registry::supports_custom_temperature(&provider.id, &provider.model)
+        .then_some(req.temperature.unwrap_or(0.3));
+    // 关掉/压低思考：DeepSeek V4 默认开着 thinking（effort=high），Kimi K3 默认 effort=max
     let reasoning = provider_registry::reasoning_fields_for(&provider.id, &provider.model);
     let body = openai_compat::build_body(
         &provider.model,

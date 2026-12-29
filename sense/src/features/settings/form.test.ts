@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import {
   filterModels,
+  isKeyBoundToUrl,
   isUnsavedForm,
   KIMI_ENDPOINTS,
   modelCacheKey,
@@ -22,13 +23,37 @@ describe("测试连接：表单和已保存的配置有没有区别", () => {
   });
 });
 
-describe("模型列表辅助函数", () => {
-  it("normalizeBaseUrl 去掉首尾空白与末尾斜杠，modelCacheKey 区分服务商和接入点", () => {
-    expect(normalizeBaseUrl(" https://api.moonshot.cn/v1/// ")).toBe("https://api.moonshot.cn/v1");
-    expect(modelCacheKey("kimi", "https://api.moonshot.cn/v1/")).toBe("kimi\nhttps://api.moonshot.cn/v1");
-    expect(modelCacheKey("kimi", "https://api.moonshot.cn/v1")).not.toBe(
-      modelCacheKey("kimi", "https://api.moonshot.ai/v1"),
+describe("模型列表与地址绑定辅助函数", () => {
+  it("normalizeBaseUrl 规整大小写主机、默认端口、片段与末尾斜杠，modelCacheKey 区分服务商、接入点与账号版本", () => {
+    expect(normalizeBaseUrl(" HTTPS://API.Moonshot.CN:443/v1///#frag ")).toBe("https://api.moonshot.cn/v1");
+    expect(modelCacheKey("kimi", "https://api.moonshot.cn/v1/", 2)).toBe("kimi\nhttps://api.moonshot.cn/v1\n2");
+    expect(modelCacheKey("kimi", "https://api.moonshot.cn/v1", 0)).not.toBe(
+      modelCacheKey("kimi", "https://api.moonshot.cn/v1", 1),
     );
+    expect(modelCacheKey("kimi", "https://api.moonshot.cn/v1", 0)).not.toBe(
+      modelCacheKey("kimi", "https://api.moonshot.ai/v1", 0),
+    );
+  });
+
+  it("isKeyBoundToUrl 严格区分不同区域与网关路径", () => {
+    const provider = {
+      key_masked: "sk-****1111",
+      key_base_url: "https://api.moonshot.cn/v1",
+      base_url: "https://api.moonshot.cn/v1",
+    };
+    expect(isKeyBoundToUrl(provider, "https://api.moonshot.cn/v1/")).toBe(true);
+    expect(isKeyBoundToUrl(provider, "https://api.moonshot.ai/v1")).toBe(false);
+    expect(
+      isKeyBoundToUrl(
+        {
+          key_masked: "sk-****1111",
+          key_base_url: "https://gw.example/team-a/v1",
+          base_url: "https://gw.example/team-a/v1",
+        },
+        "https://gw.example/team-b/v1",
+      ),
+    ).toBe(false);
+    expect(isKeyBoundToUrl({ key_masked: null, key_base_url: null, base_url: "https://api.moonshot.cn/v1" }, "https://api.moonshot.cn/v1")).toBe(false);
   });
 
   it("KIMI_ENDPOINTS 包含中国站与国际站两个官方接入点", () => {

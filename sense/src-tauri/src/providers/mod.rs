@@ -136,6 +136,31 @@ pub fn reasoning_fields(id: &str) -> Option<serde_json::Value> {
     reasoning_fields_for(id, "")
 }
 
+/// 这个服务商 + 模型是否支持在首次请求里传自定义 `temperature`。
+///
+/// Kimi 官方文档明确要求 `kimi-k3` / `kimi-k3.1-pro` / `kimi-k3.2-flash`（以及 `kimi-k2.5` / `kimi-k2.6` / `kimi-k2-thinking`）
+/// 采样参数由服务端固定，调用方应省略 `temperature`——首请求直接省略，免吃一次 400 往返，也不依赖报错措辞。
+pub fn supports_custom_temperature(id: &str, model: &str) -> bool {
+    if id != "kimi" {
+        return true;
+    }
+    let m = model.trim().to_ascii_lowercase();
+    !(m.starts_with("kimi-k3")
+        || m.starts_with("kimi-k2.5")
+        || m.starts_with("kimi-k2.6")
+        || m.starts_with("kimi-k2-thinking"))
+}
+
+/// 截断续译（多轮 assistant 历史）时，是否需要把上一轮服务端吐出的 `reasoning_content` 原样带回。
+/// Kimi K3 系列采用 Preserved Thinking，官方文档要求续轮保留 assistant 消息里的 `reasoning_content`。
+pub fn preserves_reasoning_on_continuation(id: &str, model: &str) -> bool {
+    if id != "kimi" {
+        return false;
+    }
+    let m = model.trim().to_ascii_lowercase();
+    m.starts_with("kimi-k3") || m.starts_with("kimi-k2-thinking")
+}
+
 /// 当前选中的 provider：settings.active_provider 优先，缺省 deepseek。
 pub fn active_id(app: &tauri::AppHandle) -> String {
     settings::get_string(app, "active_provider").unwrap_or_else(|| "deepseek".to_string())
@@ -193,6 +218,22 @@ mod tests {
             assert!(!item.base_url.is_empty(), "{} 缺 base_url", item.id);
             assert!(!item.model.is_empty(), "{} 缺 model", item.id);
         }
+    }
+
+    #[test]
+    fn kimi_fixed_temperature_and_preserved_reasoning_rules() {
+        assert!(!supports_custom_temperature("kimi", "kimi-k3.2-flash"));
+        assert!(!supports_custom_temperature("kimi", "kimi-k3.1-pro"));
+        assert!(!supports_custom_temperature("kimi", "kimi-k3"));
+        assert!(!supports_custom_temperature("kimi", "kimi-k2.5"));
+        assert!(!supports_custom_temperature("kimi", "kimi-k2-thinking"));
+        assert!(supports_custom_temperature("kimi", "moonshot-v1-8k"));
+        assert!(supports_custom_temperature("deepseek", "deepseek-chat"));
+
+        assert!(preserves_reasoning_on_continuation("kimi", "kimi-k3.2-flash"));
+        assert!(preserves_reasoning_on_continuation("kimi", "kimi-k3.1-pro"));
+        assert!(!preserves_reasoning_on_continuation("kimi", "moonshot-v1-8k"));
+        assert!(!preserves_reasoning_on_continuation("deepseek", "deepseek-chat"));
     }
 
     #[test]

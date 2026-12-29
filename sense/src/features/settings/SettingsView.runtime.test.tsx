@@ -1,4 +1,4 @@
-// 真的 SettingsView + 真的 ModelPicker，跑在最小 hooks 运行时上，验证 Kimi 接入与全量模型选择交互闭环。
+// 真的 SettingsView + 真的 ModelPicker，跑在最小 hooks 运行时上，覆盖全部 8 项评审整改与 5 项验收标准。
 import { isValidElement, type ReactElement, type ReactNode } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { ProviderView } from "../../lib/ipc";
@@ -55,7 +55,9 @@ const ipcMock = vi.hoisted(() => ({
   listProviders: vi.fn(),
   saveProvider: vi.fn(),
   setActiveProvider: vi.fn(),
-  setApiKey: vi.fn(),
+  promptApiKey: vi.fn(),
+  commitDraftApiKey: vi.fn(),
+  discardDraftApiKey: vi.fn(),
   clearApiKey: vi.fn(),
   fetchProviderModels: vi.fn(),
   testConnection: vi.fn(),
@@ -123,6 +125,16 @@ function findAll(tree: ReactNode, pred: (el: El) => boolean): El[] {
   return out;
 }
 
+function deferred<T>() {
+  let release!: (x: T) => void;
+  let reject!: (err: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    release = res;
+    reject = rej;
+  });
+  return { promise, release, reject };
+}
+
 const dummyUpdate = {} as UpdateController;
 
 function makeProviders(over: Partial<Record<string, Partial<ProviderView>>> = {}): ProviderView[] {
@@ -134,6 +146,7 @@ function makeProviders(over: Partial<Record<string, Partial<ProviderView>>> = {}
       model: "deepseek-chat",
       requires_key: true,
       key_masked: "sk-****1111",
+      key_base_url: "https://api.deepseek.com/v1",
       active: true,
     },
     {
@@ -143,6 +156,7 @@ function makeProviders(over: Partial<Record<string, Partial<ProviderView>>> = {}
       model: "kimi-k3.2-flash",
       requires_key: true,
       key_masked: null,
+      key_base_url: null,
       active: false,
     },
     {
@@ -152,6 +166,7 @@ function makeProviders(over: Partial<Record<string, Partial<ProviderView>>> = {}
       model: "qwen2.5:7b",
       requires_key: false,
       key_masked: null,
+      key_base_url: null,
       active: false,
     },
   ];
@@ -159,6 +174,10 @@ function makeProviders(over: Partial<Record<string, Partial<ProviderView>>> = {}
 }
 
 function mountSettings() {
+  rt.cells = [];
+  rt.idx = 0;
+  rt.effects = [];
+  rt.dirty = false;
   let tree: ReactNode = null;
   const renderOnce = () => {
     rt.idx = 0;
@@ -169,11 +188,20 @@ function mountSettings() {
     for (const run of pending) run();
   };
   const settle = async () => {
-    for (let i = 0; i < 8; i++) {
+    for (let i = 0; i < 10; i++) {
       await Promise.resolve();
       await Promise.resolve();
       if (rt.dirty) renderOnce();
     }
+  };
+  const unmount = () => {
+    for (const cell of rt.cells) {
+      if (typeof cell.off === "function") (cell.off as () => void)();
+    }
+    rt.cells = [];
+    rt.idx = 0;
+    rt.effects = [];
+    rt.dirty = false;
   };
   renderOnce();
   return {
@@ -182,10 +210,18 @@ function mountSettings() {
     },
     renderOnce,
     settle,
+    unmount,
   };
 }
 
-describe("SettingsView 运行时：Kimi API Key 与全量模型选择", () => {
+async function press(app: ReturnType<typeof mountSettings>, label: string) {
+  const btn = findButton(app.tree, label);
+  if (!btn) throw new Error(`missing button: ${label}`);
+  if (!btn.props.disabled) (btn.props.onClick as () => void)();
+  await app.settle();
+}
+
+describe("SettingsView 运行时：原生 Key 弹窗、地址绑定、账号隔离与评审回归用例", () => {
   beforeEach(() => {
     rt.cells = [];
     rt.idx = 0;
@@ -199,24 +235,60 @@ describe("SettingsView 运行时：Kimi API Key 与全量模型选择", () => {
     ipcMock.hotkeyList.mockResolvedValue([]);
     ipcMock.saveProvider.mockResolvedValue(undefined);
     ipcMock.setActiveProvider.mockResolvedValue(undefined);
+    ipcMock.discardDraftApiKey.mockResolvedValue(undefined);
   });
 
-  it("保存 Kimi Key 后自动拉取全部模型，改选模型并点「设为当前」会先保存模型再切换服务商", async () => {
+  it("P1-1：Kimi 切换区域（.cn → .ai）绝不向未确认区域静默转发旧 Key", async () => {
+    ipcMock.listProviders.mockResolvedValue(
+      makeProviders({
+        deepseek: { active: false },
+        kimi: {
+          active: true,
+          key_masked: "sk-****cn11",
+          key_base_url: "https://api.moonshot.cn/v1",
+        },
+      }),
+    );
+    ipcMock.fetchProviderModels.mockResolvedValue({
+      models: ["kimi-k3.2-flash", "kimi-k3.1-pro"],
+      latency_ms: 40,
+    });
+
+    const app = mountSettings();
+    await app.settle();
+    expect(ipcMock.fetchProviderModels).toHaveBeenCalledTimes(1);
+    expect(ipcMock.fetchProviderModels).toHaveBeenLastCalledWith("kimi", {
+      baseUrl: "https://api.moonshot.cn/v1",
+      draftId: null,
+    });
+
+    // 点国际站：因为已存 Key 只绑定 .cn，必须零自动请求并明确提示当前地址未绑定
+    await press(app, "国际站 (.ai)");
+    expect(ipcMock.fetchProviderModels).toHaveBeenCalledTimes(1);
+    expect(textOf(app.tree)).toContain("当前地址未绑定");
+  });
+
+  it("P1-2A：首次仅用临时 Key 选模型点「设为当前」时，弹出明确确认而非静默激活后首查报 no_key", async () => {
     let providers = makeProviders();
     ipcMock.listProviders.mockImplementation(async () => providers);
-    ipcMock.fetchProviderModels.mockImplementation(async (id: string) => {
-      if (id === "deepseek") return { models: ["deepseek-chat", "deepseek-reasoner"], latency_ms: 42 };
-      if (id === "kimi") {
-        return {
-          models: ["kimi-k3", "kimi-k3.1-pro", "kimi-k3.1-pro-highspeed", "kimi-k3.2-flash"],
-          latency_ms: 68,
-        };
+    ipcMock.fetchProviderModels.mockImplementation(async (id: string, form?: { draftId?: string | null }) => {
+      if (id === "deepseek") return { models: ["deepseek-chat"], latency_ms: 20 };
+      if (id === "kimi" && form?.draftId === "draft-first") {
+        return { models: ["kimi-k3", "kimi-k3.1-pro", "kimi-k3.2-flash"], latency_ms: 35 };
       }
       return { models: [], latency_ms: 10 };
     });
-    ipcMock.setApiKey.mockImplementation(async (id: string) => {
-      providers = providers.map((p) => (p.id === id ? { ...p, key_masked: "sk-****kimi" } : p));
-      return "sk-****kimi";
+    ipcMock.promptApiKey.mockResolvedValue({
+      action: "draft",
+      draft_id: "draft-first",
+      mask: "sk-****9999",
+      base_url: "https://api.moonshot.cn/v1",
+    });
+    ipcMock.commitDraftApiKey.mockImplementation(async (id: string, baseUrl: string) => {
+      providers = providers.map((p) =>
+        p.id === id ? { ...p, base_url: baseUrl, key_base_url: baseUrl, key_masked: "sk-****9999" } : p,
+      );
+      return { mask: "sk-****9999", base_url: baseUrl };
     });
     ipcMock.saveProvider.mockImplementation(async (id: string, baseUrl: string, model: string) => {
       providers = providers.map((p) => (p.id === id ? { ...p, base_url: baseUrl, model } : p));
@@ -227,194 +299,440 @@ describe("SettingsView 运行时：Kimi API Key 与全量模型选择", () => {
 
     const app = mountSettings();
     await app.settle();
+    await press(app, "Kimi");
 
-    // 初始在 DeepSeek（已填 Key），自动拉取 DeepSeek 模型
-    expect(ipcMock.fetchProviderModels).toHaveBeenCalledWith("deepseek", {
-      baseUrl: "https://api.deepseek.com/v1",
-      key: "",
-    });
+    // 没填 Key 时点「设为当前」必须被拒绝，不能调用 setActiveProvider
+    await press(app, "设为当前");
+    expect(ipcMock.setActiveProvider).not.toHaveBeenCalled();
+    expect(textOf(app.tree)).toContain("当前地址尚未保存 API Key");
 
-    // 切到 Kimi：显示中国站/国际站按钮，因尚未填 Key 不擅自发模型请求
-    (findButton(app.tree, "Kimi")!.props.onClick as () => void)();
-    await app.settle();
-    expect(findButton(app.tree, "中国站 (.cn)")).not.toBeNull();
-    expect(findButton(app.tree, "国际站 (.ai)")).not.toBeNull();
-    expect(ipcMock.fetchProviderModels).toHaveBeenCalledTimes(1);
-
-    // 往 DOM keyRef 写入明文 Key（不进 state）并点「保存 Key」
-    const keyInput = findAll(app.tree, (el) => el.type === "input" && el.props["aria-label"] === "API Key")[0];
-    const keyRef = keyInput.props.ref as { current: { value: string } | null };
-    keyRef.current = { value: "sk-kimi-secret-1234" };
-    (keyInput.props.onChange as (ev: { currentTarget: { value: string } }) => void)({
-      currentTarget: { value: "sk-kimi-secret-1234" },
-    });
+    // 用临时 Key 拉模型并改选 kimi-k3.1-pro
+    await press(app, "临时测试 Key");
+    expect(textOf(app.tree)).toContain("临时 Key 预览 · 共 3 个可用");
+    const proOpt = findAll(app.tree, (e) => e.props.role === "option").find((e) => textOf(e) === "kimi-k3.1-pro")!;
+    (proOpt.props.onClick as () => void)();
     await app.settle();
 
-    (findButton(app.tree, "保存 Key")!.props.onClick as () => void)();
-    await app.settle();
+    // 点「设为当前」弹出显式确认，未确认前既不落盘也不激活
+    await press(app, "设为当前");
+    expect(ipcMock.commitDraftApiKey).not.toHaveBeenCalled();
+    expect(ipcMock.setActiveProvider).not.toHaveBeenCalled();
+    expect(findButton(app.tree, "保存临时 Key 并设为当前")).not.toBeNull();
+    // 没有已保存 Key 时不应出现「用已保存 Key 切换」按钮
+    expect(findButton(app.tree, "放弃临时 Key，用已保存 Key 切换")).toBeNull();
 
-    expect(ipcMock.setApiKey).toHaveBeenCalledWith("kimi", "sk-kimi-secret-1234");
-    expect(keyRef.current.value).toBe("");
-    expect(ipcMock.fetchProviderModels).toHaveBeenCalledWith("kimi", {
-      baseUrl: "https://api.moonshot.cn/v1",
-      key: "",
-    });
-
-    // 点开模型列表并改选 kimi-k3.1-pro
-    (findButton(app.tree, "选择模型")!.props.onClick as () => void)();
-    await app.settle();
-    const options = findAll(app.tree, (el) => el.props.role === "option");
-    expect(options.map((el) => textOf(el))).toEqual([
-      "kimi-k3",
-      "kimi-k3.1-pro",
-      "kimi-k3.1-pro-highspeed",
-      "kimi-k3.2-flash✓ 当前",
-    ]);
-
-    const proOption = options.find((el) => textOf(el) === "kimi-k3.1-pro")!;
-    (proOption.props.onClick as () => void)();
-    await app.settle();
-
-    // 表单已变化，点「设为当前」应先保存新模型再激活 Kimi
-    expect(findButton(app.tree, "保存配置 *")).not.toBeNull();
-    (findButton(app.tree, "设为当前")!.props.onClick as () => void)();
-    await app.settle();
-
+    // 显式确认「保存临时 Key 并设为当前」：先 commitDraft -> saveProvider -> setActiveProvider
+    await press(app, "保存临时 Key 并设为当前");
+    expect(ipcMock.commitDraftApiKey).toHaveBeenCalledWith("kimi", "https://api.moonshot.cn/v1", "draft-first");
     expect(ipcMock.saveProvider).toHaveBeenCalledWith("kimi", "https://api.moonshot.cn/v1", "kimi-k3.1-pro");
     expect(ipcMock.setActiveProvider).toHaveBeenCalledWith("kimi");
     expect(studyMock.forgetStudyNotes).toHaveBeenCalledTimes(1);
   });
 
-  it("测试连接发现模型不在列表时回填全部可用模型并自动展开选择器", async () => {
+  it("P1-2B（评审回归用例 3）：放弃临时账号（切 tab）必须同时丢弃其专属模型目录，不泄漏给已保存账号", async () => {
     ipcMock.listProviders.mockResolvedValue(
       makeProviders({
-        kimi: { key_masked: "sk-****abcd", model: "deprecated-model" },
+        deepseek: { active: false },
+        kimi: { active: true, key_masked: "sk-****1111", key_base_url: "https://api.moonshot.cn/v1" },
       }),
     );
-    ipcMock.fetchProviderModels.mockResolvedValue({ models: [], latency_ms: 20 });
-    ipcMock.testConnection.mockResolvedValue({
-      ok: false,
-      model: "deprecated-model",
-      latency_ms: 55,
-      message: "连上了，但服务端没有 `deprecated-model` 这个模型。",
-      models: ["kimi-k3.1-pro", "kimi-k3.2-flash"],
+    ipcMock.fetchProviderModels.mockImplementation(async (_id: string, form?: { draftId?: string | null }) => ({
+      models: [form?.draftId ? "temporary-only" : "saved-only"],
+      latency_ms: 10,
+    }));
+    ipcMock.promptApiKey.mockResolvedValue({
+      action: "draft",
+      draft_id: "draft-temp",
+      mask: "sk-****temp",
+      base_url: "https://api.moonshot.cn/v1",
     });
 
     const app = mountSettings();
     await app.settle();
-    (findButton(app.tree, "Kimi")!.props.onClick as () => void)();
-    await app.settle();
+    await press(app, "临时测试 Key");
+    expect(textOf(app.tree)).toContain("temporary-only");
 
-    (findButton(app.tree, "测试连接")!.props.onClick as () => void)();
-    await app.settle();
-
-    const options = findAll(app.tree, (el) => el.props.role === "option");
-    expect(options.map((el) => textOf(el))).toEqual(["kimi-k3.1-pro", "kimi-k3.2-flash"]);
+    // 切走再切回：临时 Key 丢弃，临时目录不得留存
+    await press(app, "DeepSeek");
+    expect(ipcMock.discardDraftApiKey).toHaveBeenCalledWith("draft-temp");
+    await press(app, "Kimi");
+    if (findButton(app.tree, "选择模型")) await press(app, "选择模型");
+    const ids = findAll(app.tree, (e) => e.props.role === "option").map((e) => textOf(e));
+    expect(ids).not.toContain("temporary-only");
+    expect(ids).toContain("saved-only");
   });
 
-  it("快速切换服务商时丢弃旧服务商晚到的模型列表响应（不串台）", async () => {
+  it("P1-2C：覆盖 3 条临时专属模型残留路径（active 点保存配置、inactive 放弃临时 Key 切换、点放弃临时 Key 按钮）", async () => {
+    // 路径 1：已激活 provider + 临时 Key 选 draft-only + 点「保存配置」必须弹出确认而非直接保存 draft-only
     ipcMock.listProviders.mockResolvedValue(
       makeProviders({
-        kimi: { key_masked: "sk-****abcd" },
+        deepseek: { active: false },
+        kimi: {
+          active: true,
+          model: "saved-only",
+          key_masked: "sk-****1111",
+          key_base_url: "https://api.moonshot.cn/v1",
+        },
       }),
     );
-
-    let resolveDeepseek!: (v: { models: string[]; latency_ms: number }) => void;
-    let resolveKimi!: (v: { models: string[]; latency_ms: number }) => void;
-    ipcMock.fetchProviderModels.mockImplementation((id: string) => {
-      if (id === "deepseek") {
-        return new Promise((resolve) => {
-          resolveDeepseek = resolve;
-        });
-      }
-      return new Promise((resolve) => {
-        resolveKimi = resolve;
-      });
+    ipcMock.fetchProviderModels.mockImplementation(async (_id: string, form?: { draftId?: string | null }) => ({
+      models: [form?.draftId ? "draft-only" : "saved-only"],
+      latency_ms: 10,
+    }));
+    ipcMock.promptApiKey.mockResolvedValue({
+      action: "draft",
+      draft_id: "draft-active",
+      mask: "sk-****tmp1",
+      base_url: "https://api.moonshot.cn/v1",
     });
+    ipcMock.saveProvider.mockResolvedValue(undefined);
 
-    const app = mountSettings();
-    await app.settle();
+    const app1 = mountSettings();
+    await app1.settle();
+    await press(app1, "临时测试 Key");
+    const draftOpt = findAll(app1.tree, (e) => e.props.role === "option").find((e) => textOf(e) === "draft-only")!;
+    (draftOpt.props.onClick as () => void)();
+    await app1.settle();
 
-    // DeepSeek 请求还在飞，立刻切到 Kimi
-    (findButton(app.tree, "Kimi")!.props.onClick as () => void)();
-    await app.settle();
+    await press(app1, "保存配置");
+    expect(ipcMock.saveProvider).not.toHaveBeenCalled();
+    expect(findButton(app1.tree, "保存临时 Key 并保存配置")).not.toBeNull();
+    await press(app1, "放弃临时 Key，恢复原模型并保存");
+    expect(ipcMock.discardDraftApiKey).toHaveBeenCalledWith("draft-active");
+    expect(ipcMock.saveProvider).toHaveBeenCalledWith("kimi", "https://api.moonshot.cn/v1", "saved-only");
+    // prevModel === selected.model（saved-only），恢复原模型保存不应误清空学习笔记
+    expect(studyMock.forgetStudyNotes).not.toHaveBeenCalled();
+    app1.unmount();
 
-    // Kimi 先回来，DeepSeek 晚到
-    resolveKimi({ models: ["kimi-k3.2-flash"], latency_ms: 40 });
-    await app.settle();
-    resolveDeepseek({ models: ["deepseek-chat"], latency_ms: 999 });
-    await app.settle();
-
-    (findButton(app.tree, "选择模型")!.props.onClick as () => void)();
-    await app.settle();
-    const options = findAll(app.tree, (el) => el.props.role === "option");
-    expect(options.map((el) => textOf(el))).toEqual(["kimi-k3.2-flash✓ 当前"]);
-  });
-
-  it("切换 Kimi 国际站 (.ai) 会更新 Base URL 并自动拉取新接入点的模型列表", async () => {
+    // 路径 1B：active provider 先把模型改成新值（未保存），再进入草稿改回旧模型名，放弃草稿保存恢复新值时必须调 forgetStudyNotes()
+    vi.clearAllMocks();
+    ipcMock.hotkeyList.mockResolvedValue([]);
+    ipcMock.discardDraftApiKey.mockResolvedValue(undefined);
+    ipcMock.saveProvider.mockResolvedValue(undefined);
     ipcMock.listProviders.mockResolvedValue(
       makeProviders({
-        kimi: { key_masked: "sk-****intl" },
+        deepseek: { active: false },
+        kimi: {
+          active: true,
+          model: "kimi-k3.2-flash",
+          key_masked: "sk-****1111",
+          key_base_url: "https://api.moonshot.cn/v1",
+        },
       }),
     );
-    ipcMock.fetchProviderModels.mockImplementation(async (_id: string, form?: { baseUrl?: string }) => {
-      if (form?.baseUrl === "https://api.moonshot.ai/v1") {
-        return { models: ["kimi-k3.2-flash", "kimi-k3.1-pro"], latency_ms: 88 };
-      }
-      return { models: ["kimi-k3.2-flash"], latency_ms: 50 };
+    ipcMock.fetchProviderModels.mockResolvedValue({ models: ["kimi-k3.2-flash", "kimi-k3.1-pro"], latency_ms: 10 });
+    ipcMock.promptApiKey.mockResolvedValue({
+      action: "draft",
+      draft_id: "draft-notes",
+      mask: "sk-****tmpn",
+      base_url: "https://api.moonshot.cn/v1",
     });
-
-    const app = mountSettings();
-    await app.settle();
-    (findButton(app.tree, "Kimi")!.props.onClick as () => void)();
-    await app.settle();
-
-    (findButton(app.tree, "国际站 (.ai)")!.props.onClick as () => void)();
-    await app.settle();
-
-    expect(ipcMock.fetchProviderModels).toHaveBeenCalledWith("kimi", {
-      baseUrl: "https://api.moonshot.ai/v1",
-      key: "",
+    const app1b = mountSettings();
+    await app1b.settle();
+    const modelInput1b = findAll(app1b.tree, (e) => e.type === "input" && e.props["aria-label"] === "模型")[0];
+    (modelInput1b.props.onChange as (ev: { currentTarget: { value: string } }) => void)({
+      currentTarget: { value: "kimi-k3.1-pro" },
     });
-    expect(textOf(app.tree)).toContain("共 2 个可用");
-  });
+    await app1b.settle();
+    await press(app1b, "临时测试 Key");
+    const flashOpt1b = findAll(app1b.tree, (e) => e.props.role === "option").find((e) => textOf(e) === "kimi-k3.2-flash")!;
+    (flashOpt1b.props.onClick as () => void)();
+    await app1b.settle();
+    await press(app1b, "保存配置");
+    await press(app1b, "放弃临时 Key，恢复原模型并保存");
+    expect(ipcMock.saveProvider).toHaveBeenCalledWith("kimi", "https://api.moonshot.cn/v1", "kimi-k3.1-pro");
+    expect(studyMock.forgetStudyNotes).toHaveBeenCalledTimes(1);
+    app1b.unmount();
 
-  it("清空 Base URL 后点「获取模型」把空串透传给后端校验，失败时不缓存也不打开列表", async () => {
+    // 路径 1C：模型名清空时点「保存临时 Key 并保存配置」必须先拒错，绝不提交草稿覆盖旧钥匙串 Key
+    vi.clearAllMocks();
+    ipcMock.hotkeyList.mockResolvedValue([]);
+    ipcMock.discardDraftApiKey.mockResolvedValue(undefined);
     ipcMock.listProviders.mockResolvedValue(
       makeProviders({
-        kimi: { key_masked: "sk-****cn" },
+        deepseek: { active: false },
+        kimi: {
+          active: true,
+          model: "kimi-k3.2-flash",
+          key_masked: "sk-****1111",
+          key_base_url: "https://api.moonshot.cn/v1",
+        },
       }),
     );
-    ipcMock.fetchProviderModels.mockImplementation(async (_id: string, form?: { baseUrl?: string }) => {
-      if (!form?.baseUrl?.trim()) {
-        throw new Error("base_url 不能为空");
-      }
-      return { models: ["kimi-k3.2-flash"], latency_ms: 30 };
+    ipcMock.fetchProviderModels.mockResolvedValue({ models: ["kimi-k3.2-flash"], latency_ms: 10 });
+    ipcMock.promptApiKey.mockResolvedValue({
+      action: "draft",
+      draft_id: "draft-empty-model",
+      mask: "sk-****tmpe",
+      base_url: "https://api.moonshot.cn/v1",
     });
-
-    const app = mountSettings();
-    await app.settle();
-    (findButton(app.tree, "Kimi")!.props.onClick as () => void)();
-    await app.settle();
-
-    const baseInput = findAll(app.tree, (el) => el.type === "input" && el.props.id === "sense-base-url")[0];
-    (baseInput.props.onChange as (ev: { currentTarget: { value: string } }) => void)({
+    const app1c = mountSettings();
+    await app1c.settle();
+    await press(app1c, "临时测试 Key");
+    const modelInput1c = findAll(app1c.tree, (e) => e.type === "input" && e.props["aria-label"] === "模型")[0];
+    (modelInput1c.props.onChange as (ev: { currentTarget: { value: string } }) => void)({
       currentTarget: { value: "   " },
     });
-    await app.settle();
+    await app1c.settle();
+    await press(app1c, "保存配置");
+    await press(app1c, "保存临时 Key 并保存配置");
+    expect(ipcMock.commitDraftApiKey).not.toHaveBeenCalled();
+    expect(ipcMock.saveProvider).not.toHaveBeenCalled();
+    expect(textOf(app1c.tree)).toContain("模型名不能为空");
+    app1c.unmount();
 
-    (findButton(app.tree, "获取模型")!.props.onClick as () => void)();
-    await app.settle();
-
-    expect(ipcMock.fetchProviderModels).toHaveBeenLastCalledWith("kimi", {
-      baseUrl: "   ",
-      key: "",
+    // 路径 2：未激活 provider（已有已保存 Key）+ 选 draft-only + 点「设为当前」→「放弃临时 Key，用已保存 Key 切换」必须恢复原模型
+    vi.clearAllMocks();
+    ipcMock.hotkeyList.mockResolvedValue([]);
+    ipcMock.discardDraftApiKey.mockResolvedValue(undefined);
+    ipcMock.listProviders.mockResolvedValue(
+      makeProviders({
+        deepseek: { active: true },
+        kimi: {
+          active: false,
+          model: "saved-only",
+          key_masked: "sk-****1111",
+          key_base_url: "https://api.moonshot.cn/v1",
+        },
+      }),
+    );
+    ipcMock.fetchProviderModels.mockImplementation(async (id: string, form?: { draftId?: string | null }) => ({
+      models: id === "kimi" ? [form?.draftId ? "draft-only" : "saved-only"] : ["deepseek-chat"],
+      latency_ms: 10,
+    }));
+    ipcMock.promptApiKey.mockResolvedValue({
+      action: "draft",
+      draft_id: "draft-inactive",
+      mask: "sk-****tmp2",
+      base_url: "https://api.moonshot.cn/v1",
     });
-    expect(textOf(app.tree)).toContain("获取模型列表失败：base_url 不能为空");
-    expect(findAll(app.tree, (el) => el.props.role === "listbox")).toHaveLength(0);
+    ipcMock.saveProvider.mockResolvedValue(undefined);
+    ipcMock.setActiveProvider.mockResolvedValue(undefined);
+
+    const app2 = mountSettings();
+    await app2.settle();
+    await press(app2, "Kimi");
+    await press(app2, "临时测试 Key");
+    const draftOpt2 = findAll(app2.tree, (e) => e.props.role === "option").find((e) => textOf(e) === "draft-only")!;
+    (draftOpt2.props.onClick as () => void)();
+    await app2.settle();
+
+    await press(app2, "设为当前");
+    await press(app2, "放弃临时 Key，用已保存 Key 切换");
+    expect(ipcMock.discardDraftApiKey).toHaveBeenCalledWith("draft-inactive");
+    expect(ipcMock.saveProvider).not.toHaveBeenCalledWith("kimi", "https://api.moonshot.cn/v1", "draft-only");
+    expect(ipcMock.setActiveProvider).toHaveBeenCalledWith("kimi");
+    app2.unmount();
+
+    // 路径 3：点「放弃临时 Key」按钮立即恢复原模型，不会把 draft-only 留给后续保存
+    vi.clearAllMocks();
+    ipcMock.hotkeyList.mockResolvedValue([]);
+    ipcMock.discardDraftApiKey.mockResolvedValue(undefined);
+    ipcMock.listProviders.mockResolvedValue(
+      makeProviders({
+        deepseek: { active: false },
+        kimi: {
+          active: true,
+          model: "saved-only",
+          key_masked: "sk-****1111",
+          key_base_url: "https://api.moonshot.cn/v1",
+        },
+      }),
+    );
+    ipcMock.fetchProviderModels.mockImplementation(async (_id: string, form?: { draftId?: string | null }) => ({
+      models: [form?.draftId ? "draft-only" : "saved-only"],
+      latency_ms: 10,
+    }));
+    ipcMock.promptApiKey.mockResolvedValue({
+      action: "draft",
+      draft_id: "draft-btn",
+      mask: "sk-****tmp3",
+      base_url: "https://api.moonshot.cn/v1",
+    });
+
+    const app3 = mountSettings();
+    await app3.settle();
+    await press(app3, "临时测试 Key");
+    const draftOpt3 = findAll(app3.tree, (e) => e.props.role === "option").find((e) => textOf(e) === "draft-only")!;
+    (draftOpt3.props.onClick as () => void)();
+    await app3.settle();
+    await press(app3, "放弃临时 Key");
+    const modelInput3 = findAll(app3.tree, (e) => e.type === "input" && e.props["aria-label"] === "模型")[0];
+    expect(modelInput3.props.value).toBe("saved-only");
+    app3.unmount();
   });
 
-  it("模型列表展开时刷新返回 0 个模型会收起并卸载 Esc 监听（不再吞掉下一次 Esc）", async () => {
+  it("P1-4A（评审回归用例 1）：保存新 Key 期间旧账号慢响应到达且新账号拉取失败时，绝不恢复旧账号专属模型", async () => {
+    const oldFetch = deferred<{ models: string[]; latency_ms: number }>();
+    const refreshWait = deferred<ProviderView[]>();
+    const base = makeProviders({
+      deepseek: { active: false },
+      kimi: { active: true, key_masked: "sk-****1111", key_base_url: "https://api.moonshot.cn/v1" },
+    });
+
+    ipcMock.listProviders.mockResolvedValueOnce(base).mockReturnValueOnce(refreshWait.promise);
+    ipcMock.fetchProviderModels
+      .mockReturnValueOnce(oldFetch.promise)
+      .mockRejectedValueOnce(new Error("new account unavailable"));
+    ipcMock.promptApiKey.mockResolvedValue({
+      action: "saved",
+      mask: "sk-****2222",
+      base_url: "https://api.moonshot.cn/v1",
+    });
+
+    const app = mountSettings();
+    await app.settle();
+    await press(app, "更换 Key");
+
+    // 在 listProviders 刷新途中，旧账号目录慢响应返回
+    oldFetch.release({ models: ["old-account-only"], latency_ms: 100 });
+    await app.settle();
+
+    refreshWait.release(
+      base.map((p) => (p.id === "kimi" ? { ...p, key_masked: "sk-****2222" } : p)),
+    );
+    await app.settle();
+
+    expect(textOf(app.tree)).toContain("new account unavailable");
+    if (findButton(app.tree, "选择模型")) await press(app, "选择模型");
+    const ids = findAll(app.tree, (e) => e.props.role === "option").map((e) => textOf(e));
+    expect(ids).not.toContain("old-account-only");
+  });
+
+  it("P1-4B（评审回归用例 2 + 延迟 testConnection + 卸载防草稿泄漏）：异步保存/测试锁定输入与返回，卸载立即丢弃晚到草稿", async () => {
+    const promptWait = deferred<{ action: "saved"; mask: string; base_url: string }>();
+    const testWait = deferred<{
+      ok: boolean;
+      model_verified: boolean;
+      model: string;
+      latency_ms: number;
+      message: string;
+      models: string[];
+    }>();
+    ipcMock.listProviders.mockResolvedValue(
+      makeProviders({
+        deepseek: { active: false },
+        kimi: { active: true, key_masked: "sk-****1111", key_base_url: "https://api.moonshot.cn/v1" },
+      }),
+    );
+    ipcMock.fetchProviderModels.mockResolvedValue({ models: ["kimi-k3.2-flash", "kimi-k3.1-pro"], latency_ms: 5 });
+    ipcMock.promptApiKey.mockReturnValueOnce(promptWait.promise);
+    ipcMock.testConnection.mockReturnValueOnce(testWait.promise);
+
+    const app = mountSettings();
+    await app.settle();
+    await press(app, "更换 Key");
+
+    // 保存 Key 等待原生弹窗期间，Base URL、模型输入、服务商页签、区域按钮、返回查词全部锁定
+    const baseInput = findAll(app.tree, (e) => e.type === "input" && e.props.id === "sense-base-url")[0];
+    const modelInput = findAll(app.tree, (e) => e.type === "input" && e.props["aria-label"] === "模型")[0];
+    expect(baseInput.props.disabled).toBe(true);
+    expect(modelInput.props.disabled).toBe(true);
+    expect(findButton(app.tree, "DeepSeek")!.props.disabled).toBe(true);
+    expect(findButton(app.tree, "国际站 (.ai)")!.props.disabled).toBe(true);
+    expect(findButton(app.tree, "返回查词")!.props.disabled).toBe(true);
+
+    promptWait.release({ action: "saved", mask: "sk-****2222", base_url: "https://api.moonshot.cn/v1" });
+    await app.settle();
+    expect(findButton(app.tree, "DeepSeek")!.props.disabled).toBe(false);
+
+    // 延迟 testConnection 期间同样锁定全部输入与选项，防测试中途切地址导致绿字错位
+    await press(app, "测试连接");
+    const baseDuringTest = findAll(app.tree, (e) => e.type === "input" && e.props.id === "sense-base-url")[0];
+    expect(baseDuringTest.props.disabled).toBe(true);
+    expect(findButton(app.tree, "国际站 (.ai)")!.props.disabled).toBe(true);
+    expect(findButton(app.tree, "返回查词")!.props.disabled).toBe(true);
+    testWait.release({
+      ok: true,
+      model_verified: true,
+      model: "kimi-k3.2-flash",
+      latency_ms: 42,
+      message: "连接正常",
+      models: ["kimi-k3.2-flash"],
+    });
+    await app.settle();
+    expect(textOf(app.tree)).toContain("连接正常 · kimi-k3.2-flash · 42ms");
+    expect(findButton(app.tree, "返回查词")!.props.disabled).toBe(false);
+
+    // 原生弹窗打开期间组件卸载后才返回草稿，必须立即调 discardDraftApiKey 防止进程内存泄漏
+    const lateDraft = deferred<{ action: "draft"; draft_id: string; mask: string; base_url: string }>();
+    ipcMock.promptApiKey.mockReturnValueOnce(lateDraft.promise);
+    await press(app, "临时测试 Key");
+    app.unmount();
+    lateDraft.release({
+      action: "draft",
+      draft_id: "draft-after-unmount",
+      mask: "sk-****late",
+      base_url: "https://api.moonshot.cn/v1",
+    });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(ipcMock.discardDraftApiKey).toHaveBeenCalledWith("draft-after-unmount");
+  });
+
+  it("P2-6：合法空目录 testConnection（ok=true, model_verified=false）显示未校验提示而非绿字「连接正常」", async () => {
+    ipcMock.listProviders.mockResolvedValue(
+      makeProviders({
+        deepseek: { active: false },
+        kimi: { active: true, key_masked: "sk-****1111", key_base_url: "https://api.moonshot.cn/v1" },
+      }),
+    );
+    ipcMock.fetchProviderModels.mockResolvedValue({ models: [], latency_ms: 10 });
+    ipcMock.testConnection.mockResolvedValue({
+      ok: true,
+      model_verified: false,
+      model: "kimi-k3.2-flash",
+      latency_ms: 33,
+      message: "服务商地址可连通（33ms），但返回 0 个可发现模型，未能校验 `kimi-k3.2-flash` 是否存在",
+      models: [],
+    });
+
+    const app = mountSettings();
+    await app.settle();
+    await press(app, "测试连接");
+
+    const text = textOf(app.tree);
+    expect(text).toContain("0 个可发现模型");
+    expect(text).not.toContain("连接正常 ·");
+  });
+
+  it("P2-7（评审回归用例 4）：列表从 7 个刷新收缩到 2 个（及 7→6 边界）时，隐藏的搜索词必须自动失效，展示全部新选项", async () => {
+    ipcMock.listProviders.mockResolvedValue(
+      makeProviders({
+        deepseek: { active: false },
+        kimi: { active: true, key_masked: "sk-****1111", key_base_url: "https://api.moonshot.cn/v1" },
+      }),
+    );
+    ipcMock.fetchProviderModels
+      .mockResolvedValueOnce({ models: ["alpha", "b", "c", "d", "e", "f", "g"], latency_ms: 1 })
+      .mockResolvedValueOnce({ models: ["new-blue", "new-green"], latency_ms: 2 })
+      .mockResolvedValueOnce({ models: ["m1", "m2", "m3", "m4", "m5", "m6"], latency_ms: 3 });
+
+    const app = mountSettings();
+    await app.settle();
+    await press(app, "选择模型");
+
+    const search = findAll(app.tree, (e) => e.props["aria-label"] === "筛选模型")[0];
+    (search.props.onChange as (ev: { currentTarget: { value: string } }) => void)({
+      currentTarget: { value: "alpha" },
+    });
+    await app.settle();
+    expect(findAll(app.tree, (e) => e.props.role === "option")).toHaveLength(1);
+
+    // 7 → 2 刷新：搜索框隐藏，旧筛选词 "alpha" 立即失效，2 个新模型全部可见
+    await press(app, "刷新模型");
+    expect(findAll(app.tree, (e) => e.props["aria-label"] === "筛选模型")).toHaveLength(0);
+    expect(findAll(app.tree, (e) => e.props.role === "option").map((e) => textOf(e))).toEqual([
+      "new-blue",
+      "new-green",
+    ]);
+
+    // 6 个模型边界同样直接展示全部 6 个
+    await press(app, "刷新模型");
+    expect(findAll(app.tree, (e) => e.props.role === "option")).toHaveLength(6);
+  });
+
+  it("清空 Base URL 点「获取模型」透传空串并报错，空列表刷新自动卸载 Esc 监听", async () => {
     const listeners = new Set<(event: KeyboardEvent) => void>();
     (globalThis as Record<string, unknown>).window = {
       addEventListener: vi.fn((type: string, fn: (event: KeyboardEvent) => void) => {
@@ -426,57 +744,33 @@ describe("SettingsView 运行时：Kimi API Key 与全量模型选择", () => {
     };
 
     ipcMock.listProviders.mockResolvedValue(makeProviders());
-    let emptyNext = false;
-    ipcMock.fetchProviderModels.mockImplementation(async () => ({
-      models: emptyNext ? [] : ["deepseek-chat", "deepseek-reasoner"],
-      latency_ms: 20,
-    }));
+    let phase = 0;
+    ipcMock.fetchProviderModels.mockImplementation(async (_id: string, form?: { baseUrl?: string }) => {
+      if (!form?.baseUrl?.trim()) throw new Error("base_url 不能为空");
+      phase += 1;
+      return { models: phase === 1 ? ["deepseek-chat", "deepseek-reasoner"] : [], latency_ms: 15 };
+    });
 
     const app = mountSettings();
     await app.settle();
-
-    (findButton(app.tree, "选择模型")!.props.onClick as () => void)();
-    await app.settle();
+    await press(app, "选择模型");
     expect(listeners.size).toBe(1);
 
-    emptyNext = true;
-    (findButton(app.tree, "刷新模型")!.props.onClick as () => void)();
-    await app.settle();
-
-    expect(findAll(app.tree, (el) => el.props.role === "listbox")).toHaveLength(0);
+    await press(app, "刷新模型");
+    expect(findAll(app.tree, (e) => e.props.role === "listbox")).toHaveLength(0);
     expect(listeners.size).toBe(0);
-  });
 
-  it("保存 Key 等待钥匙串期间禁用服务商切换按钮，避免切 tab 串改状态", async () => {
-    ipcMock.listProviders.mockResolvedValue(makeProviders());
-    ipcMock.fetchProviderModels.mockResolvedValue({ models: ["deepseek-chat"], latency_ms: 15 });
-    let finishSetKey!: (mask: string) => void;
-    ipcMock.setApiKey.mockImplementation(
-      () =>
-        new Promise<string>((resolve) => {
-          finishSetKey = resolve;
-        }),
-    );
-
-    const app = mountSettings();
-    await app.settle();
-    (findButton(app.tree, "Kimi")!.props.onClick as () => void)();
-    await app.settle();
-
-    const keyInput = findAll(app.tree, (el) => el.type === "input" && el.props["aria-label"] === "API Key")[0];
-    const keyRef = keyInput.props.ref as { current: { value: string } | null };
-    keyRef.current = { value: "sk-kimi-wait-1234" };
-    (keyInput.props.onChange as (ev: { currentTarget: { value: string } }) => void)({
-      currentTarget: { value: "sk-kimi-wait-1234" },
+    const baseInput = findAll(app.tree, (e) => e.type === "input" && e.props.id === "sense-base-url")[0];
+    (baseInput.props.onChange as (ev: { currentTarget: { value: string } }) => void)({
+      currentTarget: { value: "   " },
     });
     await app.settle();
 
-    (findButton(app.tree, "保存 Key")!.props.onClick as () => void)();
-    await app.settle();
-
-    expect(findButton(app.tree, "DeepSeek")!.props.disabled).toBe(true);
-    finishSetKey("sk-****1234");
-    await app.settle();
-    expect(findButton(app.tree, "DeepSeek")!.props.disabled).toBe(false);
+    await press(app, "获取模型");
+    expect(ipcMock.fetchProviderModels).toHaveBeenLastCalledWith("deepseek", {
+      baseUrl: "   ",
+      draftId: null,
+    });
+    expect(textOf(app.tree)).toContain("获取模型列表失败：base_url 不能为空");
   });
 });

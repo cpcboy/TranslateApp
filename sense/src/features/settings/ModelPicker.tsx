@@ -22,6 +22,7 @@ export type ModelPickerProps = {
   onOpenChange: (open: boolean) => void;
   onRefresh: () => void;
   needsKeyHint: boolean;
+  catalogSource?: "saved" | "draft";
   disabled?: boolean;
 };
 
@@ -31,7 +32,8 @@ export type ModelPickerProps = {
  * 与 TargetPicker 同理：
  * 1. 不用原生 `<select>`：macOS 无边框窗口打开系统下拉框会失焦隐藏；
  * 2. 展开在文档流内（非悬浮浮层），兼容 CSS `zoom` 缩放，不会被外层滚动容器裁切；
- * 3. 输入框与下拉列表解耦：展开时默认展示服务商返回的**全部**模型，不按当前已填模型名过滤掉其他选项。
+ * 3. 输入框与下拉列表解耦：展开时默认展示服务商返回的**全部**模型，不按当前已填模型名过滤掉其他选项；
+ * 4. 当模型数量从 >6 收缩到 <=6 隐藏搜索栏时，立即忽略并清空旧筛选词，绝不隐藏合法选项。
  */
 export function ModelPicker({
   model,
@@ -44,17 +46,19 @@ export function ModelPicker({
   onOpenChange,
   onRefresh,
   needsKeyHint,
+  catalogSource = "saved",
   disabled = false,
 }: ModelPickerProps) {
   const [filter, setFilter] = useState("");
+  const showSearch = models.length > 6;
 
   useEffect(() => {
-    if (!open) setFilter("");
-  }, [open]);
+    if (!open || !showSearch) setFilter("");
+  }, [open, showSearch]);
 
   const currentModel = model.trim();
-  const visibleModels = useMemo(() => filterModels(models, filter), [models, filter]);
-  const showSearch = models.length > 6;
+  const activeFilter = showSearch ? filter : "";
+  const visibleModels = useMemo(() => filterModels(models, activeFilter), [models, activeFilter]);
   const currentMissing = fetched && models.length > 0 && currentModel !== "" && !models.includes(currentModel);
 
   return (
@@ -65,7 +69,9 @@ export function ModelPicker({
           {loading ? (
             <span className="text-[13px] text-subtle">正在拉取模型列表…</span>
           ) : fetched && models.length > 0 ? (
-            <span className="font-mono text-[13px] text-subtle">共 {models.length} 个可用</span>
+            <span className="font-mono text-[13px] text-subtle">
+              {catalogSource === "draft" ? `临时 Key 预览 · 共 ${models.length} 个可用` : `共 ${models.length} 个可用`}
+            </span>
           ) : fetched ? (
             <span className="text-[13px] text-subtle">服务端未返回模型列表</span>
           ) : null}
@@ -102,10 +108,11 @@ export function ModelPicker({
       <div className="relative mt-2">
         <input
           value={model}
+          disabled={disabled}
           onChange={(event) => onChange(event.currentTarget.value)}
           spellCheck={false}
           aria-label="模型"
-          className="w-full bg-transparent font-mono text-[16px] text-paper focus:outline-none"
+          className="w-full bg-transparent font-mono text-[16px] text-paper focus:outline-none disabled:opacity-60"
         />
         {/* 自绘占位符：WKWebView 里 input 的 placeholder 渲染不出中文 */}
         {model.length === 0 && (
@@ -128,7 +135,7 @@ export function ModelPicker({
         </p>
       ) : !fetched && !loading && needsKeyHint ? (
         <p className="mt-2 text-[13px] leading-relaxed text-subtle">
-          填写并保存 API Key 后自动拉取全部可用模型，也可先粘贴 Key 再点「获取模型」。
+          请先为当前地址输入并保存（或临时测试）API Key，再拉取该服务商的全部可用模型。
         </p>
       ) : null}
 
@@ -139,10 +146,11 @@ export function ModelPicker({
               <div className="relative min-w-0 flex-1">
                 <input
                   value={filter}
+                  disabled={disabled}
                   onChange={(event) => setFilter(event.currentTarget.value)}
                   spellCheck={false}
                   aria-label="筛选模型"
-                  className="w-full bg-transparent font-mono text-[14px] text-paper focus:outline-none"
+                  className="w-full bg-transparent font-mono text-[14px] text-paper focus:outline-none disabled:opacity-60"
                 />
                 {filter.length === 0 && (
                   <span
@@ -160,9 +168,10 @@ export function ModelPicker({
                   </span>
                   <button
                     type="button"
+                    disabled={disabled}
                     aria-label="清空筛选"
                     onClick={() => setFilter("")}
-                    className="shrink-0 rounded px-1.5 py-0.5 text-[13px] text-muted hover:text-paper"
+                    className="shrink-0 rounded px-1.5 py-0.5 text-[13px] text-muted hover:text-paper disabled:opacity-60"
                   >
                     ×
                   </button>
@@ -184,13 +193,15 @@ export function ModelPicker({
                     key={item}
                     type="button"
                     role="option"
+                    disabled={disabled}
                     aria-selected={active}
                     onClick={() => {
+                      if (disabled) return;
                       onChange(item);
                       onOpenChange(false);
                     }}
                     className={cn(
-                      "flex w-full items-center justify-between gap-2 rounded-md border px-3 py-2 text-left font-mono text-[14px]",
+                      "flex w-full items-center justify-between gap-2 rounded-md border px-3 py-2 text-left font-mono text-[14px] disabled:opacity-60",
                       active
                         ? "border-acc/60 bg-[rgba(255,82,48,0.12)] text-paper"
                         : "border-transparent text-muted hover:border-line hover:bg-white/[0.04] hover:text-paper",
@@ -204,17 +215,19 @@ export function ModelPicker({
             </div>
           ) : (
             <div className="flex flex-wrap items-center justify-between gap-2 px-2 py-2.5 text-[13.5px] text-subtle">
-              <span>没有匹配「{filter.trim()}」的模型</span>
-              {filter.trim() && (
+              <span>没有匹配「{activeFilter.trim()}」的模型</span>
+              {activeFilter.trim() && (
                 <button
                   type="button"
+                  disabled={disabled}
                   onClick={() => {
-                    onChange(filter.trim());
+                    if (disabled) return;
+                    onChange(activeFilter.trim());
                     onOpenChange(false);
                   }}
-                  className="rounded-md border border-line px-2.5 py-1 font-mono text-[13px] text-paper hover:border-line-strong"
+                  className="rounded-md border border-line px-2.5 py-1 font-mono text-[13px] text-paper hover:border-line-strong disabled:opacity-60"
                 >
-                  直接使用「{filter.trim()}」
+                  直接使用「{activeFilter.trim()}」
                 </button>
               )}
             </div>

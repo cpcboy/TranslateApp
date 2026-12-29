@@ -3221,6 +3221,11 @@ func runSelfTest() -> Never {
         }
     }
 
+    let savedPayload = promptKeyResultPayload(action: "save", key: "sk-test-1234")
+    check(savedPayload["action"] as? String == "save" && savedPayload["key"] as? String == "sk-test-1234", "promptKeyResultPayload 应保留 action 与 key")
+    let cancelPayload = promptKeyResultPayload(action: "cancel", key: nil)
+    check(cancelPayload["action"] as? String == "cancel" && cancelPayload["key"] == nil, "promptKeyResultPayload 取消时不应含 key")
+
     if failures.isEmpty {
         print("selftest ok")
         exit(0)
@@ -8657,12 +8662,140 @@ func runSavePngMode(sourcePath: String, defaultName: String) -> Never {
     }
 }
 
+final class PasteableSecureTextField: NSSecureTextField {
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        if flags == .command, let chars = event.charactersIgnoringModifiers?.lowercased() {
+            switch chars {
+            case "v":
+                if NSApp.sendAction(#selector(NSText.paste(_:)), to: nil, from: self) { return true }
+            case "c":
+                if NSApp.sendAction(#selector(NSText.copy(_:)), to: nil, from: self) { return true }
+            case "x":
+                if NSApp.sendAction(#selector(NSText.cut(_:)), to: nil, from: self) { return true }
+            case "a":
+                if NSApp.sendAction(#selector(NSResponder.selectAll(_:)), to: nil, from: self) { return true }
+            case "z":
+                if NSApp.sendAction(Selector(("undo:")), to: nil, from: self) { return true }
+            default:
+                break
+            }
+        } else if flags == [.command, .shift], event.charactersIgnoringModifiers?.lowercased() == "z" {
+            if NSApp.sendAction(Selector(("redo:")), to: nil, from: self) { return true }
+        }
+        return super.performKeyEquivalent(with: event)
+    }
+}
+
+func installPromptEditMenu(_ app: NSApplication) {
+    let mainMenu = NSMenu()
+    // 遵循 AppKit 标准菜单布局：0 号位放应用菜单占位，1 号位放 Edit 菜单
+    mainMenu.addItem(NSMenuItem())
+    let editItem = NSMenuItem()
+    let editMenu = NSMenu(title: "Edit")
+    editMenu.addItem(withTitle: "Undo", action: Selector(("undo:")), keyEquivalent: "z")
+    editMenu.addItem(withTitle: "Redo", action: Selector(("redo:")), keyEquivalent: "Z")
+    editMenu.addItem(NSMenuItem.separator())
+    editMenu.addItem(withTitle: "Cut", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+    editMenu.addItem(withTitle: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+    editMenu.addItem(withTitle: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+    editMenu.addItem(withTitle: "Select All", action: #selector(NSResponder.selectAll(_:)), keyEquivalent: "a")
+    editItem.submenu = editMenu
+    mainMenu.addItem(editItem)
+    app.mainMenu = mainMenu
+}
+
+func promptKeyResultPayload(action: String, key: String?) -> [String: Any] {
+    if let key = key {
+        return ["action": action, "key": key]
+    }
+    return ["action": action]
+}
+
+func runPromptKeyMode(providerLabel: String, baseUrl: String, defaultMode: String) -> Never {
+    let app = NSApplication.shared
+    app.setActivationPolicy(.accessory)
+    installPromptEditMenu(app)
+    app.activate(ignoringOtherApps: true)
+
+    let draftFirst = defaultMode == "draft"
+    let label = providerLabel.trimmingCharacters(in: .whitespacesAndNewlines)
+    let displayLabel = label.isEmpty ? "服务商" : label
+    let displayUrl = baseUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+
+    var validationHint = ""
+    while true {
+        let alert = NSAlert()
+        alert.alertStyle = .informational
+        alert.messageText = "输入 \(displayLabel) API Key"
+        var info = "将绑定至：\(displayUrl)\n密钥只在系统原生进程中处理并存入 macOS 钥匙串或本次临时测试内存，绝不进入网页界面。"
+        if !validationHint.isEmpty {
+            info += "\n\n\(validationHint)"
+        }
+        alert.informativeText = info
+
+        let field = PasteableSecureTextField(frame: NSRect(x: 0, y: 0, width: 380, height: 24))
+        field.placeholderString = "粘贴 API Key（支持 ⌘V）"
+        field.bezelStyle = .roundedBezel
+        alert.accessoryView = field
+        alert.window.initialFirstResponder = field
+
+        let cancelBtn: NSButton
+        if draftFirst {
+            alert.addButton(withTitle: "仅临时测试")
+            alert.addButton(withTitle: "保存 Key")
+            cancelBtn = alert.addButton(withTitle: "取消")
+        } else {
+            alert.addButton(withTitle: "保存 Key")
+            alert.addButton(withTitle: "仅临时测试")
+            cancelBtn = alert.addButton(withTitle: "取消")
+        }
+        cancelBtn.keyEquivalent = "\u{1b}"
+
+        alert.layout()
+        app.activate(ignoringOtherApps: true)
+        alert.window.makeKeyAndOrderFront(nil)
+        alert.window.makeFirstResponder(field)
+
+        let response = alert.runModal()
+        let chosen: String
+        switch response {
+        case .alertFirstButtonReturn:
+            chosen = draftFirst ? "draft" : "save"
+        case .alertSecondButtonReturn:
+            chosen = draftFirst ? "save" : "draft"
+        default:
+            emitJsonLine(promptKeyResultPayload(action: "cancel", key: nil))
+            exit(0)
+        }
+
+        let trimmed = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            validationHint = "API Key 不能为空，请粘贴后重试或点击「取消」。"
+            continue
+        }
+        if trimmed.utf8.contains(where: { $0 < 0x20 || $0 >= 0x7f }) {
+            validationHint = "API Key 包含非法字符或换行，请重新粘贴后再试。"
+            continue
+        }
+        emitJsonLine(promptKeyResultPayload(action: chosen, key: trimmed))
+        exit(0)
+    }
+}
+
 // MARK: - 入口
 
 let args = CommandLine.arguments
 if args.count >= 2 && args[1] == "--selftest" { runSelfTest() }
 if args.count >= 2 && args[1] == "--capture" { runCaptureMode(environment: ProcessInfo.processInfo.environment) }
 if args.count >= 4 && args[1] == "--save-png" { runSavePngMode(sourcePath: args[2], defaultName: args[3]) }
+if args.count >= 2 && args[1] == "--prompt-key" {
+    guard args.count >= 5 else {
+        FileHandle.standardError.write("用法：sense-ocr --prompt-key <服务商名称> <Base URL> <save|draft>\n".data(using: .utf8)!)
+        exit(2)
+    }
+    runPromptKeyMode(providerLabel: args[2], baseUrl: args[3], defaultMode: args[4])
+}
 
 /// 辅助程序启动的时刻：第三遍的期限从这里算起（Rust 那边的 60 秒也是从启动算起）
 let processStarted = Date()

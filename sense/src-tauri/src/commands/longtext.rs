@@ -955,13 +955,17 @@ fn build_chunk_messages(
     system: &str,
     chunk_text: &str,
     context: Option<(&str, &str)>,
+    prev_reasoning: Option<String>,
 ) -> Vec<ChatMessage> {
     let mut messages = Vec::with_capacity(if context.is_some() { 4 } else { 2 });
     messages.push(ChatMessage::system(system));
     if let Some((prev_src, prev_dst)) = context {
         if let Some((src_tail, dst_tail)) = aligned_context_pair(prev_src, prev_dst) {
             messages.push(ChatMessage::user(src_tail));
-            messages.push(ChatMessage::assistant(dst_tail));
+            messages.push(ChatMessage::assistant_with_reasoning(
+                dst_tail,
+                prev_reasoning,
+            ));
         }
     }
     messages.push(ChatMessage::user(chunk_text));
@@ -972,11 +976,12 @@ fn build_continuation_messages(
     system: &str,
     chunk_text: &str,
     partial_translation: &str,
+    reasoning_content: Option<String>,
 ) -> Vec<ChatMessage> {
     vec![
         ChatMessage::system(system),
         ChatMessage::user(chunk_text),
-        ChatMessage::assistant(partial_translation),
+        ChatMessage::assistant_with_reasoning(partial_translation, reasoning_content),
         ChatMessage::user(CONTINUE_PROMPT),
     ]
 }
@@ -1344,6 +1349,7 @@ where
     let mut joiner = StreamJoiner::new(on_delta);
     let mut prev_source: Option<String> = None;
     let mut prev_translation: Option<String> = None;
+    let mut prev_reasoning: Option<String> = None;
 
     for (idx, chunk) in chunks.iter().enumerate() {
         if is_stopped() {
@@ -1360,11 +1366,21 @@ where
             (Some(ps), Some(pt)) if idx > 0 => Some((ps.as_str(), pt.as_str())),
             _ => None,
         };
-        let messages = build_chunk_messages(&system, &chunk.text, context);
+        let messages = build_chunk_messages(
+            &system,
+            &chunk.text,
+            context,
+            if idx > 0 { prev_reasoning.clone() } else { None },
+        );
+        let temperature =
+            provider_registry::supports_custom_temperature(&provider.id, &provider.model)
+                .then_some(0.3);
+        let preserve_reasoning =
+            provider_registry::preserves_reasoning_on_continuation(&provider.id, &provider.model);
         let body = openai_compat::build_body_messages(
             &provider.model,
             &messages,
-            0.3,
+            temperature,
             reasoning,
             LONG_MAX_TOKENS,
         );
@@ -1388,6 +1404,9 @@ where
         let mut finish_reason = outcome.finish_reason;
         let mut done = outcome.done;
         let mut cancelled = outcome.cancelled;
+        let mut last_reasoning = preserve_reasoning
+            .then_some(outcome.reasoning_text)
+            .filter(|s| !s.is_empty());
 
         // 第 2 层兜底：单块若仍撞到 length，自动多轮续译直到正常收尾或触及保护上限
         let mut round = 0usize;
@@ -1401,12 +1420,16 @@ where
             }
             round += 1;
 
-            let cont_messages =
-                build_continuation_messages(&system, &chunk.text, &chunk_translation);
+            let cont_messages = build_continuation_messages(
+                &system,
+                &chunk.text,
+                &chunk_translation,
+                last_reasoning.clone(),
+            );
             let cont_body = openai_compat::build_body_messages(
                 &provider.model,
                 &cont_messages,
-                0.3,
+                temperature,
                 reasoning,
                 LONG_MAX_TOKENS,
             );
@@ -1441,6 +1464,9 @@ where
                     cancelled = cont_outcome.cancelled;
                     finish_reason = cont_outcome.finish_reason;
                     done = cont_outcome.done;
+                    if preserve_reasoning && !cont_outcome.reasoning_text.is_empty() {
+                        last_reasoning = Some(cont_outcome.reasoning_text);
+                    }
 
                     if cancelled {
                         break;
@@ -1496,6 +1522,7 @@ where
 
         prev_source = Some(chunk.text.clone());
         prev_translation = Some(chunk_translation);
+        prev_reasoning = last_reasoning;
         if idx + 1 < chunks.len() {
             joiner.prepare_next(&chunk.sep_after, target);
         }
@@ -1539,7 +1566,7 @@ pub async fn translate_text(
     );
 
     let provider = provider_registry::active(&app)?;
-    let key = secrets::key_for(&provider)?;
+    let key = secrets::key_for_app(&app, &provider).map_err(|err| err.message())?;
     let reasoning = provider_registry::reasoning_fields_for(&provider.id, &provider.model);
 
     let emitter = app.clone();
@@ -2663,5 +2690,100 @@ mod tests {
         assert_eq!(calls.len(), 4);
         assert!(calls[0].get("thinking").is_some());
         assert!(calls[1..].iter().all(|c| c.get("thinking").is_none()));
+    }
+
+    #[tokio::test]
+    async fn kimi_k3_omits_temperature_upfront_and_preserves_reasoning_content_on_continuation() {
+        use std::io::Write;
+        use std::net::TcpListener;
+        use std::sync::{Arc, Mutex};
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().unwrap().port();
+        let recorded = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
+        let rec_clone = Arc::clone(&recorded);
+
+        std::thread::spawn(move || {
+            for incoming in listener.incoming().take(2) {
+                let Ok(mut stream) = incoming else { break };
+                let body = read_http_body(&mut stream);
+                rec_clone.lock().unwrap().push(body.clone());
+
+                let msgs = body["messages"].as_array().unwrap();
+                let is_cont = msgs
+                    .last()
+                    .and_then(|m| m["content"].as_str())
+                    .is_some_and(|s| s.contains("因为输出长度限制中断了"));
+                let resp = if !is_cont {
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n\
+                         data: {}\n\n\
+                         data: {}\n\n\
+                         data: {}\n\n\
+                         data: [DONE]\n\n",
+                        serde_json::json!({ "choices": [{ "delta": { "reasoning_content": "step-one-thought" } }] }),
+                        serde_json::json!({ "choices": [{ "delta": { "content": "前半段译文" } }] }),
+                        serde_json::json!({ "choices": [{ "delta": {}, "finish_reason": "length" }] }),
+                    )
+                } else {
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n\
+                         data: {}\n\n\
+                         data: {}\n\n\
+                         data: [DONE]\n\n",
+                        serde_json::json!({ "choices": [{ "delta": { "content": "后半段译文。" } }] }),
+                        serde_json::json!({ "choices": [{ "delta": {}, "finish_reason": "stop" }] }),
+                    )
+                };
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+
+        let provider = Provider {
+            id: "kimi".into(),
+            label: "Kimi".into(),
+            base_url: format!("http://127.0.0.1:{port}/v1"),
+            model: "kimi-k3.2-flash".into(),
+            requires_key: false,
+        };
+        let reasoning = provider_registry::reasoning_fields_for(&provider.id, &provider.model);
+        let source = "Long English paragraph for Kimi K3 continuation test.";
+        let plan = lang::plan_typed(source, "zh");
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        let result = translate_text_with_provider(
+            &client,
+            &provider,
+            None,
+            source,
+            plan.target,
+            Languages::of(&plan),
+            reasoning.as_ref(),
+            TranslateConfig {
+                single_shot_limit: 500,
+                chunk_target: 500,
+                max_continuations: 2,
+            },
+            |_| {},
+            None,
+        )
+        .await
+        .expect("Kimi K3 续译应成功");
+
+        assert!(!result.truncated);
+        assert_eq!(result.text, "前半段译文后半段译文。");
+        let calls = recorded.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        // 首请求与续译请求均直接省略 temperature 且保留 reasoning_effort="low"
+        assert!(calls[0].get("temperature").is_none());
+        assert_eq!(calls[0]["reasoning_effort"], serde_json::json!("low"));
+        assert!(calls[1].get("temperature").is_none());
+        assert_eq!(calls[1]["reasoning_effort"], serde_json::json!("low"));
+        // 续译的 assistant 消息保留上一轮的 reasoning_content
+        assert_eq!(
+            calls[1]["messages"][2]["reasoning_content"],
+            serde_json::json!("step-one-thought")
+        );
     }
 }

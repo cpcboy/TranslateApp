@@ -9,6 +9,7 @@ use futures_util::StreamExt;
 use serde_json::{json, Value};
 
 use crate::providers::Provider;
+use crate::secrets;
 use crate::stream::sse::SseDecoder;
 
 /// 首字节超时：开始收流后 8 秒还没吐出第一段内容，就认为卡住。
@@ -57,6 +58,8 @@ pub struct ChatOutcome {
     pub chunks: usize,
     /// 收到的思考链（`reasoning_content` / `reasoning`）分片数。用来排查关思考参数是否生效，不记录任何正文。
     pub reasoning_chunks: usize,
+    /// 本轮流式收到的 `reasoning_content` 累积文本（用于 Kimi K3 等 Preserved Thinking 模型续译回传）。
+    pub reasoning_text: String,
     /// 收到了 `[DONE]`。没有 finish_reason 也没有它，说明连接是提前关的。
     pub done: bool,
     /// 因为用户点了「停止」才结束。
@@ -114,44 +117,59 @@ pub const MAX_TOKENS: u32 = 4096;
 pub struct ChatMessage {
     pub role: &'static str,
     pub content: String,
+    /// 可选思维链字段（仅在 Kimi K3 等 Preserved Thinking 模型续译 assistant 轮次携带）。
+    pub reasoning_content: Option<String>,
 }
 
 impl ChatMessage {
     pub fn system(content: impl Into<String>) -> Self {
-        Self { role: "system", content: content.into() }
+        Self { role: "system", content: content.into(), reasoning_content: None }
     }
 
     pub fn user(content: impl Into<String>) -> Self {
-        Self { role: "user", content: content.into() }
+        Self { role: "user", content: content.into(), reasoning_content: None }
     }
 
-    pub fn assistant(content: impl Into<String>) -> Self {
-        Self { role: "assistant", content: content.into() }
+    pub fn assistant_with_reasoning(
+        content: impl Into<String>,
+        reasoning_content: Option<String>,
+    ) -> Self {
+        let reasoning = reasoning_content.filter(|s| !s.is_empty());
+        Self { role: "assistant", content: content.into(), reasoning_content: reasoning }
     }
 }
 
 /// 组装多轮对话请求体。`stream` 恒为 true：卡片与长文都靠增量渲染。
 ///
-/// `reasoning` 是「关掉思考」的 provider 专属字段，直接并进顶层：
-/// DeepSeek 的 `thinking`、DashScope 的 `enable_thinking` 都是顶层键。
+/// `temperature` 为 `None` 时不写入该键（Kimi K3 等固定温度模型按官方文档直接省略，避免首次 400）。
+/// `reasoning` 是「关/降思考」的 provider 专属字段，直接并进顶层：
+/// DeepSeek 的 `thinking`、Kimi K3 的 `reasoning_effort`、DashScope 的 `enable_thinking` 都是顶层键。
 pub fn build_body_messages(
     model: &str,
     messages: &[ChatMessage],
-    temperature: f64,
+    temperature: Option<f64>,
     reasoning: Option<&Value>,
     max_tokens: u32,
 ) -> Value {
     let serialized: Vec<Value> = messages
         .iter()
-        .map(|msg| json!({ "role": msg.role, "content": msg.content }))
+        .map(|msg| {
+            let mut obj = json!({ "role": msg.role, "content": msg.content });
+            if let (Some(rc), Some(map)) = (&msg.reasoning_content, obj.as_object_mut()) {
+                map.insert("reasoning_content".to_string(), json!(rc));
+            }
+            obj
+        })
         .collect();
     let mut body = json!({
         "model": model,
-        "temperature": temperature,
         "max_tokens": max_tokens,
         "stream": true,
         "messages": serialized
     });
+    if let (Some(temp), Some(target)) = (temperature, body.as_object_mut()) {
+        target.insert("temperature".to_string(), json!(temp));
+    }
 
     if let (Some(extra), Some(target)) = (reasoning, body.as_object_mut()) {
         if let Some(fields) = extra.as_object() {
@@ -169,7 +187,7 @@ pub fn build_body(
     model: &str,
     system: &str,
     user: &str,
-    temperature: f64,
+    temperature: Option<f64>,
     reasoning: Option<&Value>,
     max_tokens: u32,
 ) -> Value {
@@ -398,7 +416,8 @@ async fn send_headers_once(
                     false,
                 )
             } else {
-                (ChatError::Network(err.to_string()), is_connect)
+                let redacted = redact_with_key(&err.to_string(), api_key);
+                (ChatError::Network(redacted), is_connect)
             }
         })
 }
@@ -493,12 +512,13 @@ async fn stream_chat_with_options(
     let status = response.status();
     if !status.is_success() {
         let detail = response.text().await.unwrap_or_default();
-        return Err(map_status(status.as_u16(), &detail));
+        return Err(map_status_redacted(status.as_u16(), &detail, api_key));
     }
 
     let mut stream = response.bytes_stream();
     let mut decoder = SseDecoder::new();
     let mut text = String::new();
+    let mut reasoning_text = String::new();
     let mut first_delta_ms: Option<u128> = None;
     let mut finish_reason: Option<String> = None;
     let mut chunks = 0usize;
@@ -559,17 +579,24 @@ async fn stream_chat_with_options(
             }
 
             if let Some(message) = value.get("error").and_then(|item| item.get("message")) {
-                return Err(ChatError::Server(message.as_str().map(sanitize_detail).unwrap_or_default()));
+                let detail = message
+                    .as_str()
+                    .map(|raw| sanitize_and_redact(raw, api_key))
+                    .unwrap_or_default();
+                return Err(ChatError::Server(detail));
             }
 
-            if value
+            if let Some(rc) = value
                 .pointer("/choices/0/delta/reasoning_content")
                 .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                reasoning_chunks += 1;
+                reasoning_text.push_str(rc);
+            } else if value
+                .pointer("/choices/0/delta/reasoning")
+                .and_then(Value::as_str)
                 .is_some_and(|s| !s.is_empty())
-                || value
-                    .pointer("/choices/0/delta/reasoning")
-                    .and_then(Value::as_str)
-                    .is_some_and(|s| !s.is_empty())
             {
                 reasoning_chunks += 1;
             }
@@ -615,6 +642,14 @@ async fn stream_chat_with_options(
             {
                 finish_reason = Some(reason.to_string());
             }
+            if let Some(rc) = value
+                .pointer("/choices/0/delta/reasoning_content")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                reasoning_chunks += 1;
+                reasoning_text.push_str(rc);
+            }
             if let Some(delta) = value
                 .pointer("/choices/0/delta/content")
                 .and_then(Value::as_str)
@@ -646,6 +681,7 @@ async fn stream_chat_with_options(
         finish_reason,
         chunks,
         reasoning_chunks,
+        reasoning_text,
         done,
         cancelled,
     })
@@ -724,37 +760,28 @@ fn remember_temperature_rejected(provider: &Provider) {
     known.push((key, now));
 }
 
-/// 判断 400 错误体是否是在拒收自定义 `temperature`（如 Kimi K2.5 / K3 的 `invalid temperature: only 1 is allowed`
-/// 或 OpenAI / OpenRouter 推理模型的 `Unsupported parameter: 'temperature'`）。
+/// 判断 400 错误体是否是在拒收自定义 `temperature`（支持英文不同措辞如
+/// `invalid temperature` / `temperature is not configurable on this model` 以及中文报错如 `温度参数不可修改`）。
 fn looks_like_temperature_rejection(err: &ChatError) -> bool {
     let ChatError::BadRequest(detail) = err else {
         return false;
     };
     let lower = detail.to_ascii_lowercase();
-    if !lower.contains("temperature") {
-        return false;
-    }
-    [
-        "invalid",
-        "only",
-        "allowed",
-        "unsupported",
-        "not supported",
-        "does not support",
-        "fixed",
-        "must be",
-        "cannot",
-        "not permitted",
-        "unpermitted",
-        "unknown",
-        "unexpected",
-        "unrecognized",
-        "extra_forbidden",
-        "range",
-        "default",
+    if [
+        "context length",
+        "context_length",
+        "context window",
+        "context_window",
+        "in the messages",
+        "input tokens",
+        "prompt tokens",
     ]
     .iter()
     .any(|kw| lower.contains(kw))
+    {
+        return false;
+    }
+    lower.contains("temperature") || detail.contains("温度")
 }
 
 /// 把 body 顶层的 `temperature` 键拿掉，让服务端回落到模型允许的默认温度。
@@ -891,6 +918,7 @@ fn cancelled_outcome() -> ChatOutcome {
         finish_reason: None,
         chunks: 0,
         reasoning_chunks: 0,
+        reasoning_text: String::new(),
         done: false,
         cancelled: true,
     }
@@ -1033,14 +1061,26 @@ fn sanitize_detail(body: &str) -> String {
         .collect()
 }
 
-fn map_status(status: u16, body: &str) -> ChatError {
+fn redact_with_key(text: &str, api_key: Option<&str>) -> String {
+    match api_key {
+        Some(key) => secrets::redact_secrets(text, &[key]),
+        None => secrets::redact_secrets(text, &[]),
+    }
+}
+
+fn sanitize_and_redact(body: &str, api_key: Option<&str>) -> String {
+    // 先脱敏再截断：避免截断恰好把密钥切半而躲过精确匹配
+    sanitize_detail(&redact_with_key(body, api_key))
+}
+
+fn map_status_redacted(status: u16, body: &str, api_key: Option<&str>) -> ChatError {
     match status {
-        400 => ChatError::BadRequest(sanitize_detail(body)),
+        400 => ChatError::BadRequest(sanitize_and_redact(body, api_key)),
         401 | 403 => ChatError::Auth,
         429 => ChatError::RateLimit,
         500..=599 => ChatError::Server(format!("HTTP {status}")),
         _ => {
-            let detail = sanitize_detail(body);
+            let detail = sanitize_and_redact(body, api_key);
             if detail.is_empty() {
                 ChatError::Server(format!("HTTP {status}"))
             } else {
@@ -1050,18 +1090,97 @@ fn map_status(status: u16, body: &str) -> ChatError {
     }
 }
 
-/// `/models` 返回的 JSON → 去空、去重、稳定排序后的模型名列表。
-///
-/// 标准 OpenAI 兼容格式是 `{"data":[{"id":"..."}]}`；部分自建网关回 `{"models":[{"id"|"name":"..."}]}`
-/// 或字符串数组，这里一并兼容，避免合法服务商拉出空列表。
-fn parse_model_ids(value: &Value) -> Vec<String> {
-    let items = value
+#[cfg(test)]
+fn map_status(status: u16, body: &str) -> ChatError {
+    map_status_redacted(status, body, None)
+}
+
+/// `/models` 非 2xx 响应：只回受控分类文案，绝不把上游原始响应体（可能回显 Bearer 密钥）透传到设置页。
+fn map_models_status(status: u16) -> ChatError {
+    match status {
+        401 | 403 => ChatError::Auth,
+        429 => ChatError::RateLimit,
+        400 => ChatError::BadRequest("请求参数被服务商拒绝（HTTP 400），请检查 Base URL 或 API Key。".to_string()),
+        404 | 405 => ChatError::Server("该地址不支持 /models 模型列表接口（HTTP 404/405），请检查 Base URL。".to_string()),
+        500..=599 => ChatError::Server(format!("HTTP {status}")),
+        _ => ChatError::Server(format!("HTTP {status}")),
+    }
+}
+
+/// 校验并解析 `/models` 返回的 JSON：
+/// - 显式拒绝 HTTP 200 里的应用层错误信封（`{"error":...}`、非 0/200 的 `code`、`success:false`、`status:"error"`）；
+/// - 必须包含可识别的 `data` 或 `models` 数组，否则报错，绝不把未知对象当成空目录返回「连接正常」；
+/// - 正常返回去空、去重、大小写不敏感稳定排序后的模型名列表。
+fn parse_models_response(value: &Value) -> Result<Vec<String>, ChatError> {
+    let Some(obj) = value.as_object() else {
+        return Err(ChatError::Server(
+            "模型列表接口返回了无法识别的格式，请检查 Base URL 是否为 OpenAI 兼容端点。".to_string(),
+        ));
+    };
+
+    if let Some(err_val) = obj.get("error") {
+        if !err_val.is_null() && *err_val != Value::Bool(false) {
+            return Err(ChatError::Server(
+                "服务商在模型列表响应中返回了错误，请检查 API Key 与 Base URL。".to_string(),
+            ));
+        }
+    }
+    if obj.get("success") == Some(&Value::Bool(false)) || obj.get("ok") == Some(&Value::Bool(false)) {
+        return Err(ChatError::Server(
+            "服务商在模型列表响应中返回了失败状态，请检查 API Key 与 Base URL。".to_string(),
+        ));
+    }
+    if let Some(status) = obj.get("status") {
+        let ok_status = match status {
+            Value::String(s) => !matches!(
+                s.trim().to_ascii_lowercase().as_str(),
+                "error" | "fail" | "failed"
+            ),
+            Value::Number(n) => {
+                n.as_i64().is_some_and(|v| matches!(v, 0 | 200))
+                    || n.as_f64().is_some_and(|v| v == 0.0 || v == 200.0)
+            }
+            Value::Bool(b) => *b,
+            Value::Null => true,
+            _ => false,
+        };
+        if !ok_status {
+            return Err(ChatError::Server(
+                "服务商在模型列表响应中返回了错误状态，请检查 API Key 与 Base URL。".to_string(),
+            ));
+        }
+    }
+    if let Some(code) = obj.get("code") {
+        let ok_code = match code {
+            Value::Number(n) => {
+                n.as_i64().is_some_and(|v| matches!(v, 0 | 200))
+                    || n.as_f64().is_some_and(|v| v == 0.0 || v == 200.0)
+            }
+            Value::String(s) => matches!(
+                s.trim().to_ascii_lowercase().as_str(),
+                "0" | "200" | "ok" | "success"
+            ),
+            Value::Null => true,
+            _ => false,
+        };
+        if !ok_code {
+            return Err(ChatError::Server(
+                "服务商在模型列表响应中返回了异常错误码，请检查 API Key 与 Base URL。".to_string(),
+            ));
+        }
+    }
+
+    let items = obj
         .get("data")
         .and_then(Value::as_array)
-        .or_else(|| value.get("models").and_then(Value::as_array));
-    let Some(items) = items else {
-        return Vec::new();
-    };
+        .or_else(|| obj.get("models").and_then(Value::as_array))
+        .ok_or_else(|| {
+            ChatError::Server(
+                "模型列表接口缺少可识别的 data/models 数组，请检查 Base URL 是否为 OpenAI 兼容端点。"
+                    .to_string(),
+            )
+        })?;
+
     let mut models: Vec<String> = items
         .iter()
         .filter_map(|item| {
@@ -1074,13 +1193,19 @@ fn parse_model_ids(value: &Value) -> Vec<String> {
         .filter(|id| !id.is_empty())
         .map(str::to_string)
         .collect();
+    if !items.is_empty() && models.is_empty() {
+        return Err(ChatError::Server(
+            "模型列表数组缺少可识别的模型 id 字段，请检查 Base URL 是否为 OpenAI 兼容端点。"
+                .to_string(),
+        ));
+    }
     models.sort_by(|a, b| {
         a.to_ascii_lowercase()
             .cmp(&b.to_ascii_lowercase())
             .then_with(|| a.cmp(b))
     });
     models.dedup();
-    models
+    Ok(models)
 }
 
 /// 获取模型列表 / 测试连接：走 `/models`，不花 token，还能顺带拿到模型名与延迟。
@@ -1100,20 +1225,21 @@ pub async fn list_models(
         if err.is_timeout() {
             ChatError::Timeout("15 秒内未收到模型列表响应".to_string())
         } else {
-            ChatError::Network(err.to_string())
+            ChatError::Network(redact_with_key(&err.to_string(), api_key))
         }
     })?;
     let status = response.status();
     if !status.is_success() {
-        let detail = response.text().await.unwrap_or_default();
-        return Err(map_status(status.as_u16(), &detail));
+        // 丢弃上游错误响应体，避免反射密钥进入设置页
+        let _ = response.text().await;
+        return Err(map_models_status(status.as_u16()));
     }
 
     let value: Value = response
         .json()
         .await
-        .map_err(|err| ChatError::Network(format!("模型列表不是合法 JSON: {err}")))?;
-    let models = parse_model_ids(&value);
+        .map_err(|_| ChatError::Server("模型列表接口返回的不是合法 JSON，请检查 Base URL。".to_string()))?;
+    let models = parse_models_response(&value)?;
 
     Ok((started.elapsed().as_millis(), models))
 }
@@ -1124,7 +1250,7 @@ mod tests {
 
     #[test]
     fn body_is_streaming_and_carries_both_messages() {
-        let body = build_body("m", "sys", "user", 0.3, None, MAX_TOKENS);
+        let body = build_body("m", "sys", "user", Some(0.3), None, MAX_TOKENS);
         assert_eq!(body["stream"], json!(true));
         assert_eq!(body["model"], json!("m"));
         assert_eq!(body["temperature"], json!(0.3));
@@ -1132,12 +1258,15 @@ mod tests {
         assert_eq!(body["messages"][0]["role"], json!("system"));
         assert_eq!(body["messages"][1]["content"], json!("user"));
         assert!(body.get("thinking").is_none(), "没传就不该凭空出现");
+
+        let omitted = build_body("kimi-k3.2-flash", "sys", "user", None, None, MAX_TOKENS);
+        assert!(omitted.get("temperature").is_none(), "固定温度模型首请求应省略 temperature");
     }
 
     #[test]
     fn reasoning_fields_are_merged_at_top_level() {
         let extra = json!({ "thinking": { "type": "disabled" } });
-        let body = build_body("deepseek-flash", "sys", "user", 0.3, Some(&extra), MAX_TOKENS);
+        let body = build_body("deepseek-flash", "sys", "user", Some(0.3), Some(&extra), MAX_TOKENS);
         assert_eq!(body["thinking"]["type"], json!("disabled"));
         assert_eq!(body["model"], json!("deepseek-flash"), "不能把原有字段冲掉");
     }
@@ -1150,10 +1279,10 @@ mod tests {
             &[
                 ChatMessage::system("sys"),
                 ChatMessage::user("p1"),
-                ChatMessage::assistant("t1"),
+                ChatMessage::assistant_with_reasoning("t1", Some("chain".into())),
                 ChatMessage::user("p2"),
             ],
-            0.3,
+            Some(0.3),
             Some(&extra),
             8192,
         );
@@ -1161,7 +1290,10 @@ mod tests {
         assert_eq!(msgs.len(), 4);
         assert_eq!(msgs[0], json!({ "role": "system", "content": "sys" }));
         assert_eq!(msgs[1], json!({ "role": "user", "content": "p1" }));
-        assert_eq!(msgs[2], json!({ "role": "assistant", "content": "t1" }));
+        assert_eq!(
+            msgs[2],
+            json!({ "role": "assistant", "content": "t1", "reasoning_content": "chain" })
+        );
         assert_eq!(msgs[3], json!({ "role": "user", "content": "p2" }));
         assert_eq!(body["max_tokens"], json!(8192));
         assert_eq!(body["thinking"]["type"], json!("disabled"));
@@ -1271,7 +1403,7 @@ mod tests {
             .timeout(Duration::from_millis(400))
             .build()
             .expect("构建客户端");
-        let body = build_body("m", "sys", "user", 0.3, None, 100);
+        let body = build_body("m", "sys", "user", Some(0.3), None, 100);
         let mut seen = String::new();
         let outcome = stream_chat(
             &client,
@@ -1293,7 +1425,7 @@ mod tests {
     async fn done_marker_is_recorded() {
         let base_url = serve_sse(vec!["a", "[DONE]"], Duration::from_millis(10), true);
         let client = reqwest::Client::builder().no_proxy().build().expect("构建客户端");
-        let body = build_body("m", "sys", "user", 0.3, None, 100);
+        let body = build_body("m", "sys", "user", Some(0.3), None, 100);
         let outcome = stream_chat(
             &client,
             &test_provider(&base_url),
@@ -1312,7 +1444,7 @@ mod tests {
     async fn dropped_stream_is_interrupted_not_unreachable() {
         let base_url = serve_sse(vec!["a", "b"], Duration::from_millis(20), false);
         let client = reqwest::Client::builder().no_proxy().build().expect("构建客户端");
-        let body = build_body("m", "sys", "user", 0.3, None, 100);
+        let body = build_body("m", "sys", "user", Some(0.3), None, 100);
         let mut seen = String::new();
         let err = stream_chat(
             &client,
@@ -1375,7 +1507,7 @@ mod tests {
     async fn ask_adaptive(base_url: &str) -> Result<ChatOutcome, ChatError> {
         let client = reqwest::Client::builder().no_proxy().build().expect("构建客户端");
         let extra = thinking_off();
-        let body = build_body("m", "sys", "user", 0.3, Some(&extra), 100);
+        let body = build_body("m", "sys", "user", Some(0.3), Some(&extra), 100);
         stream_chat_adaptive(
             &client,
             &test_provider(base_url),
@@ -1429,7 +1561,7 @@ mod tests {
     #[test]
     fn without_reasoning_only_removes_those_keys() {
         let extra = thinking_off();
-        let body = build_body("m", "sys", "user", 0.3, Some(&extra), 100);
+        let body = build_body("m", "sys", "user", Some(0.3), Some(&extra), 100);
         let plain = without_reasoning(&body, &extra);
         assert!(plain.get("thinking").is_none());
         assert_eq!(plain["model"], json!("m"));
@@ -1607,7 +1739,7 @@ mod tests {
         });
         let base_url = format!("http://127.0.0.1:{port}/v1");
         let client = reqwest::Client::builder().no_proxy().build().expect("构建客户端");
-        let body = build_body("m", "sys", "user", 0.3, None, 100);
+        let body = build_body("m", "sys", "user", Some(0.3), None, 100);
 
         // 超过 headers_timeout(80ms) 时必须直接报超时，绝不重发第二个非幂等 POST
         let err = stream_chat_with_headers_timeout(
@@ -1727,7 +1859,7 @@ mod tests {
 
         let extra = thinking_off();
         let client = reqwest::Client::builder().no_proxy().build().expect("构建客户端");
-        let body = build_body("m", "sys", "user", 0.3, Some(&extra), 100);
+        let body = build_body("m", "sys", "user", Some(0.3), Some(&extra), 100);
         let outcome = stream_chat_adaptive(&client, &provider, None, &body, Some(&extra), &mut |_| {}, None)
             .await
             .expect("带 reasoning_content 的流应正常返回");
@@ -1765,7 +1897,7 @@ mod tests {
 
         let provider = test_provider(&format!("http://127.0.0.1:{port}/v1"));
         let client = reqwest::Client::builder().no_proxy().build().expect("构建客户端");
-        let body = build_body("m", "sys", "user", 0.3, None, 100);
+        let body = build_body("m", "sys", "user", Some(0.3), None, 100);
         let result = stream_chat_with_options(
             &client,
             &provider,
@@ -1791,7 +1923,7 @@ mod tests {
         let provider = test_provider(&format!("http://127.0.0.1:{port}/v1"));
         assert!(!should_bypass_pool(&provider.base_url));
         let client = reqwest::Client::builder().no_proxy().build().expect("构建客户端");
-        let body = build_body("m", "sys", "user", 0.3, None, 100);
+        let body = build_body("m", "sys", "user", Some(0.3), None, 100);
         let result = stream_chat_with_options(
             &client,
             &provider,
@@ -1840,7 +1972,7 @@ mod tests {
 
         let provider = test_provider(&format!("http://127.0.0.1:{port}/v1"));
         let client = reqwest::Client::builder().no_proxy().build().expect("构建客户端");
-        let body = build_body("m-4k", "sys", "user", 0.3, None, 8192);
+        let body = build_body("m-4k", "sys", "user", Some(0.3), None, 8192);
 
         let first = stream_chat_adaptive(&client, &provider, None, &body, None, &mut |_| {}, None)
             .await
@@ -1899,7 +2031,7 @@ mod tests {
         let provider = test_provider(&format!("http://127.0.0.1:{port}/v1"));
         let extra = thinking_off();
         let client = reqwest::Client::builder().no_proxy().build().expect("构建客户端");
-        let body = build_body("m-strict", "sys", "user", 0.3, Some(&extra), 8192);
+        let body = build_body("m-strict", "sys", "user", Some(0.3), Some(&extra), 8192);
 
         let first = stream_chat_adaptive(&client, &provider, None, &body, Some(&extra), &mut |_| {}, None)
             .await
@@ -1940,7 +2072,7 @@ mod tests {
 
         let provider = test_provider(&format!("http://127.0.0.1:{port}/v1"));
         let client = reqwest::Client::builder().no_proxy().build().expect("构建客户端");
-        let body = build_body("m-32k", "sys", "user", 0.3, None, 8192);
+        let body = build_body("m-32k", "sys", "user", Some(0.3), None, 8192);
 
         let err = stream_chat_adaptive(&client, &provider, None, &body, None, &mut |_| {}, None)
             .await
@@ -1992,7 +2124,7 @@ mod tests {
         };
         let extra = json!({ "reasoning_effort": "low" });
         let client = reqwest::Client::builder().no_proxy().build().expect("构建客户端");
-        let body = build_body("kimi-k3.2-flash", "sys", "user", 0.3, Some(&extra), MAX_TOKENS);
+        let body = build_body("kimi-k3.2-flash", "sys", "user", Some(0.3), Some(&extra), MAX_TOKENS);
 
         let first = stream_chat_adaptive(&client, &provider, None, &body, Some(&extra), &mut |_| {}, None)
             .await
@@ -2061,7 +2193,7 @@ mod tests {
         let provider = test_provider(&format!("http://127.0.0.1:{port}/v1"));
         let extra = thinking_off();
         let client = reqwest::Client::builder().no_proxy().build().expect("构建客户端");
-        let body = build_body("m-all3", "sys", "user", 0.3, Some(&extra), 8192);
+        let body = build_body("m-all3", "sys", "user", Some(0.3), Some(&extra), 8192);
 
         let first = stream_chat_adaptive(&client, &provider, None, &body, Some(&extra), &mut |_| {}, None)
             .await
@@ -2083,15 +2215,18 @@ mod tests {
     }
 
     #[test]
-    fn temperature_rejection_classifier_is_strict() {
+    fn temperature_rejection_classifier_handles_plain_and_localized_wording() {
         assert!(looks_like_temperature_rejection(&ChatError::BadRequest(
             r#"{"error":{"message":"invalid temperature: only 1 is allowed for this model"}}"#.into()
         )));
         assert!(looks_like_temperature_rejection(&ChatError::BadRequest(
-            r#"{"error":{"message":"Unsupported parameter: 'temperature' is not supported"}}"#.into()
+            r#"{"error":{"message":"temperature is not configurable on this model"}}"#.into()
         )));
         assert!(looks_like_temperature_rejection(&ChatError::BadRequest(
-            r#"{"error":{"message":"temperature does not support 0.3; only default (1) is allowed"}}"#.into()
+            r#"{"error":{"message":"该模型不支持自定义温度参数，请使用默认值"}}"#.into()
+        )));
+        assert!(looks_like_temperature_rejection(&ChatError::BadRequest(
+            r#"{"error":{"message":"Unsupported parameter: 'temperature' is not supported"}}"#.into()
         )));
         assert!(!looks_like_temperature_rejection(&ChatError::BadRequest(
             r#"{"error":{"message":"upstream gateway glitch","type":"invalid_request_error"}}"#.into()
@@ -2099,10 +2234,13 @@ mod tests {
         assert!(!looks_like_temperature_rejection(&ChatError::BadRequest(
             r#"{"error":{"message":"unknown field thinking"}}"#.into()
         )));
+        assert!(!looks_like_temperature_rejection(&ChatError::BadRequest(
+            r#"{"error":{"message":"context length exceeded for temperature prompt"}}"#.into()
+        )));
     }
 
     #[test]
-    fn parse_model_ids_normalizes_dedupes_and_sorts() {
+    fn parse_models_response_normalizes_and_rejects_error_envelopes_or_unknown_shapes() {
         let openai = json!({
             "object": "list",
             "data": [
@@ -2114,7 +2252,7 @@ mod tests {
             ]
         });
         assert_eq!(
-            parse_model_ids(&openai),
+            parse_models_response(&openai).expect("合法 OpenAI 列表"),
             vec!["Kimi-K3", "kimi-k3.1-pro", "kimi-k3.2-flash"]
         );
 
@@ -2126,9 +2264,45 @@ mod tests {
             ]
         });
         assert_eq!(
-            parse_model_ids(&fallback),
+            parse_models_response(&fallback).expect("合法 models 数组"),
             vec!["deepseek-r1:8b", "llama3.2:latest", "qwen2.5:14b"]
         );
+
+        // 合法空目录允许解析为空 vec（由上层 test_connection 标成 model_verified=false）
+        assert_eq!(
+            parse_models_response(&json!({"object": "list", "data": []})).expect("合法空列表"),
+            Vec::<String>::new()
+        );
+
+        // 应用层错误信封与未知结构一律拒绝
+        assert!(parse_models_response(&json!({"error": {"message": "denied"}})).is_err());
+        assert!(parse_models_response(&json!({"code": 401, "data": []})).is_err());
+        assert!(parse_models_response(&json!({"success": false, "data": []})).is_err());
+        assert!(parse_models_response(&json!({"ok": false, "data": []})).is_err());
+        assert!(parse_models_response(&json!({"status": "error", "data": []})).is_err());
+        assert!(parse_models_response(&json!({"status": 401, "data": []})).is_err());
+        assert!(parse_models_response(&json!({"data": [{"error": "denied"}]})).is_err());
+        assert!(parse_models_response(&json!({"data": [{"foo": "bar"}]})).is_err());
+        assert!(parse_models_response(&json!({"data": [1, 2, 3]})).is_err());
+        assert!(parse_models_response(&json!({"data": [{"id": "  "}]})).is_err());
+        assert_eq!(
+            parse_models_response(&json!({"code": 200.0, "status": 200, "data": [{"id": "m1"}]})).expect("200.0 正常码应放行"),
+            vec!["m1"]
+        );
+        assert!(parse_models_response(&json!({"hello": "world"})).is_err());
+        assert!(parse_models_response(&json!([])).is_err());
+    }
+
+    #[test]
+    fn chat_error_redacts_reflected_api_key() {
+        let secret = "REFLECT-MARKER-SECRET-9911";
+        let err = map_status_redacted(
+            400,
+            &format!(r#"{{"error":{{"message":"invalid token {secret} in Bearer {secret}"}}}}"#),
+            Some(secret),
+        );
+        assert!(!err.message().contains(secret), "{}", err.message());
+        assert!(err.message().contains("[REDACTED]"), "{}", err.message());
     }
 
     #[tokio::test]
@@ -2203,7 +2377,7 @@ mod tests {
         let provider = test_provider(&format!("http://127.0.0.1:{port}/v1"));
         let extra = thinking_off();
         let client = reqwest::Client::builder().no_proxy().build().expect("构建客户端");
-        let body = build_body("m-2k", "sys", "user", 0.3, Some(&extra), 8192);
+        let body = build_body("m-2k", "sys", "user", Some(0.3), Some(&extra), 8192);
 
         let err = stream_chat_adaptive(&client, &provider, None, &body, Some(&extra), &mut |_| {}, None)
             .await
@@ -2255,7 +2429,7 @@ mod tests {
 
         let provider = test_provider(&format!("http://127.0.0.1:{port}/v1"));
         let client = reqwest::Client::builder().no_proxy().build().expect("构建客户端");
-        let body = build_body("m-cancel", "sys", "user", 0.3, None, MAX_TOKENS);
+        let body = build_body("m-cancel", "sys", "user", Some(0.3), None, MAX_TOKENS);
         let check = || cancelled.load(Ordering::SeqCst);
 
         let outcome = stream_chat_adaptive(&client, &provider, None, &body, None, &mut |_| {}, Some(&check))

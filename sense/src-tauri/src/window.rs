@@ -3,6 +3,7 @@
 //! 所有窗口操作都在 Rust 侧完成；前端只调这里的命令（`hide_window`、`quit_app`、`toggle_zoom`、
 //! `get_window_frame`、`set_window_frame`），不直接调窗口 API，所以也不需要窗口写权限。
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -432,10 +433,11 @@ pub fn hotkey_hint(state: tauri::State<'_, HotkeyState>) -> String {
     state.display("lookup").unwrap_or_default()
 }
 
-/// 记录窗口最近一次被显示的时刻，用于失焦宽限。
+/// 记录窗口最近一次被显示的时刻，用于失焦宽限，以及原生模态窗打开期间暂停失焦隐藏。
 #[derive(Default)]
 pub struct WindowState {
     shown_at: Mutex<Option<Instant>>,
+    modal_depth: AtomicUsize,
 }
 
 impl WindowState {
@@ -452,6 +454,65 @@ impl WindowState {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .to_owned()
+    }
+
+    pub fn enter_modal(&self) -> usize {
+        self.modal_depth.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    pub fn leave_modal(&self) -> usize {
+        let mut current = self.modal_depth.load(Ordering::SeqCst);
+        loop {
+            let next = current.saturating_sub(1);
+            match self.modal_depth.compare_exchange(
+                current,
+                next,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => return next,
+                Err(actual) => current = actual,
+            }
+        }
+    }
+
+    pub fn is_modal_open(&self) -> bool {
+        self.modal_depth.load(Ordering::SeqCst) > 0
+    }
+}
+
+/// 弹出原生系统弹窗（如 API Key 输入框）期间抑制主窗失焦自动隐藏与置顶遮挡，离开作用域自动恢复。
+pub struct MainModalGuard<'a> {
+    app: &'a AppHandle,
+}
+
+impl<'a> MainModalGuard<'a> {
+    pub fn enter(app: &'a AppHandle) -> Self {
+        let depth = app
+            .try_state::<WindowState>()
+            .map(|state| state.enter_modal())
+            .unwrap_or(1);
+        if depth == 1 {
+            if let Some(window) = app.get_webview_window(MAIN_WINDOW) {
+                let _ = window.set_always_on_top(false);
+            }
+        }
+        Self { app }
+    }
+}
+
+impl Drop for MainModalGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(state) = self.app.try_state::<WindowState>() {
+            // 先刷新 shown_at，确保 modal_depth 归零瞬间即使收到滞后的 Focused(false) 也落在宽限期内
+            state.mark_shown();
+            if state.leave_modal() == 0 {
+                if let Some(window) = self.app.get_webview_window(MAIN_WINDOW) {
+                    let _ = window.set_always_on_top(true);
+                }
+                show(self.app);
+            }
+        }
     }
 }
 
@@ -533,10 +594,16 @@ pub fn toggle(app: &AppHandle) {
     }
 }
 
-/// 失焦回调：宽限期内延迟复查，其余情况立即隐藏。
+/// 失焦回调：原生弹窗打开期间不隐藏；宽限期内延迟复查，其余情况立即隐藏。
 pub fn on_blur(app: &AppHandle) {
     // 仅本机验证用：截图/录屏时进程会被抢焦点，窗口会立刻藏起来。
     if dev_flag("SENSE_NO_AUTOHIDE") {
+        return;
+    }
+    if app
+        .try_state::<WindowState>()
+        .is_some_and(|state| state.is_modal_open())
+    {
         return;
     }
 
@@ -550,6 +617,12 @@ pub fn on_blur(app: &AppHandle) {
         BlurAction::HideAfter(delay) => {
             std::thread::spawn(move || {
                 std::thread::sleep(delay + Duration::from_millis(20));
+                if app
+                    .try_state::<WindowState>()
+                    .is_some_and(|state| state.is_modal_open())
+                {
+                    return;
+                }
                 let Some(window) = app.get_webview_window(MAIN_WINDOW) else {
                     return;
                 };

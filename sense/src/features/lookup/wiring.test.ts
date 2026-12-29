@@ -134,8 +134,10 @@ describe("设置页换了模型，学习笔记作废", () => {
 
   it("切换服务：作废；保存配置：只有正在用的、地址或模型真的变了才作废，来一趟设置不重新花钱", () => {
     expect(settings).toContain("await api.setActiveProvider(selected.id); forgetStudyNotes();");
-    // 和「没保存」的提示用同一个比法：末尾多个斜杠、空格，存下来是一样的，不算换
-    expect(settings).toContain('if (selected.active && isUnsavedForm(selected, { baseUrl, model, key: "" })) forgetStudyNotes();');
+    // 和「没保存」的提示用同一个比法：末尾多个斜杠、空格，存下来是一样的，不算换；并按实际落盘的 effectiveBaseUrl/effectiveModel 判断
+    expect(settings).toContain(
+      'if (selected.active && isUnsavedForm(selected, { baseUrl: effectiveBaseUrl, model: effectiveModel, key: "" })) forgetStudyNotes();',
+    );
     expect(settings.match(/forgetStudyNotes\(\)/g)).toHaveLength(2);
   });
 });

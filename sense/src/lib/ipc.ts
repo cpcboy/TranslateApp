@@ -10,11 +10,13 @@ export type ProviderView = {
   model: string;
   requires_key: boolean;
   key_masked: string | null;
+  key_base_url: string | null;
   active: boolean;
 };
 
 export type TestResult = {
   ok: boolean;
+  model_verified: boolean;
   model: string;
   latency_ms: number;
   message: string;
@@ -24,6 +26,16 @@ export type TestResult = {
 export type ProviderModelsResult = {
   models: string[];
   latency_ms: number;
+};
+
+export type PromptKeyResult =
+  | { action: "saved"; mask: string; base_url: string }
+  | { action: "draft"; draft_id: string; mask: string; base_url: string }
+  | { action: "cancelled" };
+
+export type CommitDraftResult = {
+  mask: string;
+  base_url: string;
 };
 
 export type LookupResult = {
@@ -332,22 +344,29 @@ export const api = {
   saveProvider: (id: string, baseUrl: string, model: string) =>
     invoke<void>("save_provider", { id, baseUrl, model }),
   setActiveProvider: (id: string) => invoke<void>("set_active_provider", { id }),
-  setApiKey: (id: string, key: string) => invoke<string>("set_api_key", { id, key }),
+  /** 呼出原生 macOS 安全密钥弹窗（明文 Key 绝不进入 WebView 或 IPC） */
+  promptApiKey: (id: string, baseUrl: string, defaultMode: "save" | "draft" = "save") =>
+    invoke<PromptKeyResult>("prompt_api_key", { id, baseUrl, defaultMode }),
+  /** 将 Rust 内存中的临时测试 Key（按不透明 draftId）正式写入系统钥匙串并同步绑定地址 */
+  commitDraftApiKey: (id: string, baseUrl: string, draftId: string) =>
+    invoke<CommitDraftResult>("commit_draft_api_key", { id, baseUrl, draftId }),
+  /** 立即丢弃 Rust 内存中的临时测试 Key */
+  discardDraftApiKey: (draftId: string) => invoke<void>("discard_draft_api_key", { draftId }),
   clearApiKey: (id: string) => invoke<void>("clear_api_key", { id }),
-  /** 从服务商动态拉取全部可用模型（走 GET /models，不花 token，不落盘） */
-  fetchProviderModels: (id: string, form?: { baseUrl?: string; key?: string }) =>
+  /** 从服务商动态拉取全部可用模型（走 GET /models，不花 token，不落盘；临时 Key 仅传不透明 draftId） */
+  fetchProviderModels: (id: string, form?: { baseUrl?: string; draftId?: string | null }) =>
     invoke<ProviderModelsResult>("fetch_provider_models", {
       id,
       baseUrl: form?.baseUrl !== undefined ? form.baseUrl : null,
-      key: form?.key?.trim() ? form.key : null,
+      draftId: form?.draftId?.trim() ? form.draftId : null,
     }),
-  /** 测的是表单里当前的值（都不落盘）；key 只在这一次请求里用，空串当没填 */
-  testConnection: (id: string, form: { baseUrl: string; model: string; key?: string }) =>
+  /** 测的是表单里当前的值（都不落盘）；临时 Key 仅传不透明 draftId */
+  testConnection: (id: string, form: { baseUrl: string; model: string; draftId?: string | null }) =>
     invoke<TestResult>("test_connection", {
       id,
       baseUrl: form.baseUrl,
       model: form.model,
-      key: form.key || null,
+      draftId: form.draftId?.trim() ? form.draftId : null,
     }),
   lookup: (args: LookupArgs) => invoke<LookupResult>("lookup", { req: { ...args } }),
   hotkeyHint: () => invoke<string>("hotkey_hint"),

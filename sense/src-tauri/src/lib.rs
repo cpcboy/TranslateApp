@@ -157,6 +157,7 @@ pub fn run() {
         .manage(window::HotkeyState::default())
         .manage(capture::CaptureState::default())
         .manage(updater::UpdateState::default())
+        .manage(secrets::DraftKeyStore::default())
         .invoke_handler(tauri::generate_handler![
             window::hide_window,
             window::quit_app,
@@ -167,7 +168,9 @@ pub fn run() {
             commands::settings::list_providers,
             commands::settings::save_provider,
             commands::settings::set_active_provider,
-            commands::settings::set_api_key,
+            commands::settings::prompt_api_key,
+            commands::settings::commit_draft_api_key,
+            commands::settings::discard_draft_api_key,
             commands::settings::clear_api_key,
             commands::settings::fetch_provider_models,
             commands::settings::test_connection,

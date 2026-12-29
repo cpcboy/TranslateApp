@@ -397,7 +397,15 @@ pub async fn speak_text(
 ) -> Result<SpeakResult, String> {
     let voice = speech_voice(app.clone())?;
     let provider = provider_registry::active(&app)?;
-    let (url, key) = match access(&provider, voice, &lang, secrets::get_key)? {
+    let (url, key) = match access(&provider, voice, &lang, |_| {
+        match secrets::key_for_app(&app, &provider) {
+            Ok(key) => Ok(key),
+            Err(secrets::BoundKeyError::Missing | secrets::BoundKeyError::DestinationMismatch { .. }) => {
+                Ok(None)
+            }
+            Err(secrets::BoundKeyError::Keychain(err)) => Err(err),
+        }
+    })? {
         Access::DeepSeek { url, key } => (url, key),
         Access::System(reason) => return Ok(use_system(reason)),
     };

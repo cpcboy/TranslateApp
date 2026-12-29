@@ -42,13 +42,15 @@ async fn ask(
     max_tokens: u32,
 ) -> Result<openai_compat::ChatOutcome, String> {
     let provider = provider_registry::active(app)?;
-    let key = secrets::key_for(&provider)?;
+    let key = secrets::key_for_app(app, &provider).map_err(|err| err.message())?;
     let reasoning = provider_registry::reasoning_fields_for(&provider.id, &provider.model);
+    let temp = provider_registry::supports_custom_temperature(&provider.id, &provider.model)
+        .then_some(temperature);
     let body = openai_compat::build_body(
         &provider.model,
         system,
         user,
-        temperature,
+        temp,
         reasoning.as_ref(),
         max_tokens,
     );

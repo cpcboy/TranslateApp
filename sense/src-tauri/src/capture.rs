@@ -2205,8 +2205,8 @@ fn shift_into(x: f64, y: f64, w: f64, h: f64, bounds: (f64, f64, f64, f64)) -> (
     (x - fitted_x, y - fitted_y)
 }
 
-/// 找到 OCR sidecar：打包后在主程序旁边，dev 时在 src-tauri/binaries/。
-fn ocr_binary() -> Result<PathBuf, String> {
+/// 找到 OCR / 原生弹窗 sidecar：打包后在主程序旁边，dev 时在 src-tauri/binaries/。
+pub(crate) fn ocr_binary() -> Result<PathBuf, String> {
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
             let sibling = dir.join("sense-ocr");
@@ -2257,7 +2257,7 @@ const OCR_TIMEOUT: Duration = Duration::from_secs(60);
 ///
 /// 管道放到线程里读：子进程输出多了会把管道写满，不读它就永远退不出来；
 /// 超时就杀掉并回收，不留僵尸进程。
-fn run_with_timeout(mut command: Command, timeout: Duration) -> Result<(bool, Vec<u8>, Vec<u8>), String> {
+pub(crate) fn run_with_timeout(mut command: Command, timeout: Duration) -> Result<(bool, Vec<u8>, Vec<u8>), String> {
     use std::io::Read;
     use std::process::Stdio;
 
@@ -3063,7 +3063,9 @@ async fn ask_model(
     cancel: Option<openai_compat::CancelCheck<'_>>,
     on_text: &mut (dyn FnMut(&str) + Send),
 ) -> Result<(protocol::Reply, u128, usize, usize), String> {
-    let body = openai_compat::build_body(&provider.model, system, &user, 0.2, reasoning, openai_compat::MAX_TOKENS);
+    let temp = provider_registry::supports_custom_temperature(&provider.id, &provider.model)
+        .then_some(0.2);
+    let body = openai_compat::build_body(&provider.model, system, &user, temp, reasoning, openai_compat::MAX_TOKENS);
     let mut acc = String::new();
     let outcome = openai_compat::stream_chat_adaptive(
         client,
@@ -3162,15 +3164,7 @@ async fn translate_blocks(
     retranslate: Option<(u64, u64)>,
 ) -> Result<TranslateStats, String> {
     let provider = provider_registry::active(app)?;
-    let key = if provider.requires_key {
-        match secrets::get_key(&provider.id)? {
-            Some(key) => Some(key),
-            // 没 Key 就别发请求：发出去只会拿到 401，提示会变成误导人的「Key 无效」
-            None => return Err("还没填 API Key，去「设置」里填一个".to_string()),
-        }
-    } else {
-        None
-    };
+    let key = secrets::key_for_app(app, &provider).map_err(|err| err.message())?;
 
     let system = capture_system_prompt_for(target.name, mixed);
     // 上下文由「整屏一起送 + 先通读再翻」的提示词保证，不靠思维链。

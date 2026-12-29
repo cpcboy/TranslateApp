@@ -1,5 +1,15 @@
 export function normalizeBaseUrl(url: string): string {
-  return url.trim().replace(/\/+$/, "");
+  const trimmed = url.trim();
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+      parsed.hash = "";
+      return parsed.href.replace(/\/+$/, "");
+    }
+  } catch {
+    /* 非完整 URL 时保留简单规整 */
+  }
+  return trimmed.replace(/\/+$/, "");
 }
 
 /** 表单里的值和已保存的配置不一样吗。「测试连接」据此注明「测的是还没保存的值」。 */
@@ -14,14 +24,26 @@ export function isUnsavedForm(
   );
 }
 
+/** 已保存的 API Key 是否严格绑定到当前显示的 `baseUrl`（不同区域或网关路径视为未绑定）。 */
+export function isKeyBoundToUrl(
+  saved: { key_masked: string | null; key_base_url?: string | null; base_url: string },
+  baseUrl: string,
+): boolean {
+  if (!saved.key_masked) return false;
+  const bound = normalizeBaseUrl(saved.key_base_url ?? saved.base_url);
+  const current = normalizeBaseUrl(baseUrl);
+  return bound !== "" && bound === current;
+}
+
 /** Kimi 官方的两个独立区域接入点（中国站与国际站的 API Key 互不通用）。 */
 export const KIMI_ENDPOINTS = [
   { label: "中国站 (.cn)", baseUrl: "https://api.moonshot.cn/v1" },
   { label: "国际站 (.ai)", baseUrl: "https://api.moonshot.ai/v1" },
 ] as const;
 
-export function modelCacheKey(providerId: string, baseUrl: string): string {
-  return `${providerId}\n${normalizeBaseUrl(baseUrl)}`;
+/** 以非敏感账号版本号隔离不同账号的已保存模型缓存。 */
+export function modelCacheKey(providerId: string, baseUrl: string, accountRev = 0): string {
+  return `${providerId}\n${normalizeBaseUrl(baseUrl)}\n${accountRev}`;
 }
 
 /** 过滤服务商返回的模型列表：关键词为空时返回全部，否则大小写不敏感子串匹配。 */
