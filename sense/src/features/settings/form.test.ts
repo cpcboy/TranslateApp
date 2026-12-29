@@ -54,6 +54,27 @@ describe("模型列表与地址绑定辅助函数", () => {
       ),
     ).toBe(false);
     expect(isKeyBoundToUrl({ key_masked: null, key_base_url: null, base_url: "https://api.moonshot.cn/v1" }, "https://api.moonshot.cn/v1")).toBe(false);
+    // 旧版升级记录（有 key_masked 但没有显式 key_base_url）绝不靠 base_url 猜测已绑定
+    expect(
+      isKeyBoundToUrl(
+        { key_masked: "sk-****old1", key_base_url: null, base_url: "https://api.moonshot.cn/v1" },
+        "https://api.moonshot.cn/v1",
+      ),
+    ).toBe(false);
+    // 显式非 bound 状态（legacy_unconfirmed / conflict / damaged）一律判未绑定
+    for (const key_status of ["legacy_unconfirmed", "conflict", "damaged"] as const) {
+      expect(
+        isKeyBoundToUrl(
+          {
+            key_masked: "sk-****1111",
+            key_base_url: "https://api.moonshot.cn/v1",
+            key_status,
+            base_url: "https://api.moonshot.cn/v1",
+          },
+          "https://api.moonshot.cn/v1",
+        ),
+      ).toBe(false);
+    }
   });
 
   it("KIMI_ENDPOINTS 包含中国站与国际站两个官方接入点", () => {

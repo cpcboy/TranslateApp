@@ -14,6 +14,8 @@ const VISIBLE_SCROLLBAR =
 export type ModelPickerProps = {
   model: string;
   onChange: (value: string) => void;
+  /** 从服务商下拉列表点选某个模型时的回调（用于区分账号目录点选与手动输入）。 */
+  onPick?: (value: string) => void;
   models: readonly string[];
   fetched: boolean;
   loading: boolean;
@@ -38,6 +40,7 @@ export type ModelPickerProps = {
 export function ModelPicker({
   model,
   onChange,
+  onPick,
   models,
   fetched,
   loading,
@@ -197,7 +200,7 @@ export function ModelPicker({
                     aria-selected={active}
                     onClick={() => {
                       if (disabled) return;
-                      onChange(item);
+                      (onPick ?? onChange)(item);
                       onOpenChange(false);
                     }}
                     className={cn(

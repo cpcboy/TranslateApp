@@ -153,7 +153,11 @@ pub async fn lookup(
                 secrets::BoundKeyError::Missing.message(),
             ))
         }
-        Err(err @ secrets::BoundKeyError::DestinationMismatch { .. }) => {
+        Err(
+            err @ (secrets::BoundKeyError::DestinationMismatch { .. }
+            | secrets::BoundKeyError::UnconfirmedLegacy
+            | secrets::BoundKeyError::AccountConflict),
+        ) => {
             return Err(LookupError::new("no_key", err.message()))
         }
         Err(secrets::BoundKeyError::Keychain(err)) => {

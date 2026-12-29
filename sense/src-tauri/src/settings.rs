@@ -92,13 +92,6 @@ where
     update_at(&path, mutate)
 }
 
-/// 取一个字符串字段，类型不对就当没有。
-pub fn get_string(app: &AppHandle, key: &str) -> Option<String> {
-    read_value(app)
-        .ok()
-        .and_then(|value| value.get(key).and_then(Value::as_str).map(str::to_string))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

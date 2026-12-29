@@ -62,6 +62,8 @@ pub fn client_for(base_url: &str) -> &'static reqwest::Client {
     LOOPBACK_CLIENT.get_or_init(|| {
         reqwest::Client::builder()
             .no_proxy()
+            // 禁止自动跟随重定向：防止同源网关 301/302/307/308 把 Authorization 头转发到未确认的兄弟路径
+            .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(4))
             // 同 http_client：只管非流式请求，流式请求单独放宽
             .timeout(Duration::from_secs(180))
@@ -78,6 +80,7 @@ pub fn fresh_client_for(base_url: &str) -> &'static reqwest::Client {
         return FRESH_LOOPBACK_CLIENT.get_or_init(|| {
             reqwest::Client::builder()
                 .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
                 .connect_timeout(Duration::from_secs(4))
                 .timeout(Duration::from_secs(180))
                 .pool_max_idle_per_host(0)
@@ -87,6 +90,7 @@ pub fn fresh_client_for(base_url: &str) -> &'static reqwest::Client {
     }
     FRESH_HTTP_CLIENT.get_or_init(|| {
         reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(4))
             .timeout(Duration::from_secs(180))
             .pool_max_idle_per_host(0)
@@ -98,6 +102,8 @@ pub fn fresh_client_for(base_url: &str) -> &'static reqwest::Client {
 pub fn http_client() -> &'static reqwest::Client {
     HTTP_CLIENT.get_or_init(|| {
         reqwest::Client::builder()
+            // 禁止自动跟随重定向：避免同源网关重定向将 Bearer Key 转发给另一路径账号
+            .redirect(reqwest::redirect::Policy::none())
             // 连接要快。180 秒总时限只管非流式请求（/models 等）：reqwest 的 timeout 管到
             // 响应体读完，流式请求会按 max_tokens 单独放宽，见 openai_compat::stream_deadline。
             .connect_timeout(Duration::from_secs(4))
@@ -169,6 +175,7 @@ pub fn run() {
             commands::settings::save_provider,
             commands::settings::set_active_provider,
             commands::settings::prompt_api_key,
+            commands::settings::confirm_legacy_api_key,
             commands::settings::commit_draft_api_key,
             commands::settings::discard_draft_api_key,
             commands::settings::clear_api_key,

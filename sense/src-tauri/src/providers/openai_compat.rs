@@ -1075,6 +1075,9 @@ fn sanitize_and_redact(body: &str, api_key: Option<&str>) -> String {
 
 fn map_status_redacted(status: u16, body: &str, api_key: Option<&str>) -> ChatError {
     match status {
+        300..=399 => ChatError::Server(format!(
+            "服务商返回了重定向（HTTP {status}），为防止密钥转发至未确认路径已中止，请将 Base URL 更新为最终地址。"
+        )),
         400 => ChatError::BadRequest(sanitize_and_redact(body, api_key)),
         401 | 403 => ChatError::Auth,
         429 => ChatError::RateLimit,
@@ -1098,6 +1101,9 @@ fn map_status(status: u16, body: &str) -> ChatError {
 /// `/models` 非 2xx 响应：只回受控分类文案，绝不把上游原始响应体（可能回显 Bearer 密钥）透传到设置页。
 fn map_models_status(status: u16) -> ChatError {
     match status {
+        300..=399 => ChatError::Server(format!(
+            "服务商返回了重定向（HTTP {status}），为防止密钥转发至未确认路径已中止，请将 Base URL 更新为最终地址。"
+        )),
         401 | 403 => ChatError::Auth,
         429 => ChatError::RateLimit,
         400 => ChatError::BadRequest("请求参数被服务商拒绝（HTTP 400），请检查 Base URL 或 API Key。".to_string()),
@@ -1107,11 +1113,97 @@ fn map_models_status(status: u16) -> ChatError {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelsListOutcome {
+    pub latency_ms: u128,
+    pub models: Vec<String>,
+    /// 当响应携带无法确定成功/失败的模糊 `status` 文本时为 `true`，避免在连接测试里误标绿字「连接正常」。
+    pub status_ambiguous: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EnvelopeStatus {
+    Ok,
+    Ambiguous,
+    Error,
+}
+
+fn is_ok_number(n: &serde_json::Number) -> bool {
+    n.as_i64().is_some_and(|v| matches!(v, 0 | 200))
+        || n.as_f64().is_some_and(|v| v == 0.0 || v == 200.0)
+}
+
+fn classify_status_field(value: &Value, allow_ambiguous_string: bool) -> EnvelopeStatus {
+    match value {
+        Value::Null => EnvelopeStatus::Ok,
+        Value::Bool(true) => EnvelopeStatus::Ok,
+        Value::Bool(false) => EnvelopeStatus::Error,
+        Value::Number(n) => {
+            if is_ok_number(n) {
+                EnvelopeStatus::Ok
+            } else {
+                EnvelopeStatus::Error
+            }
+        }
+        Value::String(raw) => {
+            let s = raw.trim().to_ascii_lowercase();
+            if s.is_empty() {
+                return EnvelopeStatus::Error;
+            }
+            if let Ok(num) = s.parse::<f64>() {
+                if num.is_finite() {
+                    return if num == 0.0 || num == 200.0 {
+                        EnvelopeStatus::Ok
+                    } else {
+                        EnvelopeStatus::Error
+                    };
+                }
+            }
+            if matches!(
+                s.as_str(),
+                "0" | "200" | "ok" | "success" | "succeeded" | "healthy" | "active" | "valid"
+            ) {
+                return EnvelopeStatus::Ok;
+            }
+            if [
+                "error",
+                "err",
+                "fail",
+                "unauth",
+                "forbid",
+                "denied",
+                "deny",
+                "reject",
+                "invalid",
+                "expir",
+                "block",
+                "disabl",
+                "limit",
+                "timeout",
+                "unavail",
+                "bad_request",
+                "not_found",
+            ]
+            .iter()
+            .any(|kw| s.contains(kw))
+            {
+                return EnvelopeStatus::Error;
+            }
+            if allow_ambiguous_string {
+                EnvelopeStatus::Ambiguous
+            } else {
+                EnvelopeStatus::Error
+            }
+        }
+        _ => EnvelopeStatus::Error,
+    }
+}
+
 /// 校验并解析 `/models` 返回的 JSON：
-/// - 显式拒绝 HTTP 200 里的应用层错误信封（`{"error":...}`、非 0/200 的 `code`、`success:false`、`status:"error"`）；
-/// - 必须包含可识别的 `data` 或 `models` 数组，否则报错，绝不把未知对象当成空目录返回「连接正常」；
-/// - 正常返回去空、去重、大小写不敏感稳定排序后的模型名列表。
-fn parse_models_response(value: &Value) -> Result<Vec<String>, ChatError> {
+/// - 显式拒绝 HTTP 200 里的应用层错误信封（`{"error":...}`、非 0/200 的数字或字符串 `code`/`status`、`success:false`、`ok:false`、错误文本如 `"unauthorized"` / `"403"`）；
+/// - 无法判定成功与否的模糊字符串 `status` 标记为 `status_ambiguous = true`（不标绿字已校验）；
+/// - 必须包含可识别的 `data` 或 `models` 数组，且非空数组必须至少解析出 1 个合法模型 ID。
+fn parse_models_response(value: &Value) -> Result<(Vec<String>, bool), ChatError> {
     let Some(obj) = value.as_object() else {
         return Err(ChatError::Server(
             "模型列表接口返回了无法识别的格式，请检查 Base URL 是否为 OpenAI 兼容端点。".to_string(),
@@ -1130,40 +1222,23 @@ fn parse_models_response(value: &Value) -> Result<Vec<String>, ChatError> {
             "服务商在模型列表响应中返回了失败状态，请检查 API Key 与 Base URL。".to_string(),
         ));
     }
+
+    let mut status_ambiguous = false;
     if let Some(status) = obj.get("status") {
-        let ok_status = match status {
-            Value::String(s) => !matches!(
-                s.trim().to_ascii_lowercase().as_str(),
-                "error" | "fail" | "failed"
-            ),
-            Value::Number(n) => {
-                n.as_i64().is_some_and(|v| matches!(v, 0 | 200))
-                    || n.as_f64().is_some_and(|v| v == 0.0 || v == 200.0)
+        match classify_status_field(status, true) {
+            EnvelopeStatus::Ok => {}
+            EnvelopeStatus::Ambiguous => {
+                status_ambiguous = true;
             }
-            Value::Bool(b) => *b,
-            Value::Null => true,
-            _ => false,
-        };
-        if !ok_status {
-            return Err(ChatError::Server(
-                "服务商在模型列表响应中返回了错误状态，请检查 API Key 与 Base URL。".to_string(),
-            ));
+            EnvelopeStatus::Error => {
+                return Err(ChatError::Server(
+                    "服务商在模型列表响应中返回了错误状态，请检查 API Key 与 Base URL。".to_string(),
+                ));
+            }
         }
     }
     if let Some(code) = obj.get("code") {
-        let ok_code = match code {
-            Value::Number(n) => {
-                n.as_i64().is_some_and(|v| matches!(v, 0 | 200))
-                    || n.as_f64().is_some_and(|v| v == 0.0 || v == 200.0)
-            }
-            Value::String(s) => matches!(
-                s.trim().to_ascii_lowercase().as_str(),
-                "0" | "200" | "ok" | "success"
-            ),
-            Value::Null => true,
-            _ => false,
-        };
-        if !ok_code {
+        if classify_status_field(code, false) != EnvelopeStatus::Ok {
             return Err(ChatError::Server(
                 "服务商在模型列表响应中返回了异常错误码，请检查 API Key 与 Base URL。".to_string(),
             ));
@@ -1205,7 +1280,7 @@ fn parse_models_response(value: &Value) -> Result<Vec<String>, ChatError> {
             .then_with(|| a.cmp(b))
     });
     models.dedup();
-    Ok(models)
+    Ok((models, status_ambiguous))
 }
 
 /// 获取模型列表 / 测试连接：走 `/models`，不花 token，还能顺带拿到模型名与延迟。
@@ -1213,7 +1288,7 @@ pub async fn list_models(
     client: &reqwest::Client,
     provider: &Provider,
     api_key: Option<&str>,
-) -> Result<(u128, Vec<String>), ChatError> {
+) -> Result<ModelsListOutcome, ChatError> {
     let url = format!("{}/models", provider.base_url.trim_end_matches('/'));
     let mut request = client.get(&url).timeout(Duration::from_secs(15));
     if let Some(key) = api_key {
@@ -1239,9 +1314,13 @@ pub async fn list_models(
         .json()
         .await
         .map_err(|_| ChatError::Server("模型列表接口返回的不是合法 JSON，请检查 Base URL。".to_string()))?;
-    let models = parse_models_response(&value)?;
+    let (models, status_ambiguous) = parse_models_response(&value)?;
 
-    Ok((started.elapsed().as_millis(), models))
+    Ok(ModelsListOutcome {
+        latency_ms: started.elapsed().as_millis(),
+        models,
+        status_ambiguous,
+    })
 }
 
 #[cfg(test)]
@@ -2253,7 +2332,14 @@ mod tests {
         });
         assert_eq!(
             parse_models_response(&openai).expect("合法 OpenAI 列表"),
-            vec!["Kimi-K3", "kimi-k3.1-pro", "kimi-k3.2-flash"]
+            (
+                vec![
+                    "Kimi-K3".to_string(),
+                    "kimi-k3.1-pro".to_string(),
+                    "kimi-k3.2-flash".to_string()
+                ],
+                false
+            )
         );
 
         let fallback = json!({
@@ -2265,29 +2351,45 @@ mod tests {
         });
         assert_eq!(
             parse_models_response(&fallback).expect("合法 models 数组"),
-            vec!["deepseek-r1:8b", "llama3.2:latest", "qwen2.5:14b"]
+            (
+                vec![
+                    "deepseek-r1:8b".to_string(),
+                    "llama3.2:latest".to_string(),
+                    "qwen2.5:14b".to_string()
+                ],
+                false
+            )
         );
 
         // 合法空目录允许解析为空 vec（由上层 test_connection 标成 model_verified=false）
         assert_eq!(
             parse_models_response(&json!({"object": "list", "data": []})).expect("合法空列表"),
-            Vec::<String>::new()
+            (Vec::<String>::new(), false)
         );
 
-        // 应用层错误信封与未知结构一律拒绝
+        // 应用层错误信封、数字/字符串错误状态与未知结构一律拒绝
         assert!(parse_models_response(&json!({"error": {"message": "denied"}})).is_err());
         assert!(parse_models_response(&json!({"code": 401, "data": []})).is_err());
+        assert!(parse_models_response(&json!({"code": "403", "data": [{"id": "m1"}]})).is_err());
         assert!(parse_models_response(&json!({"success": false, "data": []})).is_err());
         assert!(parse_models_response(&json!({"ok": false, "data": []})).is_err());
         assert!(parse_models_response(&json!({"status": "error", "data": []})).is_err());
         assert!(parse_models_response(&json!({"status": 401, "data": []})).is_err());
+        assert!(parse_models_response(&json!({"status": "403", "data": [{"id": "m1"}]})).is_err());
+        assert!(parse_models_response(&json!({"status": "unauthorized", "data": [{"id": "m1"}]})).is_err());
+        assert!(parse_models_response(&json!({"status": "forbidden", "data": [{"id": "m1"}]})).is_err());
         assert!(parse_models_response(&json!({"data": [{"error": "denied"}]})).is_err());
         assert!(parse_models_response(&json!({"data": [{"foo": "bar"}]})).is_err());
         assert!(parse_models_response(&json!({"data": [1, 2, 3]})).is_err());
         assert!(parse_models_response(&json!({"data": [{"id": "  "}]})).is_err());
         assert_eq!(
-            parse_models_response(&json!({"code": 200.0, "status": 200, "data": [{"id": "m1"}]})).expect("200.0 正常码应放行"),
-            vec!["m1"]
+            parse_models_response(&json!({"code": 200.0, "status": "200", "data": [{"id": "m1"}]})).expect("200 正常码应放行"),
+            (vec!["m1".to_string()], false)
+        );
+        // 模糊状态文本：不报错但标记 status_ambiguous=true，防止连接测试误报绿字已校验
+        assert_eq!(
+            parse_models_response(&json!({"status": "degraded_readonly", "data": [{"id": "m1"}]})).expect("模糊状态应标记未校验"),
+            (vec!["m1".to_string()], true)
         );
         assert!(parse_models_response(&json!({"hello": "world"})).is_err());
         assert!(parse_models_response(&json!([])).is_err());
@@ -2340,15 +2442,82 @@ mod tests {
             requires_key: true,
         };
         let client = reqwest::Client::builder().no_proxy().build().expect("构建客户端");
-        let (_ms, models) = list_models(&client, &provider, Some("sk-kimi-good"))
+        let outcome = list_models(&client, &provider, Some("sk-kimi-good"))
             .await
             .expect("带正确 Key 应返回全部模型");
-        assert_eq!(models, vec!["kimi-k3", "kimi-k3.1-pro", "kimi-k3.2-flash"]);
+        assert_eq!(
+            outcome.models,
+            vec!["kimi-k3", "kimi-k3.1-pro", "kimi-k3.2-flash"]
+        );
+        assert!(!outcome.status_ambiguous);
 
         let err = list_models(&client, &provider, Some("sk-wrong"))
             .await
             .expect_err("错误 Key 应报 Auth");
         assert!(matches!(err, ChatError::Auth));
+    }
+
+    #[tokio::test]
+    async fn authenticated_requests_never_follow_same_origin_redirects_to_sibling_paths() {
+        use std::io::Write;
+        use std::sync::{Arc, Mutex};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("绑定端口");
+        let port = listener.local_addr().expect("取端口").port();
+        let seen_paths = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen_bg = seen_paths.clone();
+
+        std::thread::spawn(move || {
+            for _ in 0..4 {
+                let Ok((mut socket, _)) = listener.accept() else { break };
+                let req = read_request_text(&mut socket);
+                let first_line = req.lines().next().unwrap_or_default().to_string();
+                seen_bg.lock().unwrap().push(first_line.clone());
+                let resp = if first_line.starts_with("GET /team-a/v1/models") {
+                    "HTTP/1.1 302 Found\r\nLocation: /team-b/v1/models\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                } else if first_line.starts_with("POST /team-a/v1/chat/completions") {
+                    "HTTP/1.1 307 Temporary Redirect\r\nLocation: /team-b/v1/chat/completions\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                } else {
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"data\":[]}"
+                };
+                let _ = socket.write_all(resp.as_bytes());
+                let _ = socket.flush();
+            }
+        });
+
+        let base_url = format!("http://127.0.0.1:{port}/team-a/v1");
+        let provider = Provider {
+            id: "kimi".into(),
+            label: "Kimi".into(),
+            base_url: base_url.clone(),
+            model: "kimi-k3.2-flash".into(),
+            requires_key: true,
+        };
+        let client = crate::client_for(&base_url);
+
+        let models_err = list_models(client, &provider, Some("sk-team-a-secret"))
+            .await
+            .expect_err("302 重定向必须被中止，绝不能把密钥转发到 /team-b");
+        assert!(models_err.message().contains("重定向"), "{}", models_err.message());
+
+        let body = build_body("kimi-k3.2-flash", "sys", "user", None, None, MAX_TOKENS);
+        let chat_err = stream_chat_adaptive(
+            client,
+            &provider,
+            Some("sk-team-a-secret"),
+            &body,
+            None,
+            &mut |_| {},
+            None,
+        )
+        .await
+        .expect_err("307 重定向必须被中止，绝不能把密钥与查询内容转发到 /team-b");
+        assert!(chat_err.message().contains("重定向"), "{}", chat_err.message());
+
+        let recorded = seen_paths.lock().unwrap();
+        assert!(
+            recorded.iter().all(|line| !line.contains("/team-b/")),
+            "禁止向重定向目标 /team-b 发出任何请求：{recorded:?}"
+        );
     }
 
     #[tokio::test]

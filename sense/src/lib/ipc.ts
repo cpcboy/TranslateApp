@@ -3,6 +3,8 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { parseUpdateStatus, type UpdateStatus } from "./updateStatus";
 import type { Frame } from "./windowFrame";
 
+export type KeyBindingStatus = "none" | "bound" | "legacy_unconfirmed" | "conflict" | "damaged";
+
 export type ProviderView = {
   id: string;
   label: string;
@@ -11,6 +13,8 @@ export type ProviderView = {
   requires_key: boolean;
   key_masked: string | null;
   key_base_url: string | null;
+  key_status?: KeyBindingStatus;
+  config_error?: string | null;
   active: boolean;
 };
 
@@ -347,6 +351,9 @@ export const api = {
   /** 呼出原生 macOS 安全密钥弹窗（明文 Key 绝不进入 WebView 或 IPC） */
   promptApiKey: (id: string, baseUrl: string, defaultMode: "save" | "draft" = "save") =>
     invoke<PromptKeyResult>("prompt_api_key", { id, baseUrl, defaultMode }),
+  /** 显式确认并将旧版未绑定地址的 API Key 迁移绑定至用户确认的 baseUrl */
+  confirmLegacyApiKey: (id: string, baseUrl: string) =>
+    invoke<CommitDraftResult>("confirm_legacy_api_key", { id, baseUrl }),
   /** 将 Rust 内存中的临时测试 Key（按不透明 draftId）正式写入系统钥匙串并同步绑定地址 */
   commitDraftApiKey: (id: string, baseUrl: string, draftId: string) =>
     invoke<CommitDraftResult>("commit_draft_api_key", { id, baseUrl, draftId }),

@@ -48,8 +48,12 @@ pub struct ProviderView {
     pub model: String,
     pub requires_key: bool,
     pub key_masked: Option<String>,
-    /// 已保存 API Key 严格绑定的规整目标地址（旧版未记录时隐式等同于已保存的 `base_url`）。
+    /// 已保存 API Key 经用户显式确认绑定的规整目标地址（旧版未确认或冲突时为 `None`，绝不靠已存 `base_url` 推断）。
     pub key_base_url: Option<String>,
+    /// 凭证绑定状态：`none` / `bound` / `legacy_unconfirmed` / `conflict` / `damaged`。
+    pub key_status: String,
+    /// 该服务商在 `settings.json` 中的记录损坏时返回可读原因（用于界面提示与阻断请求）。
+    pub config_error: Option<String>,
     pub active: bool,
 }
 
@@ -94,20 +98,93 @@ struct HelperPromptOutput {
 
 #[tauri::command]
 pub fn list_providers(app: AppHandle) -> Vec<ProviderView> {
-    let active_id = providers::active_id(&app);
+    let doc_result = settings::read_value(&app);
+    let active_id_res = match &doc_result {
+        Ok(doc) => providers::active_id_from_doc(doc),
+        Err(err) => Err(err.clone()),
+    };
+    let active_id = active_id_res.as_deref().unwrap_or("");
     providers::presets()
         .into_iter()
         .map(|preset| {
-            let resolved = providers::resolve(&app, &preset.id).unwrap_or(preset);
-            let (key_masked, explicit_bound) = secrets::key_binding_meta(&app, &resolved.id);
-            let key_base_url = explicit_bound.or_else(|| {
-                key_masked
-                    .as_ref()
-                    .map(|_| secrets::normalize_base_url(&resolved.base_url))
-            });
+            let doc = match &doc_result {
+                Ok(doc) => doc,
+                Err(err) => {
+                    return ProviderView {
+                        key_masked: None,
+                        key_base_url: None,
+                        key_status: secrets::KeyBindingStatus::Damaged.as_str().to_string(),
+                        config_error: Some(err.clone()),
+                        active: false,
+                        id: preset.id,
+                        label: preset.label,
+                        base_url: preset.base_url,
+                        model: preset.model,
+                        requires_key: preset.requires_key,
+                    };
+                }
+            };
+            if let Err(err) = &active_id_res {
+                return ProviderView {
+                    key_masked: None,
+                    key_base_url: None,
+                    key_status: secrets::KeyBindingStatus::Damaged.as_str().to_string(),
+                    config_error: Some(err.clone()),
+                    active: false,
+                    id: preset.id,
+                    label: preset.label,
+                    base_url: preset.base_url,
+                    model: preset.model,
+                    requires_key: preset.requires_key,
+                };
+            }
+            let resolved = match providers::resolve_from_doc(doc, &preset.id) {
+                Ok(resolved) => resolved,
+                Err(err) => {
+                    return ProviderView {
+                        key_masked: None,
+                        key_base_url: None,
+                        key_status: secrets::KeyBindingStatus::Damaged.as_str().to_string(),
+                        config_error: Some(err),
+                        active: preset.id == active_id,
+                        id: preset.id,
+                        label: preset.label,
+                        base_url: preset.base_url,
+                        model: preset.model,
+                        requires_key: preset.requires_key,
+                    };
+                }
+            };
+            let state = match secrets::key_binding_from_doc(doc, &resolved.id) {
+                Ok(state) => state,
+                Err(err) => {
+                    return ProviderView {
+                        key_masked: None,
+                        key_base_url: None,
+                        key_status: secrets::KeyBindingStatus::Damaged.as_str().to_string(),
+                        config_error: Some(err),
+                        active: resolved.id == active_id,
+                        id: resolved.id,
+                        label: resolved.label,
+                        base_url: resolved.base_url,
+                        model: resolved.model,
+                        requires_key: resolved.requires_key,
+                    };
+                }
+            };
+            let (status, confirmed_bound) = secrets::inspect_key_status(
+                &resolved.id,
+                state.key_mask.as_deref(),
+                state.key_base_url.as_deref(),
+                state.key_fingerprint.as_deref(),
+                secrets::get_key_for_endpoint,
+                secrets::get_legacy_key,
+            );
             ProviderView {
-                key_masked,
-                key_base_url,
+                key_masked: state.key_mask,
+                key_base_url: confirmed_bound,
+                key_status: status.as_str().to_string(),
+                config_error: None,
                 active: resolved.id == active_id,
                 id: resolved.id,
                 label: resolved.label,
@@ -175,11 +252,12 @@ fn validate_api_key(key: &str) -> Result<&str, String> {
 }
 
 /// 原子持久化「地址 + 绑定密钥」：
-/// 1. Fail-fast 先读取校验 `settings.json`，并快照同目标地址的原有钥匙串值；
+/// 1. Fail-fast 先读取并严格校验 `settings.json` 与 `providers[id]` 形状（拒收 `providers.kimi = null` 或类型损坏），
+///    并快照同目标地址的原有钥匙串值；
 /// 2. 向新目标地址写入钥匙串（失败时原配置与原钥匙串完全不受影响）；
-/// 3. 原子更新 `settings.json`（同时落盘 `base_url`、`key_base_url`、`key_mask`；
-///    若落盘失败则精确回滚：同地址有旧值就恢复旧值，否则删除新写入的条目）；
-/// 4. 两者均成功后，尽力清理旧地址条目与遗留 `provider:<id>` 条目，不留孤儿密钥。
+/// 3. 原子更新 `settings.json`（同步落盘 `base_url`、`key_base_url`、`key_mask`、`key_fingerprint`）并回读核验；
+///    若落盘或核验失败则精确回滚：同地址有旧值就恢复旧值，否则删除新写入的条目；
+/// 4. 两侧均核验成功后，清理旧地址条目与遗留 `provider:<id>` 条目，不留孤儿密钥。
 fn save_bound_key_with_ops<FG, FS, FD, FDL>(
     settings_path: &Path,
     id: &str,
@@ -199,9 +277,11 @@ where
     let new_url = validate_base_url(base_url)?;
     let trimmed_key = validate_api_key(key)?;
     let mask = secrets::mask(trimmed_key);
+    let fingerprint = secrets::key_fingerprint(id, &new_url, trimmed_key);
 
-    // 触碰钥匙串前先校验 settings.json 可读可解析，避免配置损坏时误改/误删钥匙串
+    // 触碰钥匙串前先严格校验 settings.json 与该 provider 的节点形状，杜绝 null/非对象静默吞写
     let existing_doc = settings::read_at(settings_path)?;
+    let _ = providers::validate_provider_record(&existing_doc, id)?;
     let old_bound = existing_doc
         .pointer(&format!("/providers/{id}/key_base_url"))
         .and_then(|v| v.as_str())
@@ -214,7 +294,7 @@ where
     // 先写新地址钥匙串；失败时原配置与原钥匙串完全不受影响
     set_endpoint_key(id, &new_url, trimmed_key)?;
 
-    // 原子更新 settings.json：base_url 与 key_base_url / key_mask 同步落盘
+    // 原子更新 settings.json：base_url、key_base_url、key_mask、key_fingerprint 同步落盘
     let update_res = settings::update_at(settings_path, |map| {
         let providers = map
             .entry("providers")
@@ -229,8 +309,32 @@ where
                 provider.insert("base_url".into(), json!(new_url));
                 provider.insert("key_base_url".into(), json!(new_url));
                 provider.insert("key_mask".into(), json!(mask));
+                provider.insert("key_fingerprint".into(), json!(fingerprint));
                 provider.remove("key_legacy_bound");
             }
+        }
+    })
+    .and_then(|updated| {
+        let persisted_ok = updated
+            .pointer(&format!("/providers/{id}/base_url"))
+            .and_then(|v| v.as_str())
+            == Some(new_url.as_str())
+            && updated
+                .pointer(&format!("/providers/{id}/key_base_url"))
+                .and_then(|v| v.as_str())
+                == Some(new_url.as_str())
+            && updated
+                .pointer(&format!("/providers/{id}/key_mask"))
+                .and_then(|v| v.as_str())
+                == Some(mask.as_str())
+            && updated
+                .pointer(&format!("/providers/{id}/key_fingerprint"))
+                .and_then(|v| v.as_str())
+                == Some(fingerprint.as_str());
+        if persisted_ok {
+            Ok(updated)
+        } else {
+            Err(format!("写入 settings.json 中 `{id}` 凭证绑定失败，已回滚钥匙串变更。"))
         }
     });
 
@@ -243,15 +347,125 @@ where
         return Err(err);
     }
 
-    // 两侧均已落盘：清理旧目标地址条目与旧版 legacy 条目
+    // 两侧均已落盘并核验：必须先成功清理旧版 legacy 条目（遗留会导致后续判冲突）；
+    // 若清理 legacy 失败则精确回滚 settings.json 与新地址钥匙串，绝不报假成功。
+    if let Err(err) = delete_legacy(id) {
+        let _ = settings::write_at(settings_path, &existing_doc);
+        if let Some(prev_key) = prev_same_url_key {
+            let _ = set_endpoint_key(id, &new_url, &prev_key);
+        } else {
+            let _ = delete_endpoint_key(id, &new_url);
+        }
+        return Err(format!("清理旧版钥匙串条目失败，已回滚本次保存：{err}"));
+    }
+
     if let Some(prev) = old_bound {
         if prev != new_url {
             let _ = delete_endpoint_key(id, &prev);
         }
     }
-    let _ = delete_legacy(id);
 
     Ok((mask, new_url))
+}
+
+/// 显式确认并迁移旧版未绑定密钥（`provider:<id>`，或缺少 `key_fingerprint` 的同地址条目）到用户确认的目标地址。
+fn confirm_legacy_key_with_ops<FG, FGL, FS, FD, FDL>(
+    settings_path: &Path,
+    id: &str,
+    base_url: &str,
+    mut get_endpoint_key: FG,
+    mut get_legacy_key: FGL,
+    set_endpoint_key: FS,
+    delete_endpoint_key: FD,
+    delete_legacy: FDL,
+) -> Result<(String, String), String>
+where
+    FG: FnMut(&str, &str) -> Result<Option<String>, String>,
+    FGL: FnMut(&str) -> Result<Option<String>, String>,
+    FS: FnMut(&str, &str, &str) -> Result<(), String>,
+    FD: FnMut(&str, &str) -> Result<(), String>,
+    FDL: FnMut(&str) -> Result<(), String>,
+{
+    let new_url = validate_base_url(base_url)?;
+    let existing_doc = settings::read_at(settings_path)?;
+    let state = secrets::key_binding_from_doc(&existing_doc, id)?;
+    let Some(expected_mask) = state.key_mask else {
+        return Err("未找到可确认的旧版 API Key 记录，请重新输入并保存。".to_string());
+    };
+
+    let legacy_key = get_legacy_key(id)?;
+    let existing_endpoint = match state.key_base_url.as_deref() {
+        Some(bound) => get_endpoint_key(id, bound)?,
+        None => None,
+    };
+    let target_endpoint = get_endpoint_key(id, &new_url)?;
+
+    if legacy_key.is_some() && (existing_endpoint.is_some() || target_endpoint.is_some()) {
+        return Err(
+            "检测到新旧两份钥匙串条目冲突，无法自动判断账号。请点击「更换 Key」重新输入当前账号的 API Key。"
+                .to_string(),
+        );
+    }
+
+    let key_to_bind = if let Some(k) = legacy_key {
+        if secrets::mask(&k) != expected_mask {
+            return Err(
+                "旧版钥匙串条目与配置掩码不一致，请点击「更换 Key」重新输入当前账号的 API Key。"
+                    .to_string(),
+            );
+        }
+        k
+    } else if state.key_base_url.as_deref() == Some(new_url.as_str()) {
+        let Some(k) = existing_endpoint else {
+            return Err("未在钥匙串找到对应 API Key，请重新输入并保存。".to_string());
+        };
+        if secrets::mask(&k) != expected_mask {
+            return Err(
+                "钥匙串条目与配置掩码不一致，请点击「更换 Key」重新输入当前账号的 API Key。"
+                    .to_string(),
+            );
+        }
+        k
+    } else {
+        return Err("未找到可确认的旧版 API Key，请点击「更换 Key」或「输入并保存 Key」重新输入。".to_string());
+    };
+
+    save_bound_key_with_ops(
+        settings_path,
+        id,
+        &new_url,
+        &key_to_bind,
+        get_endpoint_key,
+        set_endpoint_key,
+        delete_endpoint_key,
+        delete_legacy,
+    )
+}
+
+#[tauri::command]
+pub fn confirm_legacy_api_key(
+    app: AppHandle,
+    drafts: State<'_, DraftKeyStore>,
+    id: String,
+    base_url: String,
+) -> Result<CommitDraftResult, String> {
+    let _ = ensure_known_provider(&id)?;
+    let path = settings::path(&app)?;
+    let (mask, saved_url) = confirm_legacy_key_with_ops(
+        &path,
+        &id,
+        &base_url,
+        secrets::get_key_for_endpoint,
+        secrets::get_legacy_key,
+        secrets::set_key_for_endpoint,
+        secrets::delete_key_for_endpoint,
+        secrets::delete_legacy_key,
+    )?;
+    drafts.remove_for_provider(&id);
+    Ok(CommitDraftResult {
+        mask,
+        base_url: saved_url,
+    })
 }
 
 #[tauri::command]
@@ -261,14 +475,12 @@ pub fn save_provider(
     base_url: String,
     model: String,
 ) -> Result<(), String> {
-    let old_resolved = providers::resolve(&app, &id)?;
+    let _ = providers::resolve(&app, &id)?;
     let (base_url, model) = validate_endpoint(&base_url, &model)?;
-    let old_url = secrets::normalize_base_url(&old_resolved.base_url);
 
-    // 逐字段合并：不能整个对象覆盖，否则会把 key_mask / key_base_url 冲掉。
-    // 若是旧版升级用户（有 key_mask 但没有 key_base_url）且修改了 base_url，
-    // 先把旧 key 锁定到旧地址，绝不让它静默转发到新地址。
-    settings::update(&app, |map| {
+    // 逐字段合并：不能整个对象覆盖，否则会把 key_mask / key_base_url / key_fingerprint 冲掉；
+    // 也不替未确认旧版密钥伪造 key_base_url，保持未确认态直到用户显式确认绑定或重输 Key。
+    let updated = settings::update(&app, |map| {
         let entry = map
             .entry("providers")
             .or_insert_with(|| json!({}))
@@ -279,23 +491,23 @@ pub fn save_provider(
                 .or_insert_with(|| json!({}))
                 .as_object_mut();
             if let Some(provider) = provider {
-                let has_mask = provider
-                    .get("key_mask")
-                    .and_then(|v| v.as_str())
-                    .is_some_and(|s| !s.trim().is_empty());
-                let has_bound = provider
-                    .get("key_base_url")
-                    .and_then(|v| v.as_str())
-                    .is_some_and(|s| !s.trim().is_empty());
-                if has_mask && !has_bound && old_url != base_url {
-                    provider.insert("key_base_url".into(), json!(old_url));
-                    provider.insert("key_legacy_bound".into(), json!(true));
-                }
                 provider.insert("base_url".into(), json!(base_url));
                 provider.insert("model".into(), json!(model));
             }
         }
     })?;
+
+    if updated
+        .pointer(&format!("/providers/{id}/base_url"))
+        .and_then(|v| v.as_str())
+        != Some(base_url.as_str())
+        || updated
+            .pointer(&format!("/providers/{id}/model"))
+            .and_then(|v| v.as_str())
+            != Some(model.as_str())
+    {
+        return Err(format!("写入 settings.json 中 `{id}` 配置失败，请检查配置文件格式。"));
+    }
 
     Ok(())
 }
@@ -443,22 +655,37 @@ pub fn discard_draft_api_key(drafts: State<'_, DraftKeyStore>, draft_id: String)
     drafts.remove(&draft_id);
 }
 
-fn clear_api_key_with_ops<FC, FD, FDL>(
+/// 原子清除已保存 Key：
+/// 1. Fail-fast 先读取并严格校验 `settings.json` 与 `providers[id]` 形状；
+/// 2. 先更新 `settings.json` 清除 `key_mask` / `key_base_url` / `key_fingerprint` / `key_legacy_bound`：
+///    若 `settings.json` 写盘失败（如只读目录或暂存路径被阻断），直接报错且**零钥匙串变更、原 Key 仍完好可用**；
+/// 3. 再快照并删除对应钥匙串条目（绑定地址、已保存地址与 legacy）：
+///    若任一钥匙串删除失败，精确恢复已删钥匙串条目并回滚 `settings.json` 至原文档。
+#[allow(clippy::too_many_arguments)]
+fn clear_api_key_with_ops<FC, FG, FGL, FS, FSL, FD, FDL>(
     settings_path: &Path,
     id: &str,
     preset_base_url: &str,
     mut clear_drafts: FC,
+    mut get_endpoint_key: FG,
+    mut get_legacy_key: FGL,
+    mut set_endpoint_key: FS,
+    mut set_legacy_key: FSL,
     mut delete_endpoint_key: FD,
     mut delete_legacy: FDL,
 ) -> Result<(), String>
 where
     FC: FnMut(&str),
+    FG: FnMut(&str, &str) -> Result<Option<String>, String>,
+    FGL: FnMut(&str) -> Result<Option<String>, String>,
+    FS: FnMut(&str, &str, &str) -> Result<(), String>,
+    FSL: FnMut(&str, &str) -> Result<(), String>,
     FD: FnMut(&str, &str) -> Result<(), String>,
     FDL: FnMut(&str) -> Result<(), String>,
 {
-    // Fail-fast：触碰草稿与钥匙串前先校验 settings.json 可读可解析，
-    // 防止配置损坏时漏删非默认地址（如 .ai）的真实条目却误删预设（.cn）条目
     let existing_doc = settings::read_at(settings_path)?;
+    let _ = providers::validate_provider_record(&existing_doc, id)?;
+
     let bound_url = existing_doc
         .pointer(&format!("/providers/{id}/key_base_url"))
         .and_then(|v| v.as_str())
@@ -471,25 +698,85 @@ where
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| secrets::normalize_base_url(preset_base_url));
 
-    if let Some(ref url) = bound_url {
-        delete_endpoint_key(id, url)?;
-    }
-    if !saved_url.is_empty() && bound_url.as_deref() != Some(saved_url.as_str()) {
-        delete_endpoint_key(id, &saved_url)?;
-    }
-    delete_legacy(id)?;
-    clear_drafts(id);
-
-    settings::update_at(settings_path, |map| {
+    // 先落盘 settings.json：写盘失败时绝不删钥匙串，保证原 Key 与原掩码保持一致可用
+    let updated = settings::update_at(settings_path, |map| {
         let providers = map.get_mut("providers").and_then(|item| item.as_object_mut());
         if let Some(providers) = providers {
             if let Some(provider) = providers.get_mut(id).and_then(|item| item.as_object_mut()) {
                 provider.remove("key_mask");
                 provider.remove("key_base_url");
+                provider.remove("key_fingerprint");
                 provider.remove("key_legacy_bound");
             }
         }
     })?;
+    if updated.pointer(&format!("/providers/{id}/key_mask")).is_some()
+        || updated
+            .pointer(&format!("/providers/{id}/key_base_url"))
+            .is_some()
+        || updated
+            .pointer(&format!("/providers/{id}/key_fingerprint"))
+            .is_some()
+    {
+        let _ = settings::write_at(settings_path, &existing_doc);
+        return Err(format!("清理 settings.json 中 `{id}` 凭证记录失败。"));
+    }
+
+    // 快照待删钥匙串值以便删除中途失败时精确回滚
+    let mut urls_to_delete: Vec<String> = Vec::new();
+    if let Some(url) = bound_url {
+        urls_to_delete.push(url);
+    }
+    if !saved_url.is_empty() && !urls_to_delete.iter().any(|u| u == &saved_url) {
+        urls_to_delete.push(saved_url);
+    }
+
+    let mut deleted_endpoints: Vec<(String, String)> = Vec::new();
+    for url in &urls_to_delete {
+        let prev = match get_endpoint_key(id, url) {
+            Ok(prev) => prev,
+            Err(err) => {
+                for (r_url, r_key) in &deleted_endpoints {
+                    let _ = set_endpoint_key(id, r_url, r_key);
+                }
+                let _ = settings::write_at(settings_path, &existing_doc);
+                return Err(err);
+            }
+        };
+        if let Err(err) = delete_endpoint_key(id, url) {
+            for (r_url, r_key) in &deleted_endpoints {
+                let _ = set_endpoint_key(id, r_url, r_key);
+            }
+            let _ = settings::write_at(settings_path, &existing_doc);
+            return Err(err);
+        }
+        if let Some(key) = prev {
+            deleted_endpoints.push((url.clone(), key));
+        }
+    }
+
+    let prev_legacy = match get_legacy_key(id) {
+        Ok(prev) => prev,
+        Err(err) => {
+            for (r_url, r_key) in &deleted_endpoints {
+                let _ = set_endpoint_key(id, r_url, r_key);
+            }
+            let _ = settings::write_at(settings_path, &existing_doc);
+            return Err(err);
+        }
+    };
+    if let Err(err) = delete_legacy(id) {
+        if let Some(ref legacy) = prev_legacy {
+            let _ = set_legacy_key(id, legacy);
+        }
+        for (r_url, r_key) in &deleted_endpoints {
+            let _ = set_endpoint_key(id, r_url, r_key);
+        }
+        let _ = settings::write_at(settings_path, &existing_doc);
+        return Err(err);
+    }
+
+    clear_drafts(id);
     Ok(())
 }
 
@@ -506,6 +793,10 @@ pub fn clear_api_key(
         &id,
         &preset.base_url,
         |pid| drafts.remove_for_provider(pid),
+        secrets::get_key_for_endpoint,
+        secrets::get_legacy_key,
+        secrets::set_key_for_endpoint,
+        secrets::set_legacy_key,
         secrets::delete_key_for_endpoint,
         secrets::delete_legacy_key,
     )
@@ -536,10 +827,13 @@ async fn fetch_models_with_provider(
         return Err("还没填 API Key。先输入或保存 API Key，再获取模型列表。".to_string());
     }
     let client = crate::client_for(&provider.base_url);
-    let (latency_ms, models) = openai_compat::list_models(client, provider, key)
+    let outcome = openai_compat::list_models(client, provider, key)
         .await
         .map_err(|err| err.message())?;
-    Ok(ProviderModelsResult { models, latency_ms })
+    Ok(ProviderModelsResult {
+        models: outcome.models,
+        latency_ms: outcome.latency_ms,
+    })
 }
 
 async fn test_connection_with_provider(
@@ -560,7 +854,9 @@ async fn test_connection_with_provider(
     // 本地模型要绕开系统代理，和真正查词走同一条路，否则「测试通过、查词不通」
     let client = crate::client_for(&provider.base_url);
     match openai_compat::list_models(client, provider, key).await {
-        Ok((latency_ms, models)) => {
+        Ok(outcome) => {
+            let latency_ms = outcome.latency_ms;
+            let models = outcome.models;
             if models.is_empty() {
                 return TestResult {
                     ok: true,
@@ -583,6 +879,19 @@ async fn test_connection_with_provider(
                     message: format!(
                         "连上了，但服务端没有 `{}` 这个模型。可在上方模型列表重新选一个（共 {} 个可用）。",
                         provider.model,
+                        models.len()
+                    ),
+                    models,
+                };
+            }
+            if outcome.status_ambiguous {
+                return TestResult {
+                    ok: true,
+                    model_verified: false,
+                    model: provider.model.clone(),
+                    latency_ms,
+                    message: format!(
+                        "服务商返回了 {} 个模型，但状态字段含义不明确，未标记为完全校验通过，请核对 Base URL 与服务状态。",
                         models.len()
                     ),
                     models,
@@ -614,7 +923,6 @@ fn resolve_request_key(
     id: &str,
     requires_key: bool,
     target_url: &str,
-    saved_url: &str,
     draft_id: Option<&str>,
 ) -> Result<Option<String>, String> {
     if let Some(token) = draft_id.map(str::trim).filter(|s| !s.is_empty()) {
@@ -622,8 +930,7 @@ fn resolve_request_key(
         let (key, _mask) = drafts.get(token, id, target_url)?;
         return Ok(Some(key));
     }
-    secrets::key_for_target(app, id, requires_key, target_url, saved_url)
-        .map_err(|err| err.message())
+    secrets::key_for_target(app, id, requires_key, target_url).map_err(|err| err.message())
 }
 
 /// 从服务商动态拉取全部可用模型列表（走 `GET /models`，不花 token）。
@@ -639,7 +946,6 @@ pub async fn fetch_provider_models(
     draft_id: Option<String>,
 ) -> Result<ProviderModelsResult, String> {
     let mut provider = providers::resolve(&app, &id)?;
-    let saved_url = provider.base_url.clone();
     if let Some(url) = base_url {
         provider.base_url = validate_base_url(&url)?;
     }
@@ -650,7 +956,6 @@ pub async fn fetch_provider_models(
         &id,
         provider.requires_key,
         &provider.base_url,
-        &saved_url,
         draft_id.as_deref(),
     )?;
 
@@ -670,7 +975,6 @@ pub async fn test_connection(
     draft_id: Option<String>,
 ) -> Result<TestResult, String> {
     let mut provider = providers::resolve(&app, &id)?;
-    let saved_url = provider.base_url.clone();
     if base_url.is_some() || model.is_some() {
         let (url, name) = validate_endpoint(
             base_url.as_deref().unwrap_or(&provider.base_url),
@@ -686,7 +990,6 @@ pub async fn test_connection(
         &id,
         provider.requires_key,
         &provider.base_url,
-        &saved_url,
         draft_id.as_deref(),
     ) {
         Ok(key) => key,
@@ -925,36 +1228,66 @@ mod tests {
     }
 
     #[test]
-    fn clear_api_key_fails_fast_on_corrupt_settings_and_deletes_bound_non_preset_endpoint() {
+    fn clear_api_key_fails_fast_on_corrupt_settings_and_recovers_on_staging_or_keychain_failure() {
         let mut dir = std::env::temp_dir();
         dir.push(format!("sense-clear-key-dir-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("创建临时目录");
         let path = dir.join("settings.json");
 
-        // 1. settings.json 损坏时必须 fail-fast，零钥匙串删除、零草稿清理
-        std::fs::write(&path, "{ invalid json").expect("写坏配置");
-        let deleted = std::cell::RefCell::new(Vec::<String>::new());
-        let drafts_cleared = std::cell::Cell::new(false);
-        let err = clear_api_key_with_ops(
-            &path,
-            "kimi",
-            "https://api.moonshot.cn/v1",
-            |_| drafts_cleared.set(true),
-            |id, url| {
-                deleted.borrow_mut().push(format!("{id}@{url}"));
-                Ok(())
-            },
-            |id| {
-                deleted.borrow_mut().push(format!("legacy:{id}"));
-                Ok(())
-            },
-        );
-        assert!(err.is_err(), "损坏的 settings.json 必须拦截删除");
-        assert!(deleted.borrow().is_empty(), "配置损坏时绝不能触碰钥匙串");
-        assert!(!drafts_cleared.get(), "配置损坏时绝不能误清草稿");
+        let endpoints = std::cell::RefCell::new(std::collections::HashMap::<String, String>::new());
+        let legacy = std::cell::RefCell::new(std::collections::HashMap::<String, String>::new());
+        let get_ep = |id: &str, url: &str| Ok(endpoints.borrow().get(&format!("{id}@{url}")).cloned());
+        let get_leg = |id: &str| Ok(legacy.borrow().get(id).cloned());
+        let set_ep = |id: &str, url: &str, k: &str| {
+            endpoints.borrow_mut().insert(format!("{id}@{url}"), k.to_string());
+            Ok(())
+        };
+        let set_leg = |id: &str, k: &str| {
+            legacy.borrow_mut().insert(id.to_string(), k.to_string());
+            Ok(())
+        };
+        let del_ep = |id: &str, url: &str| {
+            endpoints.borrow_mut().remove(&format!("{id}@{url}"));
+            Ok(())
+        };
+        let del_leg = |id: &str| {
+            legacy.borrow_mut().remove(id);
+            Ok(())
+        };
 
-        // 2. 合法的非预设（.ai）配置：精确删除 .ai 绑定条目（不误删 .cn 预设）并清理 settings.json 元数据
+        // 1. settings.json 损坏或 providers.kimi = null 时必须 fail-fast，零钥匙串删除、零草稿清理
+        endpoints
+            .borrow_mut()
+            .insert("kimi@https://api.moonshot.ai/v1".into(), "sk-ai-keep-9999".into());
+        legacy.borrow_mut().insert("kimi".into(), "sk-legacy-keep".into());
+
+        for bad_content in ["{ invalid json", r#"{"providers":{"kimi":null}}"#] {
+            std::fs::write(&path, bad_content).expect("写坏配置");
+            let drafts_cleared = std::cell::Cell::new(false);
+            let err = clear_api_key_with_ops(
+                &path,
+                "kimi",
+                "https://api.moonshot.cn/v1",
+                |_| drafts_cleared.set(true),
+                get_ep,
+                get_leg,
+                set_ep,
+                set_leg,
+                del_ep,
+                del_leg,
+            );
+            assert!(err.is_err(), "损坏配置必须拒绝清除：{bad_content}");
+            assert!(!drafts_cleared.get());
+            assert_eq!(
+                endpoints.borrow().get("kimi@https://api.moonshot.ai/v1").map(String::as_str),
+                Some("sk-ai-keep-9999")
+            );
+            assert_eq!(legacy.borrow().get("kimi").map(String::as_str), Some("sk-legacy-keep"));
+        }
+
+        // 2. 暂存路径 settings.json.tmp 被目录阻断导致写盘失败：绝不能先删钥匙串，原 Key 与掩码必须完整保留
+        let fp = secrets::key_fingerprint("kimi", "https://api.moonshot.ai/v1", "sk-ai-keep-9999");
         settings::write_at(
             &path,
             &json!({
@@ -962,41 +1295,142 @@ mod tests {
                     "kimi": {
                         "base_url": "https://api.moonshot.ai/v1",
                         "key_base_url": "https://api.moonshot.ai/v1",
-                        "key_mask": "sk-****ai99",
-                        "key_legacy_bound": true
+                        "key_mask": "sk-****9999",
+                        "key_fingerprint": fp
                     }
                 }
             }),
         )
         .expect("写合法配置");
+        let tmp_blocker = path.with_extension("json.tmp");
+        std::fs::create_dir_all(&tmp_blocker).expect("用目录阻断 tmp 写入");
+        let staging_err = clear_api_key_with_ops(
+            &path,
+            "kimi",
+            "https://api.moonshot.cn/v1",
+            |_| {},
+            get_ep,
+            get_leg,
+            set_ep,
+            set_leg,
+            del_ep,
+            del_leg,
+        );
+        let _ = std::fs::remove_dir_all(&tmp_blocker);
+        assert!(staging_err.is_err(), "写盘失败必须报错");
+        assert_eq!(
+            endpoints.borrow().get("kimi@https://api.moonshot.ai/v1").map(String::as_str),
+            Some("sk-ai-keep-9999"),
+            "写盘失败时原钥匙串密钥绝不能被提前删除"
+        );
+        let doc_still_intact = settings::read_at(&path).expect("读取配置");
+        assert_eq!(
+            doc_still_intact.pointer("/providers/kimi/key_mask").and_then(|v| v.as_str()),
+            Some("sk-****9999")
+        );
+
+        // 3. 钥匙串删除中途失败（例如 legacy 删除失败）：已删端点条目与 settings.json 必须精确回滚
+        let kc_err = clear_api_key_with_ops(
+            &path,
+            "kimi",
+            "https://api.moonshot.cn/v1",
+            |_| {},
+            get_ep,
+            get_leg,
+            set_ep,
+            set_leg,
+            del_ep,
+            |_| Err("keychain locked".into()),
+        );
+        assert!(kc_err.is_err());
+        assert_eq!(
+            endpoints.borrow().get("kimi@https://api.moonshot.ai/v1").map(String::as_str),
+            Some("sk-ai-keep-9999"),
+            "钥匙串中途失败必须回滚已删端点密钥"
+        );
+        let doc_rolled_back = settings::read_at(&path).expect("读取回滚配置");
+        assert_eq!(
+            doc_rolled_back.pointer("/providers/kimi/key_mask").and_then(|v| v.as_str()),
+            Some("sk-****9999")
+        );
+
+        // 4. 正常删除：精确删除 .ai 条目与 legacy，并清空全部 key_* 元数据
+        let drafts_cleared = std::cell::Cell::new(false);
         clear_api_key_with_ops(
             &path,
             "kimi",
             "https://api.moonshot.cn/v1",
             |_| drafts_cleared.set(true),
-            |id, url| {
-                deleted.borrow_mut().push(format!("{id}@{url}"));
-                Ok(())
-            },
-            |id| {
-                deleted.borrow_mut().push(format!("legacy:{id}"));
-                Ok(())
-            },
+            get_ep,
+            get_leg,
+            set_ep,
+            set_leg,
+            del_ep,
+            del_leg,
         )
-        .expect("合法配置删除应成功");
+        .expect("正常删除应成功");
         assert!(drafts_cleared.get());
-        assert_eq!(
-            *deleted.borrow(),
-            vec![
-                "kimi@https://api.moonshot.ai/v1".to_string(),
-                "legacy:kimi".to_string()
-            ],
-            "只删 .ai 绑定条目与 legacy，不误删未使用的 .cn 预设"
-        );
+        assert!(!endpoints.borrow().contains_key("kimi@https://api.moonshot.ai/v1"));
+        assert!(!legacy.borrow().contains_key("kimi"));
         let after = settings::read_at(&path).expect("读删除后配置");
         assert!(after.pointer("/providers/kimi/key_mask").is_none());
         assert!(after.pointer("/providers/kimi/key_base_url").is_none());
-        assert!(after.pointer("/providers/kimi/key_legacy_bound").is_none());
+        assert!(after.pointer("/providers/kimi/key_fingerprint").is_none());
+
+        // 5. providers.kimi = null 时保存 Key 必须失败且不写钥匙串也不删 legacy
+        legacy.borrow_mut().insert("kimi".into(), "sk-legacy-intact".into());
+        std::fs::write(&path, r#"{"providers":{"kimi":null}}"#).expect("写 null 记录");
+        let null_save = save_bound_key_with_ops(
+            &path,
+            "kimi",
+            "https://api.moonshot.cn/v1",
+            "sk-new-should-not-write",
+            get_ep,
+            set_ep,
+            del_ep,
+            del_leg,
+        );
+        assert!(null_save.is_err(), "providers.kimi=null 绝不能返回 saved");
+        assert!(!endpoints.borrow().contains_key("kimi@https://api.moonshot.cn/v1"));
+        assert_eq!(legacy.borrow().get("kimi").map(String::as_str), Some("sk-legacy-intact"));
+
+        // 6. 旧版升级显式确认绑定（用户选地址 B 确认迁移 legacy key）
+        settings::write_at(
+            &path,
+            &json!({
+                "providers": {
+                    "kimi": {
+                        "base_url": "https://api.moonshot.cn/v1",
+                        "key_mask": secrets::mask("sk-legacy-for-B-9876")
+                    }
+                }
+            }),
+        )
+        .expect("写旧版升级配置");
+        legacy.borrow_mut().insert("kimi".into(), "sk-legacy-for-B-9876".into());
+        let (cmask, curl) = confirm_legacy_key_with_ops(
+            &path,
+            "kimi",
+            "https://api.moonshot.ai/v1",
+            get_ep,
+            get_leg,
+            set_ep,
+            del_ep,
+            del_leg,
+        )
+        .expect("用户显式确认绑定到 .ai 应迁移成功");
+        assert_eq!(cmask, "sk-****9876");
+        assert_eq!(curl, "https://api.moonshot.ai/v1");
+        assert_eq!(
+            endpoints.borrow().get("kimi@https://api.moonshot.ai/v1").map(String::as_str),
+            Some("sk-legacy-for-B-9876")
+        );
+        assert!(!legacy.borrow().contains_key("kimi"));
+        let confirmed_doc = settings::read_at(&path).expect("读取确认后配置");
+        assert_eq!(
+            confirmed_doc.pointer("/providers/kimi/key_fingerprint").and_then(|v| v.as_str()),
+            Some(secrets::key_fingerprint("kimi", "https://api.moonshot.ai/v1", "sk-legacy-for-B-9876").as_str())
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1162,5 +1596,37 @@ mod tests {
             "上游回显密钥绝不能泄露到界面：{}",
             reflect_res.message
         );
+
+        // HTTP 200 文本状态错误码（"403" / "unauthorized"）必须失败，模糊状态（"degraded_readonly"）必须标 model_verified=false
+        for bad_body in [
+            r#"{"status":"403","data":[{"id":"kimi-k3.2-flash"}]}"#,
+            r#"{"status":"unauthorized","data":[{"id":"kimi-k3.2-flash"}]}"#,
+        ] {
+            let url = spawn_models_server("200 OK", bad_body, 1);
+            let p = providers::Provider {
+                id: "kimi".into(),
+                label: "Kimi".into(),
+                base_url: url,
+                model: "kimi-k3.2-flash".into(),
+                requires_key: true,
+            };
+            let res = test_connection_with_provider(&p, Some("sk-test")).await;
+            assert!(!res.ok && !res.model_verified, "应拒绝文本错误状态：{bad_body}");
+        }
+
+        let ambig_url = spawn_models_server(
+            "200 OK",
+            r#"{"status":"degraded_readonly","data":[{"id":"kimi-k3.2-flash"}]}"#,
+            1,
+        );
+        let ambig_p = providers::Provider {
+            id: "kimi".into(),
+            label: "Kimi".into(),
+            base_url: ambig_url,
+            model: "kimi-k3.2-flash".into(),
+            requires_key: true,
+        };
+        let ambig_res = test_connection_with_provider(&ambig_p, Some("sk-test")).await;
+        assert!(ambig_res.ok && !ambig_res.model_verified, "模糊状态不能标绿字已校验");
     }
 }

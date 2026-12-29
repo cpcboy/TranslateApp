@@ -69,35 +69,87 @@ pub fn presets() -> Vec<Provider> {
     ]
 }
 
-/// 预设 + 用户覆盖。找不到 id 时返回错误，不猜。
-pub fn resolve(app: &tauri::AppHandle, id: &str) -> Result<Provider, String> {
+/// 严格校验 `settings.json` 中某 provider 记录的字段形状与类型：
+/// 绝不因为某字段类型错误（如 `model: 2026`）或记录为 `null` 而静默丢弃整条覆盖、回退到公网默认地址。
+pub fn validate_provider_record(
+    doc: &serde_json::Value,
+    id: &str,
+) -> Result<Option<ProviderOverride>, String> {
+    let Some(providers_val) = doc.get("providers") else {
+        return Ok(None);
+    };
+    let Some(providers_obj) = providers_val.as_object() else {
+        return Err("settings.json 的 providers 字段格式损坏（应为对象），已阻止回退默认地址。".to_string());
+    };
+    let Some(entry) = providers_obj.get(id) else {
+        return Ok(None);
+    };
+    let Some(obj) = entry.as_object() else {
+        return Err(format!("settings.json 中 `{id}` 的配置格式损坏（应为对象），已阻止使用该服务商。"));
+    };
+
+    for field in [
+        "base_url",
+        "model",
+        "key_mask",
+        "key_base_url",
+        "key_fingerprint",
+    ] {
+        if let Some(val) = obj.get(field) {
+            if !val.is_string() {
+                return Err(format!(
+                    "settings.json 中 `{id}.{field}` 类型无效，已阻止回退默认地址或使用旧密钥。"
+                ));
+            }
+        }
+    }
+    for field in ["requires_key", "key_legacy_bound"] {
+        if let Some(val) = obj.get(field) {
+            if !val.is_boolean() {
+                return Err(format!(
+                    "settings.json 中 `{id}.{field}` 类型无效，已阻止回退默认地址或使用旧密钥。"
+                ));
+            }
+        }
+    }
+
+    Ok(Some(ProviderOverride {
+        base_url: obj.get("base_url").and_then(|v| v.as_str()).map(str::to_string),
+        model: obj.get("model").and_then(|v| v.as_str()).map(str::to_string),
+        requires_key: obj.get("requires_key").and_then(|v| v.as_bool()),
+    }))
+}
+
+/// 纯函数：按已读取的 `settings.json` 文档解析指定 provider；配置损坏时 fail-closed 报错。
+pub fn resolve_from_doc(doc: &serde_json::Value, id: &str) -> Result<Provider, String> {
     let mut provider = presets()
         .into_iter()
         .find(|item| item.id == id)
         .ok_or_else(|| format!("未知的 provider：{id}"))?;
 
-    if let Ok(value) = settings::read_value(app) {
-        if let Some(over) = value
-            .pointer(&format!("/providers/{id}"))
-            .and_then(|item| serde_json::from_value::<ProviderOverride>(item.clone()).ok())
-        {
-            if let Some(base_url) = over.base_url {
-                if !base_url.trim().is_empty() {
-                    provider.base_url = base_url.trim().to_string();
-                }
+    if let Some(over) = validate_provider_record(doc, id)? {
+        if let Some(base_url) = over.base_url {
+            if !base_url.trim().is_empty() {
+                provider.base_url = base_url.trim().to_string();
             }
-            if let Some(model) = over.model {
-                if !model.trim().is_empty() {
-                    provider.model = model.trim().to_string();
-                }
+        }
+        if let Some(model) = over.model {
+            if !model.trim().is_empty() {
+                provider.model = model.trim().to_string();
             }
-            if let Some(requires_key) = over.requires_key {
-                provider.requires_key = requires_key;
-            }
+        }
+        if let Some(requires_key) = over.requires_key {
+            provider.requires_key = requires_key;
         }
     }
 
     Ok(provider)
+}
+
+/// 预设 + 用户覆盖。找不到 id 或配置记录损坏时直接报错，绝不静默退回公网默认地址。
+pub fn resolve(app: &tauri::AppHandle, id: &str) -> Result<Provider, String> {
+    let value = settings::read_value(app)?;
+    resolve_from_doc(&value, id)
 }
 
 /// 各家的「关掉/压低思考」写法不同，按 provider 与模型名分别给出。
@@ -161,13 +213,22 @@ pub fn preserves_reasoning_on_continuation(id: &str, model: &str) -> bool {
     m.starts_with("kimi-k3") || m.starts_with("kimi-k2-thinking")
 }
 
-/// 当前选中的 provider：settings.active_provider 优先，缺省 deepseek。
-pub fn active_id(app: &tauri::AppHandle) -> String {
-    settings::get_string(app, "active_provider").unwrap_or_else(|| "deepseek".to_string())
+/// 从已读取的 `settings.json` 文档提取 `active_provider`：
+/// 缺失时缺省 `deepseek`；若存在但不是非空字符串（如 `123` / `null`），fail-closed 报错而非静默切回 `deepseek`。
+pub fn active_id_from_doc(doc: &serde_json::Value) -> Result<String, String> {
+    let Some(val) = doc.get("active_provider") else {
+        return Ok("deepseek".to_string());
+    };
+    let Some(id) = val.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+        return Err("settings.json 的 active_provider 字段类型无效，已阻止静默回退默认服务商。".to_string());
+    };
+    Ok(id.to_string())
 }
 
 pub fn active(app: &tauri::AppHandle) -> Result<Provider, String> {
-    resolve(app, &active_id(app))
+    let doc = settings::read_value(app)?;
+    let id = active_id_from_doc(&doc)?;
+    resolve_from_doc(&doc, &id)
 }
 
 
@@ -245,5 +306,46 @@ mod tests {
             .iter()
             .filter(|item| item.id != "ollama")
             .all(|item| item.requires_key));
+    }
+
+    #[test]
+    fn malformed_provider_override_fails_closed_instead_of_falling_back_to_public_default() {
+        let valid_doc = serde_json::json!({
+            "providers": {
+                "deepseek": {
+                    "base_url": "https://gateway.example/v1",
+                    "model": "2026"
+                }
+            }
+        });
+        let ok = resolve_from_doc(&valid_doc, "deepseek").expect("合法覆盖应生效");
+        assert_eq!(ok.base_url, "https://gateway.example/v1");
+        assert_eq!(ok.model, "2026");
+
+        let numeric_model = serde_json::json!({
+            "providers": {
+                "deepseek": {
+                    "base_url": "https://gateway.example/v1",
+                    "model": 2026
+                }
+            }
+        });
+        let err = resolve_from_doc(&numeric_model, "deepseek")
+            .expect_err("model 为数字时绝不能静默丢弃自定义 gateway 回退到公网默认地址");
+        assert!(err.contains("model"), "{err}");
+
+        let null_entry = serde_json::json!({ "providers": { "kimi": null } });
+        assert!(resolve_from_doc(&null_entry, "kimi").is_err());
+
+        let bad_providers = serde_json::json!({ "providers": [] });
+        assert!(resolve_from_doc(&bad_providers, "kimi").is_err());
+
+        assert_eq!(active_id_from_doc(&serde_json::json!({})).unwrap(), "deepseek");
+        assert_eq!(
+            active_id_from_doc(&serde_json::json!({ "active_provider": "kimi" })).unwrap(),
+            "kimi"
+        );
+        assert!(active_id_from_doc(&serde_json::json!({ "active_provider": 123 })).is_err());
+        assert!(active_id_from_doc(&serde_json::json!({ "active_provider": null })).is_err());
     }
 }

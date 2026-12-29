@@ -24,13 +24,19 @@ export function isUnsavedForm(
   );
 }
 
-/** 已保存的 API Key 是否严格绑定到当前显示的 `baseUrl`（不同区域或网关路径视为未绑定）。 */
+/** 已保存的 API Key 是否经显式确认严格绑定到当前显示的 `baseUrl`（旧版未确认、冲突、损坏或不同区域/网关路径一律视为未绑定）。 */
 export function isKeyBoundToUrl(
-  saved: { key_masked: string | null; key_base_url?: string | null; base_url: string },
+  saved: {
+    key_masked: string | null;
+    key_base_url?: string | null;
+    key_status?: "none" | "bound" | "legacy_unconfirmed" | "conflict" | "damaged";
+    base_url: string;
+  },
   baseUrl: string,
 ): boolean {
+  if (saved.key_status !== undefined && saved.key_status !== "bound") return false;
   if (!saved.key_masked) return false;
-  const bound = normalizeBaseUrl(saved.key_base_url ?? saved.base_url);
+  const bound = normalizeBaseUrl(saved.key_base_url ?? "");
   const current = normalizeBaseUrl(baseUrl);
   return bound !== "" && bound === current;
 }

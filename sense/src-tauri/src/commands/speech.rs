@@ -92,6 +92,7 @@ impl SpeechError {
     /// 前端会在后面接「，这次用的是系统语音」，所以只说原因、不带句号。
     fn message(&self) -> String {
         match self {
+            Self::Status(300..=399) => "DeepSeek 朗读地址返回了重定向，为防止转发密钥已中止".into(),
             Self::Status(400) => "DeepSeek 没接受这段文字".into(),
             Self::Status(401 | 403) => "DeepSeek 的 Key 无效或已过期".into(),
             Self::Status(402) => "DeepSeek 余额不足".into(),
@@ -400,9 +401,12 @@ pub async fn speak_text(
     let (url, key) = match access(&provider, voice, &lang, |_| {
         match secrets::key_for_app(&app, &provider) {
             Ok(key) => Ok(key),
-            Err(secrets::BoundKeyError::Missing | secrets::BoundKeyError::DestinationMismatch { .. }) => {
-                Ok(None)
-            }
+            Err(
+                secrets::BoundKeyError::Missing
+                | secrets::BoundKeyError::DestinationMismatch { .. }
+                | secrets::BoundKeyError::UnconfirmedLegacy
+                | secrets::BoundKeyError::AccountConflict,
+            ) => Ok(None),
             Err(secrets::BoundKeyError::Keychain(err)) => Err(err),
         }
     })? {

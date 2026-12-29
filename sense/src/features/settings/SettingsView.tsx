@@ -19,9 +19,17 @@ type DraftKeyRef = {
   mask: string;
   providerId: string;
   baseUrl: string;
-  /** 进入临时测试模式前表单中的模型名；放弃临时 Key 时恢复，防止临时专属模型串入已保存账号。 */
+  /** 进入临时测试模式前表单中的模型名；放弃或更换临时 Key 时恢复，防止临时专属模型串入其他账号。 */
   prevModel: string;
+  /** 进入临时测试模式前模型名的来源；放弃草稿回到原账号时精确还原，防止 `carried` 被洗白为 `saved`。 */
+  prevOrigin: "saved" | "manual" | "carried";
 };
+
+type ModelSelectionOrigin =
+  | { kind: "saved" }
+  | { kind: "manual" }
+  | { kind: "carried" }
+  | { kind: "picker"; providerId: string; baseUrl: string; draftId: string | null; accountRev: number };
 
 type PendingDraftAction = "save" | "activate" | null;
 
@@ -66,7 +74,16 @@ export function SettingsView({ onBack, update }: { onBack: () => void; update: U
   const busyRef = useRef<string | null>(null);
   const mountedRef = useRef(true);
   const draftKeyRef = useRef<DraftKeyRef | null>(null);
+  const modelOriginRef = useRef<ModelSelectionOrigin>({ kind: "saved" });
+  // 记录本次设置页会话中凭证已变更但尚未保存/激活确认模型的服务商，防止切页/往返地址/弃用草稿把 `carried` 洗白成 `saved`。
+  const unconfirmedSavedRef = useRef<Set<string>>(new Set());
   const activeFormRef = useRef({ id: "", baseUrl: "" });
+
+  const savedOriginFor = useCallback(
+    (providerId: string): { kind: "saved" | "carried" } =>
+      unconfirmedSavedRef.current.has(providerId) ? { kind: "carried" } : { kind: "saved" },
+    [],
+  );
 
   const clearDraftOnBackend = useCallback((draft: DraftKeyRef | null) => {
     if (!draft) return;
@@ -161,6 +178,17 @@ export function SettingsView({ onBack, update }: { onBack: () => void; update: U
       : null;
 
   const savedKeyBoundHere = selected ? isKeyBoundToUrl(selected, baseUrl) : false;
+  const effectiveKeyStatus = selected
+    ? (selected.key_status ??
+      (selected.key_masked
+        ? selected.key_base_url
+          ? "bound"
+          : "legacy_unconfirmed"
+        : "none"))
+    : "none";
+  const isLegacyUnconfirmed = effectiveKeyStatus === "legacy_unconfirmed";
+  const isKeyConflict = effectiveKeyStatus === "conflict";
+  const isConfigDamaged = effectiveKeyStatus === "damaged";
 
   const activeDraftCatalog =
     activeDraft &&
@@ -279,6 +307,7 @@ export function SettingsView({ onBack, update }: { onBack: () => void; update: U
 
     setBaseUrl(selected.base_url);
     setModel(selected.model);
+    modelOriginRef.current = savedOriginFor(selected.id);
     setNotice(null);
     cancelInFlightCatalogs();
     formRevRef.current += 1;
@@ -289,7 +318,8 @@ export function SettingsView({ onBack, update }: { onBack: () => void; update: U
     const boundHere = isKeyBoundToUrl(selected, selected.base_url);
     const cacheKey = modelCacheKey(selected.id, selected.base_url, accountRevRef.current);
     const hasCached = Object.prototype.hasOwnProperty.call(savedCatalogs, cacheKey);
-    if (!hasCached && (!selected.requires_key || boundHere)) {
+    const damaged = selected.key_status === "damaged";
+    if (!damaged && !hasCached && (!selected.requires_key || boundHere)) {
       void loadModels(selected.id, selected.base_url, null, accountRevRef.current);
     }
     // 只在切换 provider 时重置表单并按需拉取已绑定地址的模型列表
@@ -329,8 +359,12 @@ export function SettingsView({ onBack, update }: { onBack: () => void; update: U
     setDraftKey(null);
     setDraftCatalog(null);
     setPendingDraftAction(null);
-    // 恢复进入临时模式前的模型名，杜绝临时账号专属模型滞留到已保存账号表单里
+    // 恢复进入临时模式前的模型名与来源，绝不把未确认新账号的 `carried` 洗白成 `saved`
     setModel(current.prevModel);
+    modelOriginRef.current =
+      normalizeBaseUrl(baseUrl) === normalizeBaseUrl(selected.base_url)
+        ? { kind: current.prevOrigin }
+        : { kind: "carried" };
     cancelInFlightCatalogs();
     formRevRef.current += 1;
   };
@@ -338,25 +372,42 @@ export function SettingsView({ onBack, update }: { onBack: () => void; update: U
   const handleBaseUrlChange = (nextUrl: string, fromRegionPill = false) => {
     if (busyRef.current !== null) return;
     const nextNormalized = normalizeBaseUrl(nextUrl);
-    if (fromRegionPill && nextNormalized === normalizedBaseUrl) return;
-    // 变更目标地址立即放弃旧地址的临时 Key（并恢复原模型）与过期目录，绝不向新地址转发旧 Key
-    if (draftKeyRef.current) {
-      const prevModel = draftKeyRef.current.prevModel;
-      clearDraftOnBackend(draftKeyRef.current);
-      draftKeyRef.current = null;
-      setDraftKey(null);
-      setDraftCatalog(null);
-      setModel(prevModel);
+    const urlChanged = nextNormalized !== normalizedBaseUrl;
+    if (fromRegionPill && !urlChanged) return;
+    if (urlChanged) {
+      const returnedToSavedUrl = nextNormalized === normalizeBaseUrl(selected.base_url);
+      // 变更目标地址立即放弃旧地址的临时 Key（并恢复原模型）与过期目录，绝不向新地址转发旧 Key
+      if (draftKeyRef.current) {
+        const prevModel = draftKeyRef.current.prevModel;
+        clearDraftOnBackend(draftKeyRef.current);
+        draftKeyRef.current = null;
+        setDraftKey(null);
+        setDraftCatalog(null);
+        setModel(prevModel);
+        modelOriginRef.current =
+          returnedToSavedUrl && prevModel.trim() === selected.model.trim()
+            ? savedOriginFor(selected.id)
+            : { kind: "carried" };
+      } else if (modelOriginRef.current.kind === "picker") {
+        // 地址变更后，旧地址目录点选出的模型不再归属新地址
+        setModel(selected.model);
+        modelOriginRef.current = returnedToSavedUrl ? savedOriginFor(selected.id) : { kind: "carried" };
+      } else {
+        modelOriginRef.current =
+          returnedToSavedUrl && model.trim() === selected.model.trim()
+            ? savedOriginFor(selected.id)
+            : { kind: "carried" };
+      }
+      setPendingDraftAction(null);
+      cancelInFlightCatalogs();
     }
-    setPendingDraftAction(null);
     setBaseUrl(nextUrl);
     setNotice(null);
-    cancelInFlightCatalogs();
     formRevRef.current += 1;
     activeFormRef.current = { id: selected.id, baseUrl: nextNormalized };
 
     // 仅当目标地址无需 Key 或已严格绑定至已保存 Key 时才自动拉取
-    if (fromRegionPill && (!selected.requires_key || isKeyBoundToUrl(selected, nextUrl))) {
+    if (!isConfigDamaged && fromRegionPill && (!selected.requires_key || isKeyBoundToUrl(selected, nextUrl))) {
       const cacheKey = modelCacheKey(selected.id, nextUrl, accountRevRef.current);
       if (!Object.prototype.hasOwnProperty.call(savedCatalogs, cacheKey)) {
         void loadModels(selected.id, nextUrl, null, accountRevRef.current);
@@ -367,6 +418,21 @@ export function SettingsView({ onBack, update }: { onBack: () => void; update: U
   const handleModelChange = (nextModel: string) => {
     if (busyRef.current !== null) return;
     setModel(nextModel);
+    modelOriginRef.current = { kind: "manual" };
+    setPendingDraftAction(null);
+    formRevRef.current += 1;
+  };
+
+  const handleModelPick = (nextModel: string) => {
+    if (busyRef.current !== null) return;
+    setModel(nextModel);
+    modelOriginRef.current = {
+      kind: "picker",
+      providerId: selected.id,
+      baseUrl: normalizedBaseUrl,
+      draftId: activeDraft?.draftId ?? null,
+      accountRev: accountRevRef.current,
+    };
     setPendingDraftAction(null);
     formRevRef.current += 1;
   };
@@ -386,7 +452,24 @@ export function SettingsView({ onBack, update }: { onBack: () => void; update: U
     if (busyRef.current !== null) return;
     const targetId = selected.id;
     const targetUrl = baseUrl;
-    const capturedPrevModel = draftKeyRef.current?.prevModel ?? model;
+    const outgoingDraft = draftKeyRef.current;
+    const outgoingOrigin = modelOriginRef.current;
+    const fromSavedPicker =
+      outgoingDraft === null &&
+      outgoingOrigin.kind === "picker" &&
+      outgoingOrigin.providerId === targetId;
+    const baselineModel = outgoingDraft
+      ? outgoingDraft.prevModel
+      : fromSavedPicker
+        ? selected.model
+        : model;
+    const baselineOrigin: "saved" | "manual" | "carried" = outgoingDraft
+      ? outgoingDraft.prevOrigin
+      : fromSavedPicker
+        ? savedOriginFor(targetId).kind
+        : outgoingOrigin.kind === "picker"
+          ? "carried"
+          : outgoingOrigin.kind;
     // 在 await 之前先取消进行中的旧目录请求，避免旧账号目录在换号途中回填
     cancelInFlightCatalogs();
     setPendingDraftAction(null);
@@ -402,13 +485,25 @@ export function SettingsView({ onBack, update }: { onBack: () => void; update: U
       }
       if (res.action === "cancelled") return;
 
+      // 更换账号时的模型隔离：
+      // 1) 若正在替换一个临时草稿（临时换临时 / 临时换正式），草稿期间的任何模型改动均属于旧草稿，
+      //    立即恢复到进入草稿前的基线模型，绝不把旧草稿的私有模型带给新账号（即使新账号目录拉取失败）；
+      // 2) 若当前模型是从已保存账号的模型目录点选而来（未保存），切入临时草稿或换正式 Key 时立即恢复为
+      //    `selected.model`，绝不把旧账号目录里点选的私有模型带入临时草稿或再传染给后续账号；
+      // 3) 凭证已切换，来源标记为 `carried`，新账号目录非空且不含该模型时必须先确认。
+      if (outgoingDraft !== null || fromSavedPicker) {
+        setModel(baselineModel);
+      }
+      modelOriginRef.current = { kind: "carried" };
+
       if (res.action === "draft") {
         const nextDraft: DraftKeyRef = {
           draftId: res.draft_id,
           mask: res.mask,
           providerId: targetId,
           baseUrl: res.base_url,
-          prevModel: capturedPrevModel,
+          prevModel: baselineModel,
+          prevOrigin: baselineOrigin,
         };
         draftKeyRef.current = nextDraft;
         setDraftKey(nextDraft);
@@ -423,10 +518,11 @@ export function SettingsView({ onBack, update }: { onBack: () => void; update: U
         return;
       }
 
-      // action === "saved"：Rust 已原子同步落盘 base_url + key_base_url + key_mask
+      // action === "saved"：Rust 已原子同步落盘 base_url + key_base_url + key_mask + key_fingerprint
       draftKeyRef.current = null;
       setDraftKey(null);
       setDraftCatalog(null);
+      unconfirmedSavedRef.current.add(targetId);
       const nextRev = accountRevRef.current + 1;
       accountRevRef.current = nextRev;
       setAccountRev(nextRev);
@@ -445,8 +541,43 @@ export function SettingsView({ onBack, update }: { onBack: () => void; update: U
     });
   };
 
+  const confirmLegacyKeyBinding = () => {
+    if (busyRef.current !== null) return;
+    const targetId = selected.id;
+    const targetUrl = baseUrl;
+    cancelInFlightCatalogs();
+    setPendingDraftAction(null);
+    formRevRef.current += 1;
+
+    void guard("key", async () => {
+      const res = await api.confirmLegacyApiKey(targetId, targetUrl);
+      if (!mountedRef.current) return;
+      draftKeyRef.current = null;
+      setDraftKey(null);
+      setDraftCatalog(null);
+      unconfirmedSavedRef.current.add(targetId);
+      modelOriginRef.current = { kind: "carried" };
+      const nextRev = accountRevRef.current + 1;
+      accountRevRef.current = nextRev;
+      setAccountRev(nextRev);
+      dropSavedCatalogsFor(targetId);
+      setBaseUrl(res.base_url);
+      activeFormRef.current = { id: targetId, baseUrl: res.base_url };
+      await refresh();
+      if (!mountedRef.current) return;
+      setNotice({
+        tone: "ok",
+        text: `已确认并将旧版 Key 绑定至 ${res.base_url}（${res.mask}）`,
+      });
+      if (activeFormRef.current.id === targetId && activeFormRef.current.baseUrl === res.base_url) {
+        void loadModels(targetId, res.base_url, null, nextRev);
+      }
+    });
+  };
+
   const commitDraftAndRefresh = async (targetId: string, targetUrl: string, draft: DraftKeyRef) => {
     const res = await api.commitDraftApiKey(targetId, targetUrl, draft.draftId);
+    unconfirmedSavedRef.current.add(targetId);
     draftKeyRef.current = null;
     if (mountedRef.current) {
       setDraftKey(null);
@@ -461,6 +592,24 @@ export function SettingsView({ onBack, update }: { onBack: () => void; update: U
     return { res, nextRev: accountRevRef.current };
   };
 
+  const ensureModelMatchesTargetCatalog = (
+    targetCatalog: readonly string[] | null,
+    targetModel: string,
+  ) => {
+    if (
+      targetCatalog &&
+      targetCatalog.length > 0 &&
+      !targetCatalog.includes(targetModel.trim()) &&
+      modelOriginRef.current.kind !== "manual" &&
+      modelOriginRef.current.kind !== "saved"
+    ) {
+      setModelPickerOpen(true);
+      throw new Error(
+        `当前模型「${targetModel.trim()}」不在当前账号可用列表里，请先从上方「选择模型」重新选择，或手动输入确认模型名。`,
+      );
+    }
+  };
+
   const saveSelected = async (mode: "normal" | "commit-draft" | "discard-draft") => {
     cancelInFlightCatalogs();
     setPendingDraftAction(null);
@@ -470,31 +619,60 @@ export function SettingsView({ onBack, update }: { onBack: () => void; update: U
       let effectiveBaseUrl = baseUrl;
       let effectiveModel = model;
       let committed = false;
+      let restoredWorkingUrl = false;
 
       if (mode === "commit-draft" && activeDraft) {
         if (!model.trim()) {
           throw new Error("模型名不能为空");
         }
+        ensureModelMatchesTargetCatalog(activeDraftCatalog?.models ?? null, model);
         const { res } = await commitDraftAndRefresh(selected.id, baseUrl, activeDraft);
         effectiveBaseUrl = res.base_url;
         committed = true;
       } else if (mode === "discard-draft" && activeDraft) {
-        effectiveModel = activeDraft.prevModel;
+        // 若临时 Key 是在未绑定正式 Key 的新地址（例如切到国际站 .ai）下测试的，
+        // 放弃临时 Key 时同时恢复原可用地址与原已保存模型，绝不把新地址里手填的模型写回原地址。
+        if (selected.requires_key && !isKeyBoundToUrl(selected, baseUrl)) {
+          effectiveBaseUrl = selected.base_url;
+          effectiveModel = selected.model;
+          restoredWorkingUrl = true;
+        } else {
+          effectiveModel = activeDraft.prevModel;
+        }
+        const restoredOrigin: ModelSelectionOrigin = restoredWorkingUrl
+          ? savedOriginFor(selected.id)
+          : { kind: activeDraft.prevOrigin };
         clearDraftOnBackend(activeDraft);
         draftKeyRef.current = null;
         if (mountedRef.current) {
           setDraftKey(null);
           setDraftCatalog(null);
+          setBaseUrl(effectiveBaseUrl);
           setModel(effectiveModel);
+          activeFormRef.current = { id: selected.id, baseUrl: normalizeBaseUrl(effectiveBaseUrl) };
+          modelOriginRef.current = restoredOrigin;
         }
+        const restoredCacheKey = modelCacheKey(selected.id, effectiveBaseUrl, accountRevRef.current);
+        const restoredCatalog = Object.prototype.hasOwnProperty.call(savedCatalogs, restoredCacheKey)
+          ? savedCatalogs[restoredCacheKey]
+          : null;
+        ensureModelMatchesTargetCatalog(restoredCatalog, effectiveModel);
+      } else {
+        const savedCatalog = hasSavedCatalog ? savedCatalogs[savedCacheKey] : null;
+        ensureModelMatchesTargetCatalog(savedCatalog, effectiveModel);
       }
 
       if (!effectiveModel.trim()) {
         throw new Error("模型名不能为空");
       }
 
+      const shouldPersist =
+        !restoredWorkingUrl ||
+        isUnsavedForm(selected, { baseUrl: effectiveBaseUrl, model: effectiveModel, key: "" });
       try {
-        await api.saveProvider(selected.id, effectiveBaseUrl, effectiveModel);
+        if (shouldPersist) {
+          await api.saveProvider(selected.id, effectiveBaseUrl, effectiveModel);
+        }
       } catch (err) {
         if (committed && mountedRef.current) {
           await refresh();
@@ -503,17 +681,33 @@ export function SettingsView({ onBack, update }: { onBack: () => void; update: U
       }
       // 正在用的换了地址或模型：旧模型的学习笔记不作数。没换就留着，免得来一趟设置就重新花钱
       if (selected.active && isUnsavedForm(selected, { baseUrl: effectiveBaseUrl, model: effectiveModel, key: "" })) forgetStudyNotes();
+      const confirmedBoundConfig =
+        !restoredWorkingUrl && !(mode === "normal" && selected.requires_key && !savedKeyBoundHere);
+      if (confirmedBoundConfig) {
+        unconfirmedSavedRef.current.delete(selected.id);
+        modelOriginRef.current = { kind: "saved" };
+      } else {
+        modelOriginRef.current =
+          mode === "normal" && selected.requires_key && !savedKeyBoundHere
+            ? { kind: "carried" }
+            : savedOriginFor(selected.id);
+      }
       await refresh();
       if (!mountedRef.current) return;
 
       if (mode === "commit-draft") {
         setNotice({ tone: "ok", text: "已保存临时 Key 与配置" });
+      } else if (mode === "discard-draft" && restoredWorkingUrl) {
+        setNotice({
+          tone: "ok",
+          text: `已放弃临时 Key，并恢复原地址与模型（${effectiveModel}）`,
+        });
       } else if (mode === "discard-draft") {
         setNotice({ tone: "ok", text: `已放弃临时 Key 并恢复模型 ${effectiveModel}，配置已保存` });
       } else if (selected.requires_key && !savedKeyBoundHere) {
         setNotice({
           tone: "warn",
-          text: "配置已保存（注意：当前 Base URL 尚未绑定正式 API Key，请先输入并保存 Key）",
+          text: "已写入新地址，但当前 Base URL 尚未绑定正式 API Key；请先输入并保存 Key，否则查词将被拦截",
         });
       } else {
         setNotice({ tone: "ok", text: "配置已保存" });
@@ -535,18 +729,29 @@ export function SettingsView({ onBack, update }: { onBack: () => void; update: U
         if (!model.trim()) {
           throw new Error("模型名不能为空");
         }
+        ensureModelMatchesTargetCatalog(activeDraftCatalog?.models ?? null, model);
         const { res } = await commitDraftAndRefresh(selected.id, baseUrl, activeDraft);
         effectiveBaseUrl = res.base_url;
         committed = true;
       } else if (mode === "discard-draft" && activeDraft) {
         effectiveModel = activeDraft.prevModel;
+        const restoredOrigin: ModelSelectionOrigin = { kind: activeDraft.prevOrigin };
         clearDraftOnBackend(activeDraft);
         draftKeyRef.current = null;
         if (mountedRef.current) {
           setDraftKey(null);
           setDraftCatalog(null);
           setModel(effectiveModel);
+          modelOriginRef.current = restoredOrigin;
         }
+        const restoredCacheKey = modelCacheKey(selected.id, effectiveBaseUrl, accountRevRef.current);
+        const restoredCatalog = Object.prototype.hasOwnProperty.call(savedCatalogs, restoredCacheKey)
+          ? savedCatalogs[restoredCacheKey]
+          : null;
+        ensureModelMatchesTargetCatalog(restoredCatalog, effectiveModel);
+      } else {
+        const savedCatalog = hasSavedCatalog ? savedCatalogs[savedCacheKey] : null;
+        ensureModelMatchesTargetCatalog(savedCatalog, effectiveModel);
       }
 
       if (!effectiveModel.trim()) {
@@ -568,6 +773,8 @@ export function SettingsView({ onBack, update }: { onBack: () => void; update: U
         }
         throw err;
       }
+      unconfirmedSavedRef.current.delete(selected.id);
+      modelOriginRef.current = { kind: "saved" };
       await refresh();
       if (!mountedRef.current) return;
       setNotice({ tone: "ok", text: `已切换到 ${selected.label}` });
@@ -645,6 +852,7 @@ export function SettingsView({ onBack, update }: { onBack: () => void; update: U
         <ModelPicker
           model={model}
           onChange={handleModelChange}
+          onPick={handleModelPick}
           models={availableModels}
           fetched={modelsFetched}
           loading={modelsLoading}
@@ -672,11 +880,21 @@ export function SettingsView({ onBack, update }: { onBack: () => void; update: U
               <span className="font-mono text-[13.5px] text-[#f0b45e]">
                 临时 Key（未保存）· {activeDraft.mask}
               </span>
+            ) : isConfigDamaged ? (
+              <span className="text-[13.5px] text-[#f6b09b]">配置文件记录损坏，已停止使用密钥</span>
+            ) : isKeyConflict ? (
+              <span className="text-[13.5px] text-[#f0b45e]">
+                钥匙串与配置冲突（{selected.key_masked ?? "未知"}）· 请重新输入或删除
+              </span>
+            ) : isLegacyUnconfirmed ? (
+              <span className="text-[13.5px] text-[#f0b45e]">
+                旧版 Key 待确认目标地址 · {selected.key_masked}
+              </span>
             ) : savedKeyBoundHere ? (
               <span className="font-mono text-[14px] text-muted">{selected.key_masked}</span>
-            ) : selected.key_masked ? (
+            ) : selected.key_masked && selected.key_base_url ? (
               <span className="text-[13.5px] text-[#f0b45e]">
-                当前地址未绑定（已存 Key 仅绑定 {selected.key_base_url ?? selected.base_url}）
+                当前地址未绑定（已存 Key 仅绑定 {selected.key_base_url}）
               </span>
             ) : (
               <span className="text-[14px] text-muted">
@@ -684,6 +902,22 @@ export function SettingsView({ onBack, update }: { onBack: () => void; update: U
               </span>
             )}
           </div>
+
+          {!activeDraft && isConfigDamaged && selected.config_error && (
+            <p role="alert" className="mt-2 text-[13px] leading-relaxed text-[#f6b09b]">
+              {selected.config_error}
+            </p>
+          )}
+          {!activeDraft && isLegacyUnconfirmed && (
+            <p className="mt-2 text-[13px] leading-relaxed text-[#f0b45e]">
+              检测到旧版已保存的 API Key（{selected.key_masked}），尚未确认目标地址。请核对上方 Base URL，确认无误后点击「确认绑定至当前地址」，或重新输入 Key。
+            </p>
+          )}
+          {!activeDraft && isKeyConflict && (
+            <p className="mt-2 text-[13px] leading-relaxed text-[#f0b45e]">
+              检测到本机钥匙串与当前设置不一致（可能曾回退旧版并更换或删除过 Key），已阻止发送旧密钥。请点击「更换 Key」重新确认账号，或点击「删除旧 Key」清除后重设。
+            </p>
+          )}
 
           {selected.requires_key ? (
             <div className="mt-2.5 flex flex-wrap items-center gap-2">
@@ -738,13 +972,23 @@ export function SettingsView({ onBack, update }: { onBack: () => void; update: U
                 </>
               ) : (
                 <>
+                  {isLegacyUnconfirmed && (
+                    <button
+                      type="button"
+                      disabled={busy !== null}
+                      onClick={confirmLegacyKeyBinding}
+                      className="rounded-md border border-acc/60 bg-[rgba(255,82,48,0.12)] px-3.5 py-2 text-[14px] text-paper disabled:opacity-60"
+                    >
+                      确认绑定至当前地址
+                    </button>
+                  )}
                   <button
                     type="button"
                     disabled={busy !== null}
                     onClick={() => runPromptKey("save")}
                     className="rounded-md border border-line-strong px-3.5 py-2 text-[14px] text-paper disabled:opacity-60"
                   >
-                    {savedKeyBoundHere ? "更换 Key" : "输入并保存 Key"}
+                    {savedKeyBoundHere || isLegacyUnconfirmed || isKeyConflict ? "更换 Key" : "输入并保存 Key"}
                   </button>
                   <button
                     type="button"
@@ -769,6 +1013,11 @@ export function SettingsView({ onBack, update }: { onBack: () => void; update: U
                           if (!mountedRef.current) return;
                           setDraftKey(null);
                           setDraftCatalog(null);
+                          if (modelOriginRef.current.kind === "picker") {
+                            setModel(selected.model);
+                          }
+                          unconfirmedSavedRef.current.add(targetId);
+                          modelOriginRef.current = { kind: "carried" };
                           const nextRev = accountRevRef.current + 1;
                           accountRevRef.current = nextRev;
                           setAccountRev(nextRev);
@@ -933,7 +1182,7 @@ export function SettingsView({ onBack, update }: { onBack: () => void; update: U
               当前正在使用临时测试 Key（{activeDraft.mask}，尚未存入钥匙串）。
               {pendingDraftAction === "activate"
                 ? `请选择要使用哪个账号切换到 ${selected.label}（当前选中模型：${model.trim() || selected.model}）：`
-                : `请选择如何处理临时 Key 与当前配置（当前选中模型：${model.trim() || selected.model}；原模型：${activeDraft.prevModel}）：`}
+                : `请选择如何处理临时 Key 与当前配置（当前选中模型：${model.trim() || selected.model}；原模型：${selected.requires_key && !savedKeyBoundHere ? selected.model : activeDraft.prevModel}）：`}
             </p>
             <div className="mt-2.5 flex flex-wrap items-center gap-2">
               <button
@@ -966,7 +1215,9 @@ export function SettingsView({ onBack, update }: { onBack: () => void; update: U
                   onClick={() => void saveSelected("discard-draft")}
                   className="rounded-md border border-line-strong px-3.5 py-2 text-[13.5px] text-paper disabled:opacity-60"
                 >
-                  放弃临时 Key，恢复原模型并保存
+                  {selected.requires_key && !savedKeyBoundHere
+                    ? "放弃临时 Key，恢复原地址与模型"
+                    : "放弃临时 Key，恢复原模型并保存"}
                 </button>
               )}
               <button

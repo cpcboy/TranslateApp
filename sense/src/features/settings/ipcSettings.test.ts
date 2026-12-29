@@ -23,6 +23,15 @@ describe("设置页 IPC 契约与密钥隔离守卫", () => {
     expect(ipcSource).toContain('"prompt_api_key"');
     expect(ipcSource).toContain('"commit_draft_api_key"');
     expect(ipcSource).toContain('"discard_draft_api_key"');
+    expect(ipcSource).toContain('"confirm_legacy_api_key"');
+  });
+
+  it("confirmLegacyApiKey 按当前确认地址透传给 Rust", async () => {
+    await api.confirmLegacyApiKey("kimi", "https://api.moonshot.ai/v1");
+    expect(invokeMock).toHaveBeenLastCalledWith("confirm_legacy_api_key", {
+      id: "kimi",
+      baseUrl: "https://api.moonshot.ai/v1",
+    });
   });
 
   it("显式传入空串或空白 baseUrl 时原样交给 Rust 校验，绝不强转为 null 回退旧地址", async () => {

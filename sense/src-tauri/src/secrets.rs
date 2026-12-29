@@ -43,6 +43,27 @@ pub fn endpoint_account(provider: &str, normalized_base_url: &str) -> String {
     format!("provider:{provider}@{hex}")
 }
 
+/// 不可逆的完整 256-bit 凭证绑定指纹（存入 `settings.json` 的 `key_fingerprint`）。
+///
+/// 绝不用 4 位掩码后缀代表账号身份：只有当钥匙串条目的完整 SHA-256 指纹与配置中记录一致、
+/// 且不存在旧版 `provider:<id>` 冲突条目时，才允许发送凭证。
+pub fn key_fingerprint(provider: &str, normalized_base_url: &str, key: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"sense-key-v1\n");
+    hasher.update(provider.as_bytes());
+    hasher.update(b"\n");
+    hasher.update(normalized_base_url.as_bytes());
+    hasher.update(b"\n");
+    hasher.update(key.trim().as_bytes());
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(64);
+    for byte in digest {
+        use std::fmt::Write;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    hex
+}
+
 fn entry_for_account(account: &str) -> Result<keyring::Entry, String> {
     keyring::Entry::new(SERVICE, account).map_err(|err| format!("打开钥匙串失败: {err}"))
 }
@@ -78,6 +99,16 @@ pub fn get_key_for_endpoint(provider: &str, base_url: &str) -> Result<Option<Str
     }
 }
 
+pub fn set_legacy_key(provider: &str, key: &str) -> Result<(), String> {
+    let key = key.trim();
+    if key.is_empty() {
+        return Err("Key 不能为空".to_string());
+    }
+    entry_for_account(&legacy_account(provider))?
+        .set_password(key)
+        .map_err(|err| format!("写入钥匙串失败: {err}"))
+}
+
 pub fn get_legacy_key(provider: &str) -> Result<Option<String>, String> {
     match entry_for_account(&legacy_account(provider))?.get_password() {
         Ok(key) => Ok(Some(key)),
@@ -105,6 +136,10 @@ pub fn delete_legacy_key(provider: &str) -> Result<(), String> {
 pub enum BoundKeyError {
     Missing,
     DestinationMismatch { bound_url: String },
+    /// 旧版本升级上来的密钥尚未经用户显式确认目标地址，禁止自动发送。
+    UnconfirmedLegacy,
+    /// `settings.json` 与钥匙串条目存在冲突（例如回退旧版后更换过 Key），禁止静默复用旧账号。
+    AccountConflict,
     Keychain(String),
 }
 
@@ -117,19 +152,29 @@ impl BoundKeyError {
             BoundKeyError::DestinationMismatch { bound_url } => format!(
                 "当前 Base URL 与已保存 API Key 绑定的地址（{bound_url}）不一致，已阻止向未确认地址发送密钥。请先为当前地址重新输入并保存 API Key。"
             ),
+            BoundKeyError::UnconfirmedLegacy => {
+                "检测到旧版已保存的 API Key 尚未确认绑定地址，为防止将旧密钥发往错误服务器已暂停请求。请打开设置核对 Base URL 并点击「确认绑定至当前地址」，或重新输入 Key。"
+                    .to_string()
+            }
+            BoundKeyError::AccountConflict => {
+                "检测到本机钥匙串与当前设置不一致（可能曾回退旧版并更换或删除过 Key），为防止误用旧账号已暂停请求。请打开设置重新输入并保存 API Key。"
+                    .to_string()
+            }
             BoundKeyError::Keychain(err) => err.clone(),
         }
     }
 }
 
-/// 纯函数：校验目标地址与已保存凭证的绑定关系，绝不向不匹配的目标地址读取或转发密钥。
+/// 纯函数：严格校验 `settings.json` 元信息与钥匙串条目的一致性：
+/// 1. `key_mask` 缺失时一律返回 `Missing`，绝不静默复活残留的端点条目或旧版条目（防止回退旧版删 Key 后再升级复活旧 Key）；
+/// 2. 只有 `key_mask` 没有显式 `key_base_url` 时返回 `UnconfirmedLegacy`，绝不靠已保存的 `base_url` 猜测目标地址（防止升级后把 B 的旧 Key 自动发往 A）；
+/// 3. 存在旧版 `provider:<id>` 冲突条目或 256-bit `key_fingerprint` 不一致时返回 `AccountConflict`，绝不靠 4 位掩码后缀判定账号身份。
 pub fn resolve_bound_key<FE, FL>(
     provider_id: &str,
     target_url: &str,
-    saved_url: &str,
     key_mask: Option<&str>,
     key_base_url: Option<&str>,
-    legacy_bound: bool,
+    expected_fingerprint: Option<&str>,
     mut get_endpoint: FE,
     mut get_legacy: FL,
 ) -> Result<String, BoundKeyError>
@@ -138,106 +183,181 @@ where
     FL: FnMut(&str) -> Result<Option<String>, String>,
 {
     let target = normalize_base_url(target_url);
-    let saved = normalize_base_url(saved_url);
     if target.is_empty() {
         return Err(BoundKeyError::Missing);
     }
-    let explicit_bound = key_base_url
-        .map(normalize_base_url)
-        .filter(|value| !value.is_empty());
 
-    // 显式记录了 key_base_url：严格绑定于此地址；
-    // 旧版本升级用户只有 key_mask 没有 key_base_url：隐式绑定于已落盘的 saved_url。
-    let effective_bound = explicit_bound.clone().or_else(|| {
-        key_mask
-            .filter(|m| !m.trim().is_empty())
-            .filter(|_| !saved.is_empty())
-            .map(|_| saved.clone())
-    });
-
-    if let Some(bound) = effective_bound {
-        if target != bound {
-            return Err(BoundKeyError::DestinationMismatch { bound_url: bound });
-        }
-        if let Some(key) = get_endpoint(provider_id, &target).map_err(BoundKeyError::Keychain)? {
-            return Ok(key);
-        }
-        // 仅在旧版未迁移用户（无 key_base_url，或仅由 save_provider 锁定旧地址且标记 key_legacy_bound）
-        // 且已确认 target == bound 时，允许兼容读取旧 account（`provider:<id>`）；
-        // 一旦经新流程保存新 Key，key_legacy_bound 会被清除，不再回退旧 account。
-        if explicit_bound.is_none() || legacy_bound {
-            if let Some(key) = get_legacy(provider_id).map_err(BoundKeyError::Keychain)? {
-                return Ok(key);
-            }
-        }
+    let Some(expected_mask) = key_mask.map(str::trim).filter(|m| !m.is_empty()) else {
+        // 设置里已没有 key_mask（例如未设置或在旧版里点过删除）：绝不读取或复活任何残余钥匙串条目
         return Err(BoundKeyError::Missing);
+    };
+
+    let Some(bound) = key_base_url
+        .map(normalize_base_url)
+        .filter(|value| !value.is_empty())
+    else {
+        // 旧版升级记录没有显式确认过 key_base_url：必须由用户在设置页核对地址并显式确认一次
+        return Err(BoundKeyError::UnconfirmedLegacy);
+    };
+
+    if target != bound {
+        return Err(BoundKeyError::DestinationMismatch { bound_url: bound });
     }
 
-    // settings.json 里没有 key_mask / key_base_url 记录（例如重装或删除了 settings.json）：
-    // 只允许读取经目标地址 SHA-256 绑定的端点条目 `provider:<id>@<hash(target)>`；
-    // 绝不回退读取无地址绑定的旧 `provider:<id>` 条目，防止重置配置后把旧网关 Key 静默发给默认公网端点。
-    if target == saved {
-        if let Some(key) = get_endpoint(provider_id, &target).map_err(BoundKeyError::Keychain)? {
-            return Ok(key);
+    // 本版本保存/确认时会清理旧版 provider:<id>；若此处仍存在旧版条目，说明旧版覆盖过凭证，直接判冲突
+    if get_legacy(provider_id)
+        .map_err(BoundKeyError::Keychain)?
+        .is_some()
+    {
+        return Err(BoundKeyError::AccountConflict);
+    }
+
+    let Some(key) = get_endpoint(provider_id, &target).map_err(BoundKeyError::Keychain)? else {
+        return Err(BoundKeyError::Missing);
+    };
+
+    let Some(expected_fp) = expected_fingerprint
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        // 缺少完整 256-bit 绑定指纹（绝不把 4 位掩码后缀当成账号身份证明）
+        if mask(&key) != expected_mask {
+            return Err(BoundKeyError::AccountConflict);
         }
+        return Err(BoundKeyError::UnconfirmedLegacy);
+    };
+
+    if key_fingerprint(provider_id, &target, &key) != expected_fp || mask(&key) != expected_mask {
+        return Err(BoundKeyError::AccountConflict);
     }
 
-    Err(BoundKeyError::Missing)
+    Ok(key)
 }
 
-/// 读取 settings.json 中某 provider 的 `(key_mask, key_base_url, key_legacy_bound)` 状态；
-/// 配置文件损坏或无法读取时显式返回错误（fail-closed），绝不静默降级。
-fn key_binding_state(
-    app: &tauri::AppHandle,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyBindingStatus {
+    None,
+    Bound,
+    LegacyUnconfirmed,
+    Conflict,
+    Damaged,
+}
+
+impl KeyBindingStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            KeyBindingStatus::None => "none",
+            KeyBindingStatus::Bound => "bound",
+            KeyBindingStatus::LegacyUnconfirmed => "legacy_unconfirmed",
+            KeyBindingStatus::Conflict => "conflict",
+            KeyBindingStatus::Damaged => "damaged",
+        }
+    }
+}
+
+/// 纯函数：计算设置页应展示的凭证绑定状态，同时不静默掩盖冲突或未确认旧版密钥。
+pub fn inspect_key_status<FE, FL>(
+    provider_id: &str,
+    key_mask: Option<&str>,
+    key_base_url: Option<&str>,
+    expected_fingerprint: Option<&str>,
+    get_endpoint: FE,
+    get_legacy: FL,
+) -> (KeyBindingStatus, Option<String>)
+where
+    FE: FnMut(&str, &str) -> Result<Option<String>, String>,
+    FL: FnMut(&str) -> Result<Option<String>, String>,
+{
+    let Some(_) = key_mask.map(str::trim).filter(|m| !m.is_empty()) else {
+        return (KeyBindingStatus::None, None);
+    };
+    let Some(bound) = key_base_url
+        .map(normalize_base_url)
+        .filter(|s| !s.is_empty())
+    else {
+        return (KeyBindingStatus::LegacyUnconfirmed, None);
+    };
+    match resolve_bound_key(
+        provider_id,
+        &bound,
+        key_mask,
+        Some(&bound),
+        expected_fingerprint,
+        get_endpoint,
+        get_legacy,
+    ) {
+        Ok(_) => (KeyBindingStatus::Bound, Some(bound)),
+        Err(BoundKeyError::UnconfirmedLegacy) => (KeyBindingStatus::LegacyUnconfirmed, None),
+        Err(BoundKeyError::AccountConflict | BoundKeyError::Missing) => {
+            (KeyBindingStatus::Conflict, None)
+        }
+        Err(BoundKeyError::DestinationMismatch { .. } | BoundKeyError::Keychain(_)) => {
+            (KeyBindingStatus::Conflict, None)
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct KeyBindingState {
+    pub key_mask: Option<String>,
+    pub key_base_url: Option<String>,
+    pub key_fingerprint: Option<String>,
+}
+
+/// 从已读取且严格校验过的 `settings.json` 文档提取某 provider 的凭证元信息。
+pub fn key_binding_from_doc(
+    doc: &serde_json::Value,
     id: &str,
-) -> Result<(Option<String>, Option<String>, bool), String> {
-    let value = settings::read_value(app)?;
-    let mask = value
+) -> Result<KeyBindingState, String> {
+    // 复用严格形状校验：providers 为非对象、providers[id] 为 null 或字段类型错误一律 fail-closed
+    let _ = crate::providers::validate_provider_record(doc, id)?;
+    let key_mask = doc
         .pointer(&format!("/providers/{id}/key_mask"))
         .and_then(|item| item.as_str())
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string);
-    let base_url = value
+    let key_base_url = doc
         .pointer(&format!("/providers/{id}/key_base_url"))
         .and_then(|item| item.as_str())
         .map(normalize_base_url)
         .filter(|s| !s.is_empty());
-    let legacy_bound = value
-        .pointer(&format!("/providers/{id}/key_legacy_bound"))
-        .and_then(|item| item.as_bool())
-        .unwrap_or(false);
-    Ok((mask, base_url, legacy_bound))
+    let key_fingerprint = doc
+        .pointer(&format!("/providers/{id}/key_fingerprint"))
+        .and_then(|item| item.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    Ok(KeyBindingState {
+        key_mask,
+        key_base_url,
+        key_fingerprint,
+    })
 }
 
-/// 读取 settings.json 中某 provider 的 `(key_mask, key_base_url)` 元信息（供设置页展示）。
-pub fn key_binding_meta(app: &tauri::AppHandle, id: &str) -> (Option<String>, Option<String>) {
-    match key_binding_state(app, id) {
-        Ok((mask, base_url, _)) => (mask, base_url),
-        Err(_) => (None, None),
-    }
+/// 读取 settings.json 中某 provider 的凭证绑定状态；配置文件或记录损坏时 fail-closed 返回错误。
+pub fn key_binding_state(app: &tauri::AppHandle, id: &str) -> Result<KeyBindingState, String> {
+    let value = settings::read_value(app)?;
+    key_binding_from_doc(&value, id)
 }
 
-/// 为某次请求（目标地址 `target_url`）取出绑定到该地址的已保存 Key。
+/// 为某次请求（目标地址 `target_url`）取出严格校验通过的已保存 Key。
 pub fn key_for_target(
     app: &tauri::AppHandle,
     provider_id: &str,
     requires_key: bool,
     target_url: &str,
-    saved_url: &str,
 ) -> Result<Option<String>, BoundKeyError> {
     if !requires_key {
         return Ok(None);
     }
-    let (mask, bound_url, legacy_bound) =
-        key_binding_state(app, provider_id).map_err(BoundKeyError::Keychain)?;
+    let state = key_binding_state(app, provider_id).map_err(BoundKeyError::Keychain)?;
     resolve_bound_key(
         provider_id,
         target_url,
-        saved_url,
-        mask.as_deref(),
-        bound_url.as_deref(),
-        legacy_bound,
+        state.key_mask.as_deref(),
+        state.key_base_url.as_deref(),
+        state.key_fingerprint.as_deref(),
         get_key_for_endpoint,
         get_legacy_key,
     )
@@ -249,13 +369,7 @@ pub fn key_for_app(
     app: &tauri::AppHandle,
     provider: &crate::providers::Provider,
 ) -> Result<Option<String>, BoundKeyError> {
-    key_for_target(
-        app,
-        &provider.id,
-        provider.requires_key,
-        &provider.base_url,
-        &provider.base_url,
-    )
+    key_for_target(app, &provider.id, provider.requires_key, &provider.base_url)
 }
 
 // ───────────────────────── 不透明临时测试 Key 存储（仅驻留 Rust 内存） ─────────────────────────
@@ -587,16 +701,16 @@ mod tests {
     #[test]
     fn bound_key_never_forwards_to_different_endpoint() {
         let called_keychain = std::cell::Cell::new(false);
+        let fp = key_fingerprint("kimi", "https://api.moonshot.cn/v1", "sk-secret-cn-1111");
         let err = resolve_bound_key(
             "kimi",
             "https://api.moonshot.ai/v1",
-            "https://api.moonshot.cn/v1",
             Some("sk-****1111"),
             Some("https://api.moonshot.cn/v1"),
-            false,
+            Some(&fp),
             |_, _| {
                 called_keychain.set(true);
-                Ok(Some("secret-cn".into()))
+                Ok(Some("sk-secret-cn-1111".into()))
             },
             |_| {
                 called_keychain.set(true);
@@ -607,100 +721,101 @@ mod tests {
         assert!(!called_keychain.get(), "地址不匹配时绝不能去读钥匙串");
         assert!(matches!(err, BoundKeyError::DestinationMismatch { .. }));
 
-        // 匹配的地址正常返回对应端点密钥
+        // 匹配的地址且指纹一致且无 legacy 冲突：正常返回对应端点密钥
         let ok = resolve_bound_key(
             "kimi",
             "https://api.moonshot.cn/v1/",
-            "https://api.moonshot.cn/v1",
             Some("sk-****1111"),
             Some("https://api.moonshot.cn/v1"),
-            false,
+            Some(&fp),
             |_, url| {
                 assert_eq!(url, "https://api.moonshot.cn/v1");
-                Ok(Some("secret-cn".into()))
+                Ok(Some("sk-secret-cn-1111".into()))
             },
             |_| Ok(None),
         )
-        .expect("绑定地址匹配应返回密钥");
-        assert_eq!(ok, "secret-cn");
+        .expect("绑定地址与指纹匹配应返回密钥");
+        assert_eq!(ok, "sk-secret-cn-1111");
     }
 
     #[test]
-    fn legacy_key_without_key_base_url_works_only_for_saved_url() {
-        let ok = resolve_bound_key(
+    fn legacy_upgrade_and_rollback_conflicts_require_confirmation_and_never_revive_deleted_keys() {
+        // 1. 旧版升级（有 key_mask 无 key_base_url）：绝不猜测目标地址并自动发往 A，必须返回 UnconfirmedLegacy
+        let called = std::cell::Cell::new(false);
+        let upgrade_err = resolve_bound_key(
             "deepseek",
             "https://api.deepseek.com/v1",
-            "https://api.deepseek.com/v1",
-            Some("sk-****old1"),
+            Some("****forB"),
             None,
-            false,
-            |_, _| Ok(None),
-            |_| Ok(Some("sk-legacy-secret".into())),
-        )
-        .expect("旧版升级用户访问原地址应兼容");
-        assert_eq!(ok, "sk-legacy-secret");
-
-        let err = resolve_bound_key(
-            "deepseek",
-            "https://other.proxy/v1",
-            "https://api.deepseek.com/v1",
-            Some("sk-****old1"),
             None,
-            false,
-            |_, _| Ok(None),
-            |_| Ok(Some("sk-legacy-secret".into())),
-        )
-        .expect_err("旧版 Key 绝不能转发到新填的其他地址");
-        assert!(matches!(err, BoundKeyError::DestinationMismatch { .. }));
+            |_, _| {
+                called.set(true);
+                Ok(None)
+            },
+            |_| {
+                called.set(true);
+                Ok(Some("sk-for-B-secret-forB".into()))
+            },
+        );
+        assert_eq!(upgrade_err, Err(BoundKeyError::UnconfirmedLegacy));
+        assert!(!called.get(), "未确认旧版密钥绝不触碰钥匙串");
 
-        // 旧版用户改过一次 base_url（由 save_provider 回填 key_base_url + key_legacy_bound=true）后再改回原地址，仍能命中旧 Key
-        let reverted = resolve_bound_key(
+        // 2. 回退旧版替换 Key 再升回：旧版写了 legacy 条目并改了 key_mask，同时保留了 bound 端点条目 -> 必须判 AccountConflict
+        let fp_orig = key_fingerprint("deepseek", "https://api.deepseek.com/v1", "sk-original-1111");
+        let conflict_legacy = resolve_bound_key(
             "deepseek",
             "https://api.deepseek.com/v1",
-            "https://api.deepseek.com/v1",
-            Some("sk-****old1"),
+            Some("sk-****ered"),
             Some("https://api.deepseek.com/v1"),
-            true,
-            |_, _| Ok(None),
-            |_| Ok(Some("sk-legacy-secret".into())),
-        )
-        .expect("旧版用户改回原绑定地址仍应可用");
-        assert_eq!(reverted, "sk-legacy-secret");
-
-        // 新流程显式绑定（legacy_bound=false）时，即使存在残留 legacy 条目也不回退读取
-        let strict = resolve_bound_key(
-            "deepseek",
-            "https://new.proxy/v1",
-            "https://new.proxy/v1",
-            Some("sk-****new2"),
-            Some("https://new.proxy/v1"),
-            false,
-            |_, _| Ok(None),
-            |_| Ok(Some("sk-stale-legacy".into())),
+            Some(&fp_orig),
+            |_, _| Ok(Some("sk-original-1111".into())),
+            |_| Ok(Some("sk-reentered-ered".into())),
         );
-        assert_eq!(strict, Err(BoundKeyError::Missing));
+        assert_eq!(conflict_legacy, Err(BoundKeyError::AccountConflict));
 
-        // 删除/重置 settings.json 导致 key_mask 缺失时，绝不能把无地址绑定的旧 legacy Key 发给默认公网端点或任意新地址
-        let after_reset = resolve_bound_key(
+        // 即使两个 Key 恰好拥有完全相同的后 4 位，256-bit 指纹不同依然必须判 AccountConflict
+        let same_suffix_conflict = resolve_bound_key(
             "deepseek",
             "https://api.deepseek.com/v1",
+            Some("sk-****1111"),
+            Some("https://api.deepseek.com/v1"),
+            Some(&fp_orig),
+            |_, _| Ok(Some("sk-DIFFERENT-1111".into())),
+            |_| Ok(None),
+        );
+        assert_eq!(same_suffix_conflict, Err(BoundKeyError::AccountConflict));
+
+        // 3. 回退旧版删除 Key 再升回：settings.json 没有 key_mask，即使端点条目仍残留在钥匙串也绝不复活
+        let deleted_err = resolve_bound_key(
+            "deepseek",
             "https://api.deepseek.com/v1",
             None,
-            None,
-            false,
-            |_, _| Ok(None),
-            |_| Ok(Some("sk-corp-legacy-secret".into())),
+            Some("https://api.deepseek.com/v1"),
+            Some(&fp_orig),
+            |_, _| Ok(Some("sk-original-1111".into())),
+            |_| Ok(None),
         );
-        assert_eq!(after_reset, Err(BoundKeyError::Missing));
+        assert_eq!(deleted_err, Err(BoundKeyError::Missing));
 
-        // 空目标地址或空白 meta 必须返回 Missing
+        // 4. 缺失 key_fingerprint 时绝不把 4 位后缀当成身份证明
+        let no_fp = resolve_bound_key(
+            "deepseek",
+            "https://api.deepseek.com/v1",
+            Some("sk-****1111"),
+            Some("https://api.deepseek.com/v1"),
+            None,
+            |_, _| Ok(Some("sk-original-1111".into())),
+            |_| Ok(None),
+        );
+        assert_eq!(no_fp, Err(BoundKeyError::UnconfirmedLegacy));
+
+        // 5. 空目标地址或空白 meta 必须返回 Missing
         let empty = resolve_bound_key(
             "deepseek",
             "   ",
-            "   ",
             Some("   "),
             Some("   "),
-            false,
+            None,
             |_, _| Ok(Some("should-not-read".into())),
             |_| Ok(Some("should-not-read".into())),
         );
