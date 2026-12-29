@@ -4,6 +4,44 @@
 
 ## [Unreleased]
 
+### 修复 · 2026-12-29 — Kimi 交付评审 8 项整改：目标地址绑定密钥、原生安全弹窗、错误脱敏、并发竞态与 Kimi K3 兼容
+
+**起因**：对照独立交付评审报告（`SENSE-Delivery-Review-ef4390d7/Review.html`）逐条核实并确认了全部 8 项问题（4 项 P1 + 4 项 P2），一次性彻底收口。
+
+**改了什么**
+- **P1 #1 目标地址严格绑定密钥，绝不把旧 Key 发往未确认地址**（`sense/src-tauri/src/secrets.rs`、`commands/settings.rs`、`commands/{lookup,longtext,reading,speech}.rs`、`capture.rs`、`src/features/settings/{form.ts,SettingsView.tsx}`）：
+  - Keychain 账号升级为按规整目标 URL 哈希隔离的 `provider:<id>@<sha256_16>`，并在 `settings.json` 同步原子落盘 `base_url` + `key_base_url` + `key_mask`（`save_bound_key_with_ops` 先 fail-fast 读校验 `settings.json` 并快照同地址原值，写盘失败精确回滚原密钥而非丢失/残余；`clear_api_key_with_ops` 同样先 fail-fast 读校验再精确删目标地址条目）。
+  - 所有查词、长文、阅读辅助、朗读、截屏与设置页拉模型/测试连接均改走 `secrets::key_for_app` / `secrets::key_for_target`：目标 URL 与已绑定 `key_base_url` 不一致直接报 `DestinationMismatch`，绝不读取钥匙串或转发凭证；`v0.1.12` 老用户保留 `key_mask` 时仅对已保存原地址兼容读取旧 `provider:<id>`（改过地址又改回时通过 `key_legacy_bound` 保持可用），重置/清空配置缺 `key_mask` 时绝不回退读取无地址绑定的旧 `provider:<id>`；`settings.json` 损坏时 fail-closed 报错；`normalize_base_url` 与 `validate_base_url` 统一剥离/拒绝 `#fragment`、拒绝非 ASCII/控制符 Key。
+  - 设置页切换 Kimi「中国站 (.cn) / 国际站 (.ai)」时，若目标地址未绑定已保存 Key 则零自动请求并明确提示「当前地址未绑定」。
+- **P1 #2 选模型的账号与实际运行的账号严格一致**（`commands/settings.rs`、`SettingsView.tsx`、`ModelPicker.tsx`）：
+  - `set_active_provider` 在需要 Key 时强制确认目标地址已有已保存绑定 Key，未保存 Key 禁止激活（不再静默切过去首查报 `no_key`）。
+  - 临时测试 Key 的目录单独存于 `draftCatalog`（按不透明 `draft_id` + `providerId` + `baseUrl` 隔离，并记录进入草稿前的 `prevModel`），已保存账号目录按 `accountRev` 隔离。切换服务商、修改地址、点「放弃临时 Key」均立即丢弃后端草稿并恢复 `prevModel`；带临时 Key 点「设为当前」或「保存配置」一律弹出明确确认（`保存临时 Key 并设为当前/保存配置` vs `放弃临时 Key，恢复原模型并切换/保存` vs `取消`），彻底杜绝草稿专属模型串入已保存账号触发 HTTP 403。
+- **P1 #3 零 WebView 明文密钥架构与全路径错误脱敏**（`tools/ocr.swift`、`window.rs`、`secrets.rs`、`providers/openai_compat.rs`、`commands/settings.rs`、`lib.rs`、`src/lib/ipc.ts`、`SettingsView.tsx`）：
+  - **彻底移除设置页 `<input type="password">` 与 `set_api_key` IPC**：新增原生 macOS AppKit 弹窗 `sense-ocr --prompt-key <服务商> <Base URL> <save|draft>`（`PasteableSecureTextField` 支持 `⌘V/⌘C/⌘X/⌘A/⌘Z/⇧⌘Z`、AppKit 标准 Edit 菜单、`Esc` 取消、空/非法字符校验、参数不足直接退出码 2），明文 Key 全程仅在原生子进程与 Rust 主进程管道间流转，直接写入 macOS Keychain 或 Rust 进程内存 `DraftKeyStore`（仅向前端返回 128-bit 不透明句柄 `draft_id` 与掩码 `sk-****abcd`）；`WindowState` 新增计数式 `MainModalGuard` 在原生弹窗期间暂停失焦自动隐藏与置顶遮挡，Rust 侧 `PromptSingleFlightGuard` 防止并发弹出重叠窗口。
+  - `/models` 非 2xx 丢弃上游原始响应体改走受控分类文案 `map_models_status`；`/chat/completions` HTTP 错误、SSE 错误事件与网络错误全量走 `secrets::redact_secrets`（覆盖已知 Key 原文、大小写折叠、JSON 转义与 `\/` 斜杠转义、大小写 `%2F`/`%2f` 百分号编码、含制表符/引号的 `Bearer` 以及含 `:` 的 `sk-` 令牌，多字节 UTF-8/Emoji 安全）。
+- **P1 #4 全面消除设置页异步竞态**（`SettingsView.tsx`、`ModelPicker.tsx`、`commands/settings.rs`）：
+  - 任何保存/切换/测试/弹窗操作在 `await` 前同步推进 `modelsSeqRef` 与 `formRevRef`；`busyRef` 同步防重入并在操作期间禁用全部输入框、区域按钮、模型列表选项、服务商页签与「返回查词」；`mountedRef` 保证原生弹窗打开期间卸载设置页后晚到的临时 Key 立即调 `discardDraftApiKey` 销毁且不触发后台拉取；`testConnection` 与 `saveSelected/activateSelected` 校验 `formRevRef`、提交前预检非空模型、post-commit 失败仍 `refresh()` 保持 UI 同步。
+- **P2 #5 Kimi K3 首请求免 400 与多轮思维链保留**（`providers/mod.rs`、`providers/openai_compat.rs`、`commands/{lookup,longtext,reading}.rs`、`capture.rs`）：
+  - 新增 `providers::supports_custom_temperature`（Kimi `kimi-k3*` / `kimi-k2.5` / `kimi-k2.6` / `kimi-k2-thinking*` 首请求直接省略 `temperature`，不再先撞一次 400）；放宽 `looks_like_temperature_rejection` 匹配任意非上下文超限的英文/中文温度报错（如 `"temperature is not configurable on this model"` / `"温度参数不可修改"`）。
+  - `ChatOutcome` 累积流式 `reasoning_content`，新增 `providers::preserves_reasoning_on_continuation`，长文多轮续译与多块滑动上下文在 Kimi K3 / K2-thinking 下自动在 `assistant` 消息中保留 `reasoning_content`。
+- **P2 #6 `test_connection` 严格区分「连通」与「模型已校验」并拒绝假成功信封**（`providers/openai_compat.rs`、`commands/settings.rs`、`SettingsView.tsx`）：
+  - `parse_models_response` 拒绝 HTTP 200 应用层错误信封（`error`、`success:false`、`ok:false`、非 `0`/`200` 的数字/字符串 `code` 与 `status`）、缺少 `data`/`models` 数组的未知 JSON 对象、以及非空数组却解析出 0 个合法模型 ID 的响应（合法空数组 `{"data":[]}` 仍允许）。
+  - `TestResult` 新增 `model_verified: bool`：合法空列表返回 `ok: true, model_verified: false`，设置页以琥珀色提示（非绿字「连接正常」）明确告知服务端返回 0 个可发现模型、未能校验模型是否存在。
+- **P2 #7 `ModelPicker` 隐藏搜索词防卡死**（`ModelPicker.tsx`、`ModelPicker.test.tsx`、`SettingsView.runtime.test.tsx`）：
+  - 当模型列表从 `> 6` 收缩至 `<= 6` 隐藏搜索框时立即以 `activeFilter = showSearch ? filter : ""` 忽略并清空旧筛选词，保证全部有效选项立即可见。
+- **P2 #8 修正跨版本回滚说明**：详见下方「回滚」与 `MAINTENANCE_RULES.md §2 / §3`。
+
+**影响面**：设置页密钥输入全面迁移至 macOS 原生安全弹窗，明文 Key 与 WebView 物理隔离；不改 `SENSE-v1.0/spec/` 契约、不改本地 SQLite 表结构、零新增外部依赖。
+
+**Review 与验证**：三轮独立跨模型对抗审查（`code-reviewer`，Gemini 4 Neon / Extra High）与三轮独立隔离质检（`verifier`）：前两轮共定位并关闭 7 项边界阻断（草稿模型在 active「保存配置」/ inactive 放弃草稿切换 /「放弃临时 Key」三条路径残留、同地址覆盖写盘失败与 `clear_api_key` 配置损坏 fail-fast、无 `key_mask` 场景下未绑定 legacy 密钥回退、原生弹窗并发单实例锁与卸载防草稿泄漏、`redact_secrets` 制表符/引号/斜杠/大小写编码、`parse_models_response` 数字 status 与无效 data 元素、`saveSelected` 空模型预检与 `effectiveModel` 学习笔记校验），第三轮 `code-reviewer` **PASS / NO_BLOCKERS**、`verifier` 8/8 **PASS**（`npm run typecheck` 0 错误、`npm test` 52 文件 / 1188 用例全绿、`npm run build` 通过、`cargo check --lib --offline --locked` 0 警告、`cargo test --offline --locked` 547 用例全绿、`sense-ocr --selftest` 通过）。
+
+**回滚（含 P2 #8 更正说明）**：
+- **若需将本机 `/Applications/SENSE.app` 回滚到 `v0.1.12`（`~/cpcsoft/SENSE-app-backups/SENSE-0.1.12-before-kimi-models.app`）**：
+  1. 若当前 `active_provider` 为 `kimi`，**务必先在设置页切回 `v0.1.12` 支持的服务商**（DeepSeek / 通义千问 / OpenRouter / Ollama），否则回退后 `v0.1.12` 不识别 `kimi` 会在查词时直接报 `no_provider`（若已先还原了旧包，打开旧版设置页切回上述任一服务商即可恢复，无需删除 `settings.json`，快捷键与偏好完整保留）；
+  2. 凡在本版中**保存或更换过 Key** 的服务商，其钥匙串条目已迁至地址绑定的 `provider:<id>@<hash>` 并清理了旧 `provider:<id>`，回滚到 `v0.1.12` 后需在旧版设置页为该服务商重新输入一次 API Key（本版未动过的服务商旧 Key 仍可直接复用）；
+  3. 还原旧包并重启后，执行一次全新查词验证恢复正常。
+- **代码回滚**：`git revert 8081d9b`（若连同前序 Kimi 接入一并回退，则 `git revert 8081d9b 8f5bc38`；无 SQLite 数据迁移）。
+
 ### 新增 · 2026-12-28 — 新增 Kimi AI API Key 接入与全服务商模型选择
 
 **起因**：接入 Kimi AI（Moonshot AI）服务商并支持 API Key 管理，同时将设置页原本仅靠手动输入模型名的方式升级为可动态拉取并选择各服务商全部可用模型。
