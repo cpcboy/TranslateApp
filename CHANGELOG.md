@@ -2,6 +2,32 @@
 
 本项目的重要变更都记在这里。格式参考 Keep a Changelog，日期用 YYYY-MM-DD。
 
+## [Unreleased]
+
+### 新增 · 2026-12-28 — 新增 Kimi AI API Key 接入与全服务商模型选择
+
+**起因**：接入 Kimi AI（Moonshot AI）服务商并支持 API Key 管理，同时将设置页原本仅靠手动输入模型名的方式升级为可动态拉取并选择各服务商全部可用模型。
+
+**改了什么**
+- **Kimi AI 服务商预设与密钥管理**（`sense/src-tauri/src/providers/mod.rs`、`sense/src-tauri/src/commands/settings.rs`、`sense/src/features/settings/SettingsView.tsx`）：
+  - 在内置预设中新增 `kimi`（展示名 `Kimi`，默认中国站 `https://api.moonshot.cn/v1`、默认模型 `kimi-k3.2-flash`，`requires_key: true`），API Key 仍只写入 macOS 钥匙串（service `com.sense.app`，account `provider:kimi`），设置页仅回显 `sk-****abcd` 掩码，明文 Key 永不进 React state / `settings.json` / 日志。
+  - 在 `SettingsView.tsx` 为 Kimi 的 Base URL 栏提供「中国站 (.cn) / 国际站 (.ai)」一键切换并提示两站 Key 互不通用；同时在 `set_api_key` / `clear_api_key` 中补齐未知 provider ID 校验。
+- **全服务商动态模型拉取与选择**（`sense/src-tauri/src/providers/openai_compat.rs`、`sense/src-tauri/src/commands/settings.rs`、`sense/src-tauri/src/lib.rs`、`sense/src/lib/ipc.ts`、`sense/src/features/settings/ModelPicker.tsx`、`sense/src/features/settings/form.ts`、`sense/src/features/settings/SettingsView.tsx`）：
+  - 新增 `fetch_provider_models` Tauri 命令并在 `test_connection`（`TestResult.models`）中一并回传服务商 `GET /models` 的全部可用模型（`parse_model_ids` 兼容 `data[].id` 及 `models[].name`，去空、去重、大小写不敏感稳定排序，15 秒超时，复用 `validate_base_url` 严禁明文 `http://` 指向非环回地址）。
+  - 新增内联展开式 `ModelPicker` 组件（遵循 `TargetPicker` 规范：禁用原生 `<select>` 防无边框窗口失焦自动隐藏、文档流内展开兼容 CSS `zoom`、自绘中文占位符兼容 WKWebView、超过 6 个模型提供实时搜索与常驻滚动条、展开时展示全部模型不被当前值过滤、保留手动输入自定义模型名）。
+  - 支持已填 Key / 免 Key 服务商自动拉取、「保存 Key」后自动刷新、「测试连接」连通但模型不匹配时自动回填并展开列表、快速切换服务商或改 Base URL 时丢弃过期响应（防串台）、按 `Esc` 优先收起可见列表不退出设置页、`busy` 期间锁定页签防切页串态、以及选好新模型后直接点「设为当前」先保存再切换。
+- **Kimi K3 / 全模型推理参数与固定温度兼容**（`sense/src-tauri/src/providers/mod.rs`、`sense/src-tauri/src/providers/openai_compat.rs`、`commands/{lookup,longtext,reading}.rs`、`capture.rs`）：
+  - 新增 `providers::reasoning_fields_for(&provider.id, &provider.model)` 覆盖查词、长文、学习笔记/划词、截屏四处入口：Kimi K3 系列传 `{"reasoning_effort":"low"}` 压低默认 `max` 思考延迟，旧 K2.x 传 `{"thinking":{"type":"disabled"}}`。
+  - 在 `openai_compat::stream_chat_adaptive_inner` 中将 HTTP 400 自适应降级重构为三轴正交循环（`max_tokens` 钳 4096、`temperature` 省略、`reasoning` 剥离），自动兼容 Kimi K3 / K2.5 及 OpenRouter 推理模型（如 `invalid temperature: only 1 is allowed`）并按 `(base_url|model)` 缓存 15 分钟，保留取消态语义且不毒化缓存、不对低于 4096 的 `max_tokens` 报错多发无效 POST。
+- **Mock 与测试**（`sense/tools/mock-provider.mjs` / `.d.mts`、`src/lib/mockProvider.test.ts`、`src/features/settings/{ModelPicker.test.tsx,SettingsView.runtime.test.tsx,form.test.ts,ipcSettings.test.ts}`、`providers/{mod,openai_compat}.rs`、`commands/settings.rs`）：
+  - `mock-provider.mjs` 新增 `MODELS` 环境变量 / `models` 参数支持多模型 `/v1/models` 模拟；新增前端 19 个与 Rust 9 个单元/运行时回归用例。
+
+**影响面**：设置页新增 Kimi 预设与模型选择器，所有 5 家服务商均可拉取并切换全部模型；不改 `SENSE-v1.0/spec/` 契约、不改本地 SQLite 表结构、零新增外部依赖；深色/朗读（仅 DeepSeek TTS，切 Kimi 自动退回系统语音）无破坏。
+
+**Review 与验证**：两轮独立跨模型对抗审查（`code-reviewer`，Gemini 4 Neon / Extra High）与两轮独立隔离质检（`verifier`）：第一轮发现 1 处 P1（`ipc.ts` 将显式空 `baseUrl` 强转为 `null` 绕过 `validate_base_url`）及 1 处空列表刷新残留隐形 `Esc` 监听、`openai_compat` 重构后的两处边界差异与 `busy` 切页竞争，全部修复并补回归测试后第二轮 `code-reviewer` **PASS / NO_BLOCKERS**、`verifier` 9/9 **PASS**（`npm run typecheck` 0 错误、`npm test` 52 文件 / 1183 用例全绿、`npm run build` 通过、`cargo check --lib --frozen` 0 警告、`cargo test --frozen` 538 用例全绿）。
+
+**回滚**：`git revert 8f5bc38`（无数据迁移）。
+
 ## [0.1.12] - 2026-12-27
 
 ### 正式发布 · 2026-12-27 — GitHub Release `v0.1.12`
