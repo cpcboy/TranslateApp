@@ -3175,7 +3175,7 @@ async fn translate_blocks(
     let system = capture_system_prompt_for(target.name, mixed);
     // 上下文由「整屏一起送 + 先通读再翻」的提示词保证，不靠思维链。
     // 实测开思考要多等 2–5 秒，换来的是翻译任务里几乎看不出的提升。
-    let reasoning = provider_registry::reasoning_fields(&provider.id);
+    let reasoning = provider_registry::reasoning_fields_for(&provider.id, &provider.model);
     let client = crate::client_for(&provider.base_url);
     let (provider_ref, key_ref, reasoning_ref) = (&provider, key.as_deref(), reasoning.as_ref());
 

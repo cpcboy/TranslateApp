@@ -29,6 +29,9 @@ export type MockServer = {
 /** `DROP=3,8` → [3, 8]；空 / 没设 / 不是整数的都丢掉 */
 export function parseDrop(value: string | undefined): number[];
 
+/** `MODELS=a,b` → ["a", "b"]；空或未设默认 `["mock-word"]` */
+export function parseModels(value: string | undefined): string[];
+
 export function createMock(options?: {
   delay?: number;
   bad?: boolean;
@@ -42,5 +45,7 @@ export function createMock(options?: {
   badStudy?: boolean;
   /** 长文单次响应最多回这么多字符，超出按 finish_reason=length 截断，测自动续译 */
   longLimit?: number;
+  /** `GET /v1/models` 返回的模型名列表，默认 `["mock-word"]` */
+  models?: string[];
   log?: string | null;
 }): MockServer;

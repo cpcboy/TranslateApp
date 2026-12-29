@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { createMock, describeRequest, EN_SECTION, LONG_CONTINUE_MARKER, MARKERS, parseDrop, ZH_SECTION, type MockServer } from "../../tools/mock-provider.mjs";
+import { createMock, describeRequest, EN_SECTION, LONG_CONTINUE_MARKER, MARKERS, parseDrop, parseModels, ZH_SECTION, type MockServer } from "../../tools/mock-provider.mjs";
 import { parseStudyNotes } from "./studyNotes";
 // 用 Vite 的 ?raw 读 Rust 源码：不引入 Node 类型依赖
 import captureRs from "../../src-tauri/src/capture.rs?raw";
@@ -91,6 +91,24 @@ describe("mock-provider 对每种请求都回对形状的数据", () => {
     expect(parseDrop(undefined)).toEqual([]);
     expect(parseDrop("")).toEqual([]);
     expect(parseDrop("x,2,1.5,-1")).toEqual([2, -1]);
+  });
+
+  it("MODELS 环境变量与 /v1/models：默认回 mock-word，支持自定义多模型列表", async () => {
+    expect(parseModels(undefined)).toEqual(["mock-word"]);
+    expect(parseModels(" ")).toEqual(["mock-word"]);
+    expect(parseModels("kimi-k3.2-flash, kimi-k3.1-pro ,")).toEqual(["kimi-k3.2-flash", "kimi-k3.1-pro"]);
+
+    const multi = createMock({ delay: 1, log: null, models: ["kimi-k3.2-flash", "kimi-k3.1-pro"] });
+    await new Promise<void>((resolve) => multi.listen(0, "127.0.0.1", resolve));
+    const address = multi.address();
+    const port = typeof address === "object" && address ? address.port : 0;
+    try {
+      const response = await fetch(`http://127.0.0.1:${port}/v1/models`);
+      const json = (await response.json()) as { data: Array<{ id: string }> };
+      expect(json.data.map((item) => item.id)).toEqual(["kimi-k3.2-flash", "kimi-k3.1-pro"]);
+    } finally {
+      await new Promise<void>((resolve) => multi.close(() => resolve()));
+    }
   });
 
   it("截屏翻译：DROP 的编号不在回复里（测部分没译成的降级），其余照常", async () => {

@@ -18,6 +18,12 @@ export type TestResult = {
   model: string;
   latency_ms: number;
   message: string;
+  models: string[];
+};
+
+export type ProviderModelsResult = {
+  models: string[];
+  latency_ms: number;
 };
 
 export type LookupResult = {
@@ -328,6 +334,13 @@ export const api = {
   setActiveProvider: (id: string) => invoke<void>("set_active_provider", { id }),
   setApiKey: (id: string, key: string) => invoke<string>("set_api_key", { id, key }),
   clearApiKey: (id: string) => invoke<void>("clear_api_key", { id }),
+  /** 从服务商动态拉取全部可用模型（走 GET /models，不花 token，不落盘） */
+  fetchProviderModels: (id: string, form?: { baseUrl?: string; key?: string }) =>
+    invoke<ProviderModelsResult>("fetch_provider_models", {
+      id,
+      baseUrl: form?.baseUrl !== undefined ? form.baseUrl : null,
+      key: form?.key?.trim() ? form.key : null,
+    }),
   /** 测的是表单里当前的值（都不落盘）；key 只在这一次请求里用，空串当没填 */
   testConnection: (id: string, form: { baseUrl: string; model: string; key?: string }) =>
     invoke<TestResult>("test_connection", {

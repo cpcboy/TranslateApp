@@ -39,6 +39,13 @@ pub fn presets() -> Vec<Provider> {
             requires_key: true,
         },
         Provider {
+            id: "kimi".into(),
+            label: "Kimi".into(),
+            base_url: "https://api.moonshot.cn/v1".into(),
+            model: "kimi-k3.2-flash".into(),
+            requires_key: true,
+        },
+        Provider {
             id: "qwen".into(),
             label: "通义千问".into(),
             base_url: "https://dashscope.aliyuncs.com/compatible-mode/v1".into(),
@@ -93,16 +100,27 @@ pub fn resolve(app: &tauri::AppHandle, id: &str) -> Result<Provider, String> {
     Ok(provider)
 }
 
-/// 各家的「关掉思考」写法不同，认 id 不认模型名。
+/// 各家的「关掉/压低思考」写法不同，按 provider 与模型名分别给出。
 ///
 /// DeepSeek V4 系列的思考模式**默认开启**、effort 默认 high：不显式关掉，
 /// 一次查词要先吐几 k token 的思维链，卡片就慢得没法看。
-/// 参数名取自各家文档，写错不会静默降级——服务端会回 400，
-/// 调用方会去掉这些字段再试一次（见 commands/lookup.rs）。
-pub fn reasoning_fields(id: &str) -> Option<serde_json::Value> {
+/// Kimi K3 系列（`kimi-k3` / `kimi-k3.1-pro` / `kimi-k3.2-flash`）思考常开且默认
+/// `reasoning_effort = "max"`，传 `"low"` 压低延迟；旧 K2.x（`kimi-k2.5` 等）用 `thinking.type = "disabled"`。
+/// 参数名取自各家文档，写错或所选模型不支持时不会静默降级——服务端会回 400，
+/// `openai_compat::stream_chat_adaptive` 会去掉这些字段再试一次并按 `(base_url|model)` 记住。
+pub fn reasoning_fields_for(id: &str, model: &str) -> Option<serde_json::Value> {
+    let model_lower = model.trim().to_ascii_lowercase();
     match id {
         // OpenAI 格式：{"thinking": {"type": "enabled/disabled"}}
         "deepseek" => Some(serde_json::json!({ "thinking": { "type": "disabled" } })),
+        // Kimi K2.x 支持显式关闭 thinking；K3+ 思考常开，支持 reasoning_effort（low/medium/high/xhigh/max）
+        "kimi" => {
+            if model_lower.starts_with("kimi-k2") {
+                Some(serde_json::json!({ "thinking": { "type": "disabled" } }))
+            } else {
+                Some(serde_json::json!({ "reasoning_effort": "low" }))
+            }
+        }
         // DashScope 兼容模式用 enable_thinking（qwen3 及之后的混合思考模型）
         "qwen" => Some(serde_json::json!({ "enable_thinking": false })),
         // OpenRouter 统一 reasoning 开关
@@ -111,6 +129,11 @@ pub fn reasoning_fields(id: &str) -> Option<serde_json::Value> {
         "ollama" => Some(serde_json::json!({ "reasoning_effort": "none" })),
         _ => None,
     }
+}
+
+#[cfg(test)]
+pub fn reasoning_fields(id: &str) -> Option<serde_json::Value> {
+    reasoning_fields_for(id, "")
 }
 
 /// 当前选中的 provider：settings.active_provider 优先，缺省 deepseek。
@@ -130,22 +153,38 @@ mod tests {
     #[test]
     fn every_preset_can_turn_thinking_off() {
         for preset in presets() {
-            let fields = reasoning_fields(&preset.id);
-            assert!(fields.is_some(), "{} 缺关思考参数，查词会慢", preset.id);
+            let fields = reasoning_fields_for(&preset.id, &preset.model);
+            assert!(fields.is_some(), "{} 缺关/降思考参数，查词会慢", preset.id);
             let text = fields.unwrap().to_string();
             assert!(
-                text.contains("disabled") || text.contains("false") || text.contains("\"none\""),
-                "{} 的关思考参数看起来没关掉：{text}",
+                text.contains("disabled")
+                    || text.contains("false")
+                    || text.contains("\"none\"")
+                    || text.contains("\"low\""),
+                "{} 的关/降思考参数看起来没降下来：{text}",
                 preset.id
             );
         }
         assert!(reasoning_fields("unknown-provider").is_none());
+        assert_eq!(
+            reasoning_fields_for("kimi", "kimi-k3.2-flash"),
+            Some(serde_json::json!({ "reasoning_effort": "low" }))
+        );
+        assert_eq!(
+            reasoning_fields_for("kimi", "kimi-k2.5"),
+            Some(serde_json::json!({ "thinking": { "type": "disabled" } }))
+        );
     }
 
     #[test]
     fn presets_are_unique_and_complete() {
         let items = presets();
-        assert!(items.len() >= 4, "至少四个预设");
+        assert!(items.len() >= 5, "至少五个预设（含 Kimi）");
+        let kimi = items.iter().find(|item| item.id == "kimi").expect("应包含 Kimi 预设");
+        assert_eq!(kimi.label, "Kimi");
+        assert_eq!(kimi.base_url, "https://api.moonshot.cn/v1");
+        assert_eq!(kimi.model, "kimi-k3.2-flash");
+        assert!(kimi.requires_key);
         let mut ids: Vec<&str> = items.iter().map(|item| item.id.as_str()).collect();
         ids.sort_unstable();
         ids.dedup();

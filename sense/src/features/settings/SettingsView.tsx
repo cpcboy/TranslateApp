@@ -3,7 +3,14 @@ import { api, type HotkeyView, type ProviderView } from "../../lib/ipc";
 import { forgetStudyNotes } from "../lookup/useStudyNotes";
 import { UpdateCard } from "../update/UpdateCard";
 import type { UpdateController } from "../update/useUpdate";
-import { isUnsavedForm } from "./form";
+import {
+  isUnsavedForm,
+  KIMI_ENDPOINTS,
+  modelCacheKey,
+  modelPickerEscHandler,
+  normalizeBaseUrl,
+} from "./form";
+import { ModelPicker } from "./ModelPicker";
 import { VoiceCard } from "./VoiceCard";
 
 export function SettingsView({ onBack, update }: { onBack: () => void; update: UpdateController }) {
@@ -19,6 +26,14 @@ export function SettingsView({ onBack, update }: { onBack: () => void; update: U
   const [capturing, setCapturing] = useState<string | null>(null);
   const [hotkeyError, setHotkeyError] = useState<string | null>(null);
   const [notice, setNotice] = useState<{ ok: boolean; text: string } | null>(null);
+
+  // 服务商可用模型列表：按 `(providerId, normalizedBaseUrl)` 缓存，避免切 tab 或换接入点串台。
+  const [modelsCache, setModelsCache] = useState<Record<string, string[]>>({});
+  const [modelsLoading, setModelsLoading] = useState(false);
+  const [modelsError, setModelsError] = useState<string | null>(null);
+  const [modelPickerOpen, setModelPickerOpen] = useState(false);
+  const modelsSeqRef = useRef(0);
+  const activeFormRef = useRef({ id: "", baseUrl: "" });
 
   const refresh = useCallback(async () => {
     try {
@@ -80,6 +95,70 @@ export function SettingsView({ onBack, update }: { onBack: () => void; update: U
   }, [capturing]);
 
   const selected = providers.find((item) => item.id === selectedId) ?? null;
+  activeFormRef.current = {
+    id: selected?.id ?? "",
+    baseUrl: normalizeBaseUrl(baseUrl),
+  };
+
+  const currentCacheKey = selected ? modelCacheKey(selected.id, baseUrl) : "";
+  const modelsFetched = selected !== null && Object.prototype.hasOwnProperty.call(modelsCache, currentCacheKey);
+  const availableModels = modelsFetched ? modelsCache[currentCacheKey] : [];
+
+  // 模型列表真正可见且展开时，Esc 只收起列表、不退出设置页
+  useEffect(() => {
+    if (!modelPickerOpen || availableModels.length === 0 || capturing) return;
+    const onKey = modelPickerEscHandler(() => setModelPickerOpen(false));
+    window.addEventListener("keydown", onKey, true);
+    return () => window.removeEventListener("keydown", onKey, true);
+  }, [modelPickerOpen, availableModels.length, capturing]);
+
+  const loadModels = useCallback(
+    async (
+      providerId: string,
+      targetBaseUrl: string,
+      typedKey: string,
+      options?: { openOnSuccess?: boolean },
+    ) => {
+      const normalized = normalizeBaseUrl(targetBaseUrl);
+      const seq = ++modelsSeqRef.current;
+      setModelsLoading(true);
+      setModelsError(null);
+      try {
+        const result = await api.fetchProviderModels(providerId, {
+          baseUrl: targetBaseUrl,
+          key: typedKey,
+        });
+        if (
+          seq !== modelsSeqRef.current ||
+          activeFormRef.current.id !== providerId ||
+          activeFormRef.current.baseUrl !== normalized
+        ) {
+          return;
+        }
+        const key = modelCacheKey(providerId, normalized);
+        setModelsCache((prev) => ({ ...prev, [key]: result.models }));
+        if (result.models.length === 0) {
+          setModelPickerOpen(false);
+        } else if (options?.openOnSuccess) {
+          setModelPickerOpen(true);
+        }
+      } catch (err) {
+        if (
+          seq !== modelsSeqRef.current ||
+          activeFormRef.current.id !== providerId ||
+          activeFormRef.current.baseUrl !== normalized
+        ) {
+          return;
+        }
+        setModelsError(String(err).replace(/^Error:\s*/, ""));
+      } finally {
+        if (seq === modelsSeqRef.current) {
+          setModelsLoading(false);
+        }
+      }
+    },
+    [],
+  );
 
   useEffect(() => {
     if (!selected) return;
@@ -88,7 +167,22 @@ export function SettingsView({ onBack, update }: { onBack: () => void; update: U
     if (keyRef.current) keyRef.current.value = "";
     setKeyDirty(false);
     setNotice(null);
-    // 只在切换 provider 时重置表单
+    setModelPickerOpen(false);
+    setModelsError(null);
+    setModelsLoading(false);
+    modelsSeqRef.current += 1;
+    // 更新同步引用，避免下面紧接着发起的拉取在首帧完成时因 ref 还是旧 provider 被丢弃
+    activeFormRef.current = {
+      id: selected.id,
+      baseUrl: normalizeBaseUrl(selected.base_url),
+    };
+
+    const cacheKey = modelCacheKey(selected.id, selected.base_url);
+    const hasCached = Object.prototype.hasOwnProperty.call(modelsCache, cacheKey);
+    if (!hasCached && (!selected.requires_key || selected.key_masked !== null)) {
+      void loadModels(selected.id, selected.base_url, "");
+    }
+    // 只在切换 provider 时重置表单并按需拉取模型列表
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selected?.id]);
 
@@ -108,6 +202,29 @@ export function SettingsView({ onBack, update }: { onBack: () => void; update: U
     return <p className="p-6 text-[16px] text-muted">读取配置中…</p>;
   }
 
+  const hasUnsavedConfig = isUnsavedForm(selected, { baseUrl, model, key: "" });
+  const normalizedBaseUrl = normalizeBaseUrl(baseUrl);
+
+  const handleBaseUrlChange = (nextUrl: string, autoFetch = false) => {
+    const nextNormalized = normalizeBaseUrl(nextUrl);
+    if (autoFetch && nextNormalized === normalizedBaseUrl) return;
+    setBaseUrl(nextUrl);
+    setModelPickerOpen(false);
+    setModelsError(null);
+    setModelsLoading(false);
+    modelsSeqRef.current += 1;
+    activeFormRef.current = {
+      id: selected.id,
+      baseUrl: nextNormalized,
+    };
+    if (autoFetch) {
+      const typedKey = keyRef.current?.value.trim() ?? "";
+      if (!selected.requires_key || selected.key_masked !== null || typedKey !== "") {
+        void loadModels(selected.id, nextUrl, typedKey);
+      }
+    }
+  };
+
   return (
     <div className="flex h-full min-h-0 flex-col gap-3">
       <div className="flex flex-wrap gap-2">
@@ -115,11 +232,12 @@ export function SettingsView({ onBack, update }: { onBack: () => void; update: U
           <button
             key={provider.id}
             type="button"
+            disabled={busy !== null}
             onClick={() => setSelectedId(provider.id)}
             className={
               provider.id === selected.id
-                ? "rounded-full border border-acc/60 bg-[rgba(255,82,48,0.12)] px-4 py-2.5 text-[15px] text-paper"
-                : "rounded-full border border-line px-4 py-2.5 text-[15px] text-muted hover:border-line-strong hover:text-paper"
+                ? "rounded-full border border-acc/60 bg-[rgba(255,82,48,0.12)] px-4 py-2.5 text-[15px] text-paper disabled:opacity-60"
+                : "rounded-full border border-line px-4 py-2.5 text-[15px] text-muted hover:border-line-strong hover:text-paper disabled:opacity-60"
             }
           >
             {provider.label}
@@ -129,23 +247,60 @@ export function SettingsView({ onBack, update }: { onBack: () => void; update: U
       </div>
 
       <div className="min-h-0 flex-1 space-y-3 overflow-y-auto pr-0.5">
-        <Field label="Base URL">
-          <input
-            value={baseUrl}
-            onChange={(event) => setBaseUrl(event.currentTarget.value)}
-            spellCheck={false}
-            className="w-full bg-transparent font-mono text-[16px] text-paper focus:outline-none"
-          />
-        </Field>
+        <div className="rounded-lg border border-line px-4 py-3">
+          <label htmlFor="sense-base-url" className="block text-[13.5px] tracking-[0.08em] text-muted">
+            Base URL
+          </label>
+          <div className="mt-1.5">
+            <input
+              id="sense-base-url"
+              value={baseUrl}
+              onChange={(event) => handleBaseUrlChange(event.currentTarget.value)}
+              spellCheck={false}
+              className="w-full bg-transparent font-mono text-[16px] text-paper focus:outline-none"
+            />
+          </div>
+          {selected.id === "kimi" && (
+            <div className="mt-2 flex flex-wrap items-center gap-2">
+              {KIMI_ENDPOINTS.map((endpoint) => {
+                const active = normalizedBaseUrl === endpoint.baseUrl;
+                return (
+                  <button
+                    key={endpoint.baseUrl}
+                    type="button"
+                    onClick={() => handleBaseUrlChange(endpoint.baseUrl, true)}
+                    className={
+                      active
+                        ? "rounded-md border border-acc/60 bg-[rgba(255,82,48,0.12)] px-2.5 py-1 text-[13px] text-paper"
+                        : "rounded-md border border-line px-2.5 py-1 text-[13px] text-muted hover:border-line-strong hover:text-paper"
+                    }
+                  >
+                    {endpoint.label}
+                  </button>
+                );
+              })}
+              <span className="text-[12.5px] text-subtle">中国站与国际站的 Key 互不通用</span>
+            </div>
+          )}
+        </div>
 
-        <Field label="模型">
-          <input
-            value={model}
-            onChange={(event) => setModel(event.currentTarget.value)}
-            spellCheck={false}
-            className="w-full bg-transparent font-mono text-[16px] text-paper focus:outline-none"
-          />
-        </Field>
+        <ModelPicker
+          model={model}
+          onChange={setModel}
+          models={availableModels}
+          fetched={modelsFetched}
+          loading={modelsLoading}
+          error={modelsError}
+          open={modelPickerOpen}
+          onOpenChange={setModelPickerOpen}
+          onRefresh={() => {
+            // 明文 Key 只在这一刻从输入框读出来、交给 Rust 用一次；不进 state，也不保存
+            const typedKey = keyRef.current?.value.trim() ?? "";
+            void loadModels(selected.id, baseUrl, typedKey, { openOnSuccess: true });
+          }}
+          needsKeyHint={selected.requires_key && selected.key_masked === null && !keyDirty}
+          disabled={busy !== null}
+        />
 
         <div className="rounded-lg border border-line px-3.5 py-3">
           <div className="flex items-center justify-between">
@@ -187,11 +342,30 @@ export function SettingsView({ onBack, update }: { onBack: () => void; update: U
                     setNotice({ ok: false, text: "Key 不能为空" });
                     return;
                   }
-                  const mask = await api.setApiKey(selected.id, value);
+                  const targetId = selected.id;
+                  const targetBase = baseUrl;
+                  const targetNorm = normalizeBaseUrl(targetBase);
+                  const mask = await api.setApiKey(targetId, value);
                   if (keyRef.current) keyRef.current.value = "";
                   setKeyDirty(false);
+                  setModelPickerOpen(false);
+                  // 新 Key 可能对应不同账号/权限，清掉该服务商旧的模型缓存并立即拉取最新模型列表
+                  setModelsCache((prev) => {
+                    const next: Record<string, string[]> = {};
+                    const prefix = `${targetId}\n`;
+                    for (const [k, v] of Object.entries(prev)) {
+                      if (!k.startsWith(prefix)) next[k] = v;
+                    }
+                    return next;
+                  });
                   await refresh();
                   setNotice({ ok: true, text: `已存进钥匙串，设置页只显示 ${mask}` });
+                  if (
+                    activeFormRef.current.id === targetId &&
+                    activeFormRef.current.baseUrl === targetNorm
+                  ) {
+                    void loadModels(targetId, targetBase, "");
+                  }
                 })
               }
               className="shrink-0 rounded-md border border-line-strong px-3.5 py-2.5 text-[14.5px] text-paper disabled:opacity-60"
@@ -205,6 +379,18 @@ export function SettingsView({ onBack, update }: { onBack: () => void; update: U
                 onClick={() =>
                   guard("clear", async () => {
                     await api.clearApiKey(selected.id);
+                    modelsSeqRef.current += 1;
+                    setModelsLoading(false);
+                    setModelsError(null);
+                    setModelPickerOpen(false);
+                    setModelsCache((prev) => {
+                      const next: Record<string, string[]> = {};
+                      const prefix = `${selected.id}\n`;
+                      for (const [k, v] of Object.entries(prev)) {
+                        if (!k.startsWith(prefix)) next[k] = v;
+                      }
+                      return next;
+                    });
                     await refresh();
                     setNotice({ ok: true, text: "已从钥匙串删除" });
                   })
@@ -230,9 +416,13 @@ export function SettingsView({ onBack, update }: { onBack: () => void; update: U
                 setNotice({ ok: true, text: "配置已保存" });
               })
             }
-            className="rounded-md border border-line-strong px-4 py-2.5 text-[14.5px] text-paper disabled:opacity-60"
+            className={
+              hasUnsavedConfig
+                ? "rounded-md border border-acc/60 bg-[rgba(255,82,48,0.12)] px-4 py-2.5 text-[14.5px] text-paper disabled:opacity-60"
+                : "rounded-md border border-line-strong px-4 py-2.5 text-[14.5px] text-paper disabled:opacity-60"
+            }
           >
-            保存配置
+            {hasUnsavedConfig ? "保存配置 *" : "保存配置"}
           </button>
 
           <button
@@ -242,7 +432,27 @@ export function SettingsView({ onBack, update }: { onBack: () => void; update: U
               guard("test", async () => {
                 // 明文 Key 只在这一刻从输入框读出来、交给 Rust 用一次；不进 state，也不保存
                 const typedKey = keyRef.current?.value.trim() ?? "";
-                const result = await api.testConnection(selected.id, { baseUrl, model, key: typedKey });
+                const targetId = selected.id;
+                const targetBase = normalizeBaseUrl(baseUrl);
+                const result = await api.testConnection(targetId, { baseUrl, model, key: typedKey });
+                if (
+                  (result.ok || result.models.length > 0) &&
+                  activeFormRef.current.id === targetId &&
+                  activeFormRef.current.baseUrl === targetBase
+                ) {
+                  modelsSeqRef.current += 1;
+                  setModelsLoading(false);
+                  setModelsCache((prev) => ({
+                    ...prev,
+                    [modelCacheKey(targetId, targetBase)]: result.models,
+                  }));
+                  setModelsError(null);
+                  if (result.models.length === 0) {
+                    setModelPickerOpen(false);
+                  } else if (!result.ok) {
+                    setModelPickerOpen(true);
+                  }
+                }
                 // 测的是表单里的值：和已保存的不一样时要说清，免得用户以为测的是生效的那份
                 const unsaved = isUnsavedForm(selected, { baseUrl, model, key: typedKey });
                 setNotice({
@@ -265,6 +475,10 @@ export function SettingsView({ onBack, update }: { onBack: () => void; update: U
               disabled={busy !== null}
               onClick={() =>
                 guard("active", async () => {
+                  // 选好模型或改了接入点后直接点「设为当前」，顺手把当前表单落盘，避免静默沿用旧模型
+                  if (isUnsavedForm(selected, { baseUrl, model, key: "" })) {
+                    await api.saveProvider(selected.id, baseUrl, model);
+                  }
                   await api.setActiveProvider(selected.id);
                   forgetStudyNotes();
                   await refresh();
@@ -321,6 +535,7 @@ export function SettingsView({ onBack, update }: { onBack: () => void; update: U
                 <button
                   type="button"
                   onClick={() => {
+                    setModelPickerOpen(false);
                     setHotkeyError(null);
                     setCapturing(capturing === item.kind ? null : item.kind);
                   }}
@@ -349,15 +564,6 @@ export function SettingsView({ onBack, update }: { onBack: () => void; update: U
         </p>
       </div>
     </div>
-  );
-}
-
-function Field({ label, children }: { label: string; children: React.ReactNode }) {
-  return (
-    <label className="block rounded-lg border border-line px-4 py-3">
-      <span className="block text-[13.5px] tracking-[0.08em] text-muted">{label}</span>
-      <div className="mt-1.5">{children}</div>
-    </label>
   );
 }
 

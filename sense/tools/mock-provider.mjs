@@ -244,6 +244,15 @@ export function parseDrop(value) {
     .filter(Number.isInteger);
 }
 
+/** `MODELS=a,b,c` → ["a", "b", "c"]；未设或空返回默认 `["mock-word"]`。 */
+export function parseModels(value) {
+  const list = String(value ?? "")
+    .split(",")
+    .map((part) => part.trim())
+    .filter(Boolean);
+  return list.length > 0 ? list : ["mock-word"];
+}
+
 /** 造一个 mock 服务（还没开始监听）。 */
 export function createMock({
   delay = 35,
@@ -253,8 +262,10 @@ export function createMock({
   unclosedLast = false,
   badStudy = false,
   longLimit = 0,
+  models = ["mock-word"],
   log: logFile = "/tmp/sense-mock-requests.log",
 } = {}) {
+  const modelList = Array.isArray(models) && models.length > 0 ? models : ["mock-word"];
   const log = (line) => {
     if (!logFile) return;
     try {
@@ -269,7 +280,12 @@ export function createMock({
 
   if (req.method === "GET" && req.url?.endsWith("/models")) {
     res.writeHead(200, { "Content-Type": "application/json" });
-    res.end(JSON.stringify({ object: "list", data: [{ id: "mock-word", object: "model" }] }));
+    res.end(
+      JSON.stringify({
+        object: "list",
+        data: modelList.map((id) => ({ id, object: "model" })),
+      }),
+    );
     return;
   }
 
@@ -372,9 +388,10 @@ if (isMain) {
   const unclosedLast = process.env.UNCLOSED_LAST === "1";
   const badStudy = process.env.BAD_STUDY === "1";
   const longLimit = Number(process.env.LONG_LIMIT ?? 0);
-  createMock({ delay, bad, untranslated, drop, unclosedLast, badStudy, longLimit, log: process.env.LOG ?? "/tmp/sense-mock-requests.log" }).listen(port, "127.0.0.1", () => {
+  const models = parseModels(process.env.MODELS);
+  createMock({ delay, bad, untranslated, drop, unclosedLast, badStudy, longLimit, models, log: process.env.LOG ?? "/tmp/sense-mock-requests.log" }).listen(port, "127.0.0.1", () => {
     console.log(
-      `[mock] listening on http://127.0.0.1:${port}/v1  (bad=${bad}, untranslated=${untranslated}, drop=[${drop}], unclosedLast=${unclosedLast}, longLimit=${longLimit}, delay=${delay}ms)`,
+      `[mock] listening on http://127.0.0.1:${port}/v1  (models=[${models}], bad=${bad}, untranslated=${untranslated}, drop=[${drop}], unclosedLast=${unclosedLast}, longLimit=${longLimit}, delay=${delay}ms)`,
     );
   });
 }

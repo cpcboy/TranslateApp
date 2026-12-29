@@ -1,5 +1,12 @@
-import { describe, expect, it } from "vitest";
-import { isUnsavedForm } from "./form";
+import { describe, expect, it, vi } from "vitest";
+import {
+  filterModels,
+  isUnsavedForm,
+  KIMI_ENDPOINTS,
+  modelCacheKey,
+  modelPickerEscHandler,
+  normalizeBaseUrl,
+} from "./form";
 
 const saved = { base_url: "https://api.deepseek.com/v1", model: "deepseek-chat" };
 
@@ -12,5 +19,71 @@ describe("测试连接：表单和已保存的配置有没有区别", () => {
     expect(isUnsavedForm(saved, { baseUrl: "https://gateway.example.com/v1", model: "deepseek-chat", key: "" })).toBe(true);
     expect(isUnsavedForm(saved, { baseUrl: saved.base_url, model: "other", key: "" })).toBe(true);
     expect(isUnsavedForm(saved, { baseUrl: saved.base_url, model: saved.model, key: "sk-new" })).toBe(true);
+  });
+});
+
+describe("模型列表辅助函数", () => {
+  it("normalizeBaseUrl 去掉首尾空白与末尾斜杠，modelCacheKey 区分服务商和接入点", () => {
+    expect(normalizeBaseUrl(" https://api.moonshot.cn/v1/// ")).toBe("https://api.moonshot.cn/v1");
+    expect(modelCacheKey("kimi", "https://api.moonshot.cn/v1/")).toBe("kimi\nhttps://api.moonshot.cn/v1");
+    expect(modelCacheKey("kimi", "https://api.moonshot.cn/v1")).not.toBe(
+      modelCacheKey("kimi", "https://api.moonshot.ai/v1"),
+    );
+  });
+
+  it("KIMI_ENDPOINTS 包含中国站与国际站两个官方接入点", () => {
+    expect(KIMI_ENDPOINTS.map((e) => e.baseUrl)).toEqual([
+      "https://api.moonshot.cn/v1",
+      "https://api.moonshot.ai/v1",
+    ]);
+  });
+
+  it("filterModels 空关键词返回全部，有关键词时大小写不敏感子串匹配", () => {
+    const models = ["kimi-k3", "kimi-k3.1-pro", "kimi-k3.1-pro-highspeed", "kimi-k3.2-flash"];
+    expect(filterModels(models, "")).toEqual(models);
+    expect(filterModels(models, "   ")).toEqual(models);
+    expect(filterModels(models, "PRO")).toEqual(["kimi-k3.1-pro", "kimi-k3.1-pro-highspeed"]);
+    expect(filterModels(models, "flash")).toEqual(["kimi-k3.2-flash"]);
+    expect(filterModels(models, "nonexistent")).toEqual([]);
+  });
+
+  it("modelPickerEscHandler 只拦截非 IME 的 Escape 并阻止冒泡", () => {
+    const close = vi.fn();
+    const handler = modelPickerEscHandler(close);
+
+    const makeEvent = (over: Partial<KeyboardEvent>) => {
+      const preventDefault = vi.fn();
+      const stopPropagation = vi.fn();
+      const stopImmediatePropagation = vi.fn();
+      const ev = {
+        key: "Escape",
+        isComposing: false,
+        keyCode: 27,
+        preventDefault,
+        stopPropagation,
+        stopImmediatePropagation,
+        ...over,
+      } as unknown as KeyboardEvent;
+      return { ev, preventDefault, stopPropagation, stopImmediatePropagation };
+    };
+
+    const composing = makeEvent({ isComposing: true });
+    handler(composing.ev);
+    expect(close).not.toHaveBeenCalled();
+
+    const ime229 = makeEvent({ keyCode: 229 });
+    handler(ime229.ev);
+    expect(close).not.toHaveBeenCalled();
+
+    const enter = makeEvent({ key: "Enter" });
+    handler(enter.ev);
+    expect(close).not.toHaveBeenCalled();
+
+    const esc = makeEvent({});
+    handler(esc.ev);
+    expect(close).toHaveBeenCalledTimes(1);
+    expect(esc.preventDefault).toHaveBeenCalledTimes(1);
+    expect(esc.stopPropagation).toHaveBeenCalledTimes(1);
+    expect(esc.stopImmediatePropagation).toHaveBeenCalledTimes(1);
   });
 });

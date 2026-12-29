@@ -43,7 +43,7 @@ async fn ask(
 ) -> Result<openai_compat::ChatOutcome, String> {
     let provider = provider_registry::active(app)?;
     let key = secrets::key_for(&provider)?;
-    let reasoning = provider_registry::reasoning_fields(&provider.id);
+    let reasoning = provider_registry::reasoning_fields_for(&provider.id, &provider.model);
     let body = openai_compat::build_body(
         &provider.model,
         system,

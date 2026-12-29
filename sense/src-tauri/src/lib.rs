@@ -169,6 +169,7 @@ pub fn run() {
             commands::settings::set_active_provider,
             commands::settings::set_api_key,
             commands::settings::clear_api_key,
+            commands::settings::fetch_provider_models,
             commands::settings::test_connection,
             commands::settings::dev_flags,
             commands::lookup::lookup,

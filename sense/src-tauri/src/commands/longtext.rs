@@ -1540,7 +1540,7 @@ pub async fn translate_text(
 
     let provider = provider_registry::active(&app)?;
     let key = secrets::key_for(&provider)?;
-    let reasoning = provider_registry::reasoning_fields(&provider.id);
+    let reasoning = provider_registry::reasoning_fields_for(&provider.id, &provider.model);
 
     let emitter = app.clone();
     let rid = request_id.clone();

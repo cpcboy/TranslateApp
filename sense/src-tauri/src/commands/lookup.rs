@@ -165,7 +165,7 @@ pub async fn lookup(
     let temperature = req.temperature.unwrap_or(0.3);
     // 关掉思考：DeepSeek V4 默认开着 thinking（effort=high），
     // 一次查词光思维链就要几秒，卡片等于转圈。
-    let reasoning = provider_registry::reasoning_fields(&provider.id);
+    let reasoning = provider_registry::reasoning_fields_for(&provider.id, &provider.model);
     let body = openai_compat::build_body(
         &provider.model,
         system,

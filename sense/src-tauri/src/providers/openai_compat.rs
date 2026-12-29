@@ -1,6 +1,6 @@
 //! OpenAI 兼容协议的客户端：一个 POST，一条 SSE 流。
 //!
-//! DeepSeek / Qwen / OpenRouter / Ollama 都吃这一套，差别只在 base_url 与 model。
+//! DeepSeek / Kimi / Qwen / OpenRouter / Ollama 都吃这一套，差别只在 base_url 与 model。
 
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime};
@@ -656,6 +656,9 @@ async fn stream_chat_with_options(
 static NO_REASONING: Mutex<Vec<(String, Instant)>> = Mutex::new(Vec::new());
 /// 记住「这个 model 拒收超过 4096 的 max_tokens」的 `(base_url|model, 记录时间)`：之后长文直接钳在 4096（靠自动分块/续译兜底），省掉每次 400 往返。
 static MAX_TOKENS_CAP_4096: Mutex<Vec<(String, Instant)>> = Mutex::new(Vec::new());
+/// 记住「这个 model 拒收自定义 temperature（例如 Kimi K2.5 / K3 系列或 OpenAI 推理模型固定温度）」的 `(base_url|model, 记录时间)`：
+/// 之后直接省略 `temperature` 让服务端按模型默认温度运行，避免每次吃 400。
+static NO_TEMPERATURE: Mutex<Vec<(String, Instant)>> = Mutex::new(Vec::new());
 
 fn reasoning_key(provider: &Provider) -> String {
     format!("{}|{}", provider.base_url, provider.model)
@@ -699,6 +702,69 @@ fn remember_max_tokens_capped(provider: &Provider) {
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     known.retain(|(k, ts)| k != &key && now.duration_since(*ts) < NO_REASONING_TTL);
     known.push((key, now));
+}
+
+fn temperature_rejected_before(provider: &Provider) -> bool {
+    let key = reasoning_key(provider);
+    let now = Instant::now();
+    let mut known = NO_TEMPERATURE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    known.retain(|(_, ts)| now.duration_since(*ts) < NO_REASONING_TTL);
+    known.iter().any(|(k, _)| k == &key)
+}
+
+fn remember_temperature_rejected(provider: &Provider) {
+    let key = reasoning_key(provider);
+    let now = Instant::now();
+    let mut known = NO_TEMPERATURE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    known.retain(|(k, ts)| k != &key && now.duration_since(*ts) < NO_REASONING_TTL);
+    known.push((key, now));
+}
+
+/// 判断 400 错误体是否是在拒收自定义 `temperature`（如 Kimi K2.5 / K3 的 `invalid temperature: only 1 is allowed`
+/// 或 OpenAI / OpenRouter 推理模型的 `Unsupported parameter: 'temperature'`）。
+fn looks_like_temperature_rejection(err: &ChatError) -> bool {
+    let ChatError::BadRequest(detail) = err else {
+        return false;
+    };
+    let lower = detail.to_ascii_lowercase();
+    if !lower.contains("temperature") {
+        return false;
+    }
+    [
+        "invalid",
+        "only",
+        "allowed",
+        "unsupported",
+        "not supported",
+        "does not support",
+        "fixed",
+        "must be",
+        "cannot",
+        "not permitted",
+        "unpermitted",
+        "unknown",
+        "unexpected",
+        "unrecognized",
+        "extra_forbidden",
+        "range",
+        "default",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw))
+}
+
+/// 把 body 顶层的 `temperature` 键拿掉，让服务端回落到模型允许的默认温度。
+fn without_temperature(body: &Value) -> Option<Value> {
+    body.get("temperature")?;
+    let mut plain = body.clone();
+    if let Some(target) = plain.as_object_mut() {
+        target.remove("temperature");
+    }
+    Some(plain)
 }
 
 /// 判断 400 错误体是否是在拒收过大的 `max_tokens`（例如模型输出上限为 4096 而请求传了 8192）。
@@ -842,7 +908,7 @@ async fn stream_chat_adaptive_inner(
 ) -> Result<ChatOutcome, ChatError> {
     let timeout = headers_timeout_for(&provider.base_url);
 
-    // 预先套用已记住的两项网关降级（去掉关思考字段、把 >4096 的 max_tokens 钳到 4096）
+    // 预先套用已记住的三项网关降级（去掉关思考字段、把 >4096 的 max_tokens 钳到 4096、省略固定温度模型的 temperature）
     let mut current_body = body.clone();
     let mut can_strip_reasoning = false;
     if let Some(extra) = reasoning {
@@ -862,170 +928,99 @@ async fn stream_chat_adaptive_inner(
             can_cap_max_tokens = false;
         }
     }
-
-    // 最多两次 HTTP 400 降级重试（分别针对 max_tokens 上限与关思考字段）
-    let attempt = stream_chat_with_headers_timeout(
-        client,
-        provider,
-        api_key,
-        &current_body,
-        on_delta,
-        cancel,
-        timeout,
-        allow_empty,
-    )
-    .await;
-
-    let Err(err) = attempt else {
-        return attempt;
-    };
-    if !is_bad_request(&err) {
-        return Err(err);
-    }
-    // 用户在这一来一回的 400 期间点了停止：不重发，也不报「请求被拒绝」，按「已停止」返回
-    if cancel.is_some_and(|stopped| stopped()) {
-        return Ok(cancelled_outcome());
+    let mut can_strip_temperature = current_body.get("temperature").is_some();
+    if can_strip_temperature && temperature_rejected_before(provider) {
+        if let Some(plain) = without_temperature(&current_body) {
+            current_body = plain;
+            can_strip_temperature = false;
+        }
     }
 
-    // 优先识别明确的 max_tokens 拒收（例如 4096 上限模型拒收 8192）
-    if can_cap_max_tokens && looks_like_max_tokens_rejection(&err) {
-        if let Some(capped) = with_max_tokens_capped(&current_body) {
-            eprintln!("[sense] provider 返回 HTTP 400（max_tokens 超限），降为 {MAX_TOKENS} 重试一次");
-            current_body = capped;
-            let next = stream_chat_with_headers_timeout(
-                client,
-                provider,
-                api_key,
-                &current_body,
-                on_delta,
-                cancel,
-                timeout,
-                allow_empty,
-            )
-            .await;
-            return match next {
-                Ok(ok) => {
-                    if !ok.cancelled && !cancel.is_some_and(|stopped| stopped()) {
+    // 记录本次触发过的降级项；只有最终重试成功且未取消时才写入缓存，防止错误 400 毒化缓存
+    let mut remember_cap = false;
+    let mut remember_reasoning = false;
+    let mut remember_temperature = false;
+    let mut attempt_index = 0usize;
+
+    loop {
+        let attempt = stream_chat_with_headers_timeout(
+            client,
+            provider,
+            api_key,
+            &current_body,
+            on_delta,
+            cancel,
+            timeout,
+            allow_empty,
+        )
+        .await;
+
+        let err = match attempt {
+            Ok(ok) => {
+                if !ok.cancelled && !cancel.is_some_and(|stopped| stopped()) {
+                    if remember_cap {
                         remember_max_tokens_capped(provider);
                     }
-                    Ok(ok)
-                }
-                Err(_) if cancel.is_some_and(|stopped| stopped()) => Ok(cancelled_outcome()),
-                // 若换完 max_tokens 后网关又因不认关思考字段回 400，继续走关思考降级
-                Err(err2)
-                    if is_bad_request(&err2)
-                        && can_strip_reasoning
-                        && !looks_like_max_tokens_rejection(&err2) =>
-                {
-                    if let Some(extra) = reasoning {
-                        eprintln!("[sense] provider 仍返回 HTTP 400，去掉关思考字段再试一次");
-                        current_body = without_reasoning(&current_body, extra);
-                        let final_try = stream_chat_with_headers_timeout(
-                            client,
-                            provider,
-                            api_key,
-                            &current_body,
-                            on_delta,
-                            cancel,
-                            timeout,
-                            allow_empty,
-                        )
-                        .await;
-                        match final_try {
-                            Ok(ok) => {
-                                if !ok.cancelled && !cancel.is_some_and(|stopped| stopped()) {
-                                    remember_max_tokens_capped(provider);
-                                    if looks_like_reasoning_rejection(&err2, extra) {
-                                        remember_reasoning_rejected(provider);
-                                    }
-                                }
-                                Ok(ok)
-                            }
-                            Err(_) if cancel.is_some_and(|stopped| stopped()) => {
-                                Ok(cancelled_outcome())
-                            }
-                            other => other,
-                        }
-                    } else {
-                        Err(err2)
-                    }
-                }
-                other => other,
-            };
-        }
-    }
-
-    if can_strip_reasoning {
-        if let Some(extra) = reasoning {
-            eprintln!("[sense] provider 返回 HTTP 400，去掉关思考字段重试一次");
-            current_body = without_reasoning(&current_body, extra);
-            let retried = stream_chat_with_headers_timeout(
-                client,
-                provider,
-                api_key,
-                &current_body,
-                on_delta,
-                cancel,
-                timeout,
-                allow_empty,
-            )
-            .await;
-            return match retried {
-                Ok(ok) => {
-                    if !ok.cancelled
-                        && !cancel.is_some_and(|stopped| stopped())
-                        && looks_like_reasoning_rejection(&err, extra)
-                    {
+                    if remember_reasoning {
                         remember_reasoning_rejected(provider);
                     }
-                    Ok(ok)
-                }
-                Err(_) if cancel.is_some_and(|stopped| stopped()) => Ok(cancelled_outcome()),
-                // 若去掉关思考字段后网关才报 max_tokens 超限，继续走 max_tokens 降级
-                Err(err2)
-                    if is_bad_request(&err2)
-                        && can_cap_max_tokens
-                        && looks_like_max_tokens_rejection(&err2) =>
-                {
-                    if let Some(capped) = with_max_tokens_capped(&current_body) {
-                        eprintln!("[sense] provider 返回 HTTP 400（max_tokens 超限），降为 {MAX_TOKENS} 再试一次");
-                        current_body = capped;
-                        let final_try = stream_chat_with_headers_timeout(
-                            client,
-                            provider,
-                            api_key,
-                            &current_body,
-                            on_delta,
-                            cancel,
-                            timeout,
-                            allow_empty,
-                        )
-                        .await;
-                        match final_try {
-                            Ok(ok) => {
-                                if !ok.cancelled && !cancel.is_some_and(|stopped| stopped()) {
-                                    remember_max_tokens_capped(provider);
-                                    if looks_like_reasoning_rejection(&err, extra) {
-                                        remember_reasoning_rejected(provider);
-                                    }
-                                }
-                                Ok(ok)
-                            }
-                            Err(_) if cancel.is_some_and(|stopped| stopped()) => {
-                                Ok(cancelled_outcome())
-                            }
-                            other => other,
-                        }
-                    } else {
-                        Err(err2)
+                    if remember_temperature {
+                        remember_temperature_rejected(provider);
                     }
                 }
-                other => other,
-            };
-        }
-    }
+                return Ok(ok);
+            }
+            Err(err) => err,
+        };
 
-    Err(err)
+        // 用户在这一来一回的 400 降级或重试期间点了停止：不继续重发，也不报错误，按「已停止」返回
+        if (attempt_index > 0 || is_bad_request(&err)) && cancel.is_some_and(|stopped| stopped()) {
+            return Ok(cancelled_outcome());
+        }
+        if !is_bad_request(&err) {
+            return Err(err);
+        }
+        attempt_index += 1;
+
+        // 依次按明确信号降级（max_tokens → temperature → 关思考字段），三项正交、每项至多触发一次
+        if can_cap_max_tokens && looks_like_max_tokens_rejection(&err) {
+            if let Some(capped) = with_max_tokens_capped(&current_body) {
+                eprintln!("[sense] provider 返回 HTTP 400（max_tokens 超限），降为 {MAX_TOKENS} 重试一次");
+                current_body = capped;
+                can_cap_max_tokens = false;
+                remember_cap = true;
+                continue;
+            }
+        }
+
+        if can_strip_temperature && looks_like_temperature_rejection(&err) {
+            if let Some(plain) = without_temperature(&current_body) {
+                eprintln!("[sense] provider 返回 HTTP 400（temperature 受限），省略 temperature 重试一次");
+                current_body = plain;
+                can_strip_temperature = false;
+                remember_temperature = true;
+                continue;
+            }
+        }
+
+        // 若错误已明确指向 max_tokens 或 temperature（例如模型上限低于 4096），不再白费一次剥离思考字段的 POST
+        if can_strip_reasoning
+            && !looks_like_max_tokens_rejection(&err)
+            && !looks_like_temperature_rejection(&err)
+        {
+            if let Some(extra) = reasoning {
+                eprintln!("[sense] provider 返回 HTTP 400，去掉关思考字段重试一次");
+                current_body = without_reasoning(&current_body, extra);
+                can_strip_reasoning = false;
+                if looks_like_reasoning_rejection(&err, extra) {
+                    remember_reasoning = true;
+                }
+                continue;
+            }
+        }
+
+        return Err(err);
+    }
 }
 
 /// 把服务端返回的详情压成一行、限长：不把整页 HTML 塞进卡片。
@@ -1055,23 +1050,59 @@ fn map_status(status: u16, body: &str) -> ChatError {
     }
 }
 
-/// 测试连接：走 `/models`，不花 token，还能顺带拿到模型名与延迟。
+/// `/models` 返回的 JSON → 去空、去重、稳定排序后的模型名列表。
+///
+/// 标准 OpenAI 兼容格式是 `{"data":[{"id":"..."}]}`；部分自建网关回 `{"models":[{"id"|"name":"..."}]}`
+/// 或字符串数组，这里一并兼容，避免合法服务商拉出空列表。
+fn parse_model_ids(value: &Value) -> Vec<String> {
+    let items = value
+        .get("data")
+        .and_then(Value::as_array)
+        .or_else(|| value.get("models").and_then(Value::as_array));
+    let Some(items) = items else {
+        return Vec::new();
+    };
+    let mut models: Vec<String> = items
+        .iter()
+        .filter_map(|item| {
+            item.get("id")
+                .and_then(Value::as_str)
+                .or_else(|| item.get("name").and_then(Value::as_str))
+                .or_else(|| item.as_str())
+        })
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(str::to_string)
+        .collect();
+    models.sort_by(|a, b| {
+        a.to_ascii_lowercase()
+            .cmp(&b.to_ascii_lowercase())
+            .then_with(|| a.cmp(b))
+    });
+    models.dedup();
+    models
+}
+
+/// 获取模型列表 / 测试连接：走 `/models`，不花 token，还能顺带拿到模型名与延迟。
 pub async fn list_models(
     client: &reqwest::Client,
     provider: &Provider,
     api_key: Option<&str>,
 ) -> Result<(u128, Vec<String>), ChatError> {
     let url = format!("{}/models", provider.base_url.trim_end_matches('/'));
-    let mut request = client.get(&url);
+    let mut request = client.get(&url).timeout(Duration::from_secs(15));
     if let Some(key) = api_key {
         request = request.bearer_auth(key);
     }
 
     let started = Instant::now();
-    let response = request
-        .send()
-        .await
-        .map_err(|err| ChatError::Network(err.to_string()))?;
+    let response = request.send().await.map_err(|err| {
+        if err.is_timeout() {
+            ChatError::Timeout("15 秒内未收到模型列表响应".to_string())
+        } else {
+            ChatError::Network(err.to_string())
+        }
+    })?;
     let status = response.status();
     if !status.is_success() {
         let detail = response.text().await.unwrap_or_default();
@@ -1082,17 +1113,7 @@ pub async fn list_models(
         .json()
         .await
         .map_err(|err| ChatError::Network(format!("模型列表不是合法 JSON: {err}")))?;
-    let models = value
-        .get("data")
-        .and_then(Value::as_array)
-        .map(|items| {
-            items
-                .iter()
-                .filter_map(|item| item.get("id").and_then(Value::as_str))
-                .map(str::to_string)
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
+    let models = parse_model_ids(&value);
 
     Ok((started.elapsed().as_millis(), models))
 }
@@ -1930,5 +1951,317 @@ mod tests {
             !max_tokens_capped_before(&provider),
             "上下文超限绝不能污染 MAX_TOKENS_CAP_4096 缓存"
         );
+    }
+
+    #[tokio::test]
+    async fn temperature_400_strips_temperature_and_remembers_for_next_call() {
+        use std::io::Write;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("绑定端口");
+        let port = listener.local_addr().expect("取端口").port();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen_bg = seen.clone();
+        std::thread::spawn(move || {
+            for _ in 0..3 {
+                let Ok((mut socket, _)) = listener.accept() else { break };
+                let req = read_request_text(&mut socket);
+                seen_bg.lock().unwrap().push(req.clone());
+                let resp = if req.contains("\"temperature\"") {
+                    let body = "{\"error\":{\"message\":\"invalid temperature: only 1 is allowed for this model\",\"type\":\"invalid_request_error\"}}";
+                    format!(
+                        "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                        body.len()
+                    )
+                } else {
+                    let payload = "data: {\"choices\":[{\"delta\":{\"content\":\"kimi-ok\"}}]}\n\ndata: [DONE]\n\n";
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{payload}",
+                        payload.len()
+                    )
+                };
+                let _ = socket.write_all(resp.as_bytes());
+                let _ = socket.flush();
+            }
+        });
+
+        let provider = Provider {
+            id: "kimi".into(),
+            label: "Kimi".into(),
+            base_url: format!("http://127.0.0.1:{port}/v1"),
+            model: "kimi-k3.2-flash".into(),
+            requires_key: false,
+        };
+        let extra = json!({ "reasoning_effort": "low" });
+        let client = reqwest::Client::builder().no_proxy().build().expect("构建客户端");
+        let body = build_body("kimi-k3.2-flash", "sys", "user", 0.3, Some(&extra), MAX_TOKENS);
+
+        let first = stream_chat_adaptive(&client, &provider, None, &body, Some(&extra), &mut |_| {}, None)
+            .await
+            .expect("固定温度模型 400 后应省略 temperature 重试成功");
+        assert_eq!(first.text, "kimi-ok");
+        assert!(temperature_rejected_before(&provider));
+        assert!(
+            !reasoning_rejected_before(&provider),
+            "只因 temperature 报 400 时，绝不能把 reasoning_effort 也一起丢掉"
+        );
+
+        let second = stream_chat_adaptive(&client, &provider, None, &body, Some(&extra), &mut |_| {}, None)
+            .await
+            .expect("第二次直接省略 temperature 一次成功");
+        assert_eq!(second.text, "kimi-ok");
+
+        let reqs = seen.lock().unwrap();
+        assert_eq!(reqs.len(), 3);
+        assert!(reqs[0].contains("\"temperature\":0.3") && reqs[0].contains("\"reasoning_effort\":\"low\""));
+        assert!(!reqs[1].contains("\"temperature\"") && reqs[1].contains("\"reasoning_effort\":\"low\""));
+        assert!(!reqs[2].contains("\"temperature\"") && reqs[2].contains("\"reasoning_effort\":\"low\""));
+    }
+
+    #[tokio::test]
+    async fn gateway_rejecting_reasoning_temperature_and_8192_max_tokens_recovers_all_three() {
+        use std::io::Write;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("绑定端口");
+        let port = listener.local_addr().expect("取端口").port();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen_bg = seen.clone();
+        std::thread::spawn(move || {
+            for _ in 0..5 {
+                let Ok((mut socket, _)) = listener.accept() else { break };
+                let req = read_request_text(&mut socket);
+                seen_bg.lock().unwrap().push(req.clone());
+                let resp = if req.contains("\"thinking\"") {
+                    let body = "{\"error\":{\"message\":\"unknown parameter: thinking\"}}";
+                    format!(
+                        "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                        body.len()
+                    )
+                } else if req.contains("\"temperature\"") {
+                    let body = "{\"error\":{\"message\":\"Unsupported parameter: 'temperature' is not supported with this model\"}}";
+                    format!(
+                        "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                        body.len()
+                    )
+                } else if req.contains("\"max_tokens\":8192") {
+                    let body = "{\"error\":{\"message\":\"max_tokens must be <= 4096\"}}";
+                    format!(
+                        "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                        body.len()
+                    )
+                } else {
+                    let payload = "data: {\"choices\":[{\"delta\":{\"content\":\"all3-ok\"}}]}\n\ndata: [DONE]\n\n";
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{payload}",
+                        payload.len()
+                    )
+                };
+                let _ = socket.write_all(resp.as_bytes());
+                let _ = socket.flush();
+            }
+        });
+
+        let provider = test_provider(&format!("http://127.0.0.1:{port}/v1"));
+        let extra = thinking_off();
+        let client = reqwest::Client::builder().no_proxy().build().expect("构建客户端");
+        let body = build_body("m-all3", "sys", "user", 0.3, Some(&extra), 8192);
+
+        let first = stream_chat_adaptive(&client, &provider, None, &body, Some(&extra), &mut |_| {}, None)
+            .await
+            .expect("三项正交 400 均应逐次降级成功");
+        assert_eq!(first.text, "all3-ok");
+
+        let second = stream_chat_adaptive(&client, &provider, None, &body, Some(&extra), &mut |_| {}, None)
+            .await
+            .expect("第二次三项均已缓存，一次成功");
+        assert_eq!(second.text, "all3-ok");
+
+        let reqs = seen.lock().unwrap();
+        assert_eq!(reqs.len(), 5);
+        assert!(
+            !reqs[4].contains("\"thinking\"")
+                && !reqs[4].contains("\"temperature\"")
+                && reqs[4].contains("\"max_tokens\":4096")
+        );
+    }
+
+    #[test]
+    fn temperature_rejection_classifier_is_strict() {
+        assert!(looks_like_temperature_rejection(&ChatError::BadRequest(
+            r#"{"error":{"message":"invalid temperature: only 1 is allowed for this model"}}"#.into()
+        )));
+        assert!(looks_like_temperature_rejection(&ChatError::BadRequest(
+            r#"{"error":{"message":"Unsupported parameter: 'temperature' is not supported"}}"#.into()
+        )));
+        assert!(looks_like_temperature_rejection(&ChatError::BadRequest(
+            r#"{"error":{"message":"temperature does not support 0.3; only default (1) is allowed"}}"#.into()
+        )));
+        assert!(!looks_like_temperature_rejection(&ChatError::BadRequest(
+            r#"{"error":{"message":"upstream gateway glitch","type":"invalid_request_error"}}"#.into()
+        )));
+        assert!(!looks_like_temperature_rejection(&ChatError::BadRequest(
+            r#"{"error":{"message":"unknown field thinking"}}"#.into()
+        )));
+    }
+
+    #[test]
+    fn parse_model_ids_normalizes_dedupes_and_sorts() {
+        let openai = json!({
+            "object": "list",
+            "data": [
+                { "id": " kimi-k3.2-flash " },
+                { "id": "kimi-k3.1-pro" },
+                { "id": "kimi-k3.2-flash" },
+                { "id": "" },
+                { "id": "Kimi-K3" }
+            ]
+        });
+        assert_eq!(
+            parse_model_ids(&openai),
+            vec!["Kimi-K3", "kimi-k3.1-pro", "kimi-k3.2-flash"]
+        );
+
+        let fallback = json!({
+            "models": [
+                { "name": "qwen2.5:14b" },
+                { "name": "llama3.2:latest" },
+                "deepseek-r1:8b"
+            ]
+        });
+        assert_eq!(
+            parse_model_ids(&fallback),
+            vec!["deepseek-r1:8b", "llama3.2:latest", "qwen2.5:14b"]
+        );
+    }
+
+    #[tokio::test]
+    async fn list_models_sends_bearer_token_and_maps_auth_error() {
+        use std::io::Write;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("绑定端口");
+        let port = listener.local_addr().expect("取端口").port();
+        std::thread::spawn(move || {
+            for _ in 0..2 {
+                let Ok((mut socket, _)) = listener.accept() else { break };
+                let req = read_request_text(&mut socket);
+                let resp = if req.to_ascii_lowercase().contains("authorization: bearer sk-kimi-good") {
+                    let body = r#"{"object":"list","data":[{"id":"kimi-k3.2-flash"},{"id":"kimi-k3.1-pro"},{"id":"kimi-k3"}]}"#;
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                        body.len()
+                    )
+                } else {
+                    let body = r#"{"error":{"message":"Incorrect API key provided"}}"#;
+                    format!(
+                        "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                        body.len()
+                    )
+                };
+                let _ = socket.write_all(resp.as_bytes());
+                let _ = socket.flush();
+            }
+        });
+
+        let provider = Provider {
+            id: "kimi".into(),
+            label: "Kimi".into(),
+            base_url: format!("http://127.0.0.1:{port}/v1"),
+            model: "kimi-k3.2-flash".into(),
+            requires_key: true,
+        };
+        let client = reqwest::Client::builder().no_proxy().build().expect("构建客户端");
+        let (_ms, models) = list_models(&client, &provider, Some("sk-kimi-good"))
+            .await
+            .expect("带正确 Key 应返回全部模型");
+        assert_eq!(models, vec!["kimi-k3", "kimi-k3.1-pro", "kimi-k3.2-flash"]);
+
+        let err = list_models(&client, &provider, Some("sk-wrong"))
+            .await
+            .expect_err("错误 Key 应报 Auth");
+        assert!(matches!(err, ChatError::Auth));
+    }
+
+    #[tokio::test]
+    async fn sub_4k_max_tokens_400_does_not_waste_extra_reasoning_strip_post() {
+        use std::io::Write;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("绑定端口");
+        let port = listener.local_addr().expect("取端口").port();
+        let hits = std::sync::Arc::new(AtomicUsize::new(0));
+        let hits_bg = hits.clone();
+        std::thread::spawn(move || {
+            for _ in 0..3 {
+                let Ok((mut socket, _)) = listener.accept() else { break };
+                let _ = read_request_text(&mut socket);
+                hits_bg.fetch_add(1, Ordering::SeqCst);
+                let body = r#"{"error":{"message":"max_tokens must be <= 2048"}}"#;
+                let resp = format!(
+                    "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(resp.as_bytes());
+                let _ = socket.flush();
+            }
+        });
+
+        let provider = test_provider(&format!("http://127.0.0.1:{port}/v1"));
+        let extra = thinking_off();
+        let client = reqwest::Client::builder().no_proxy().build().expect("构建客户端");
+        let body = build_body("m-2k", "sys", "user", 0.3, Some(&extra), 8192);
+
+        let err = stream_chat_adaptive(&client, &provider, None, &body, Some(&extra), &mut |_| {}, None)
+            .await
+            .expect_err("2048 上限模型降到 4096 仍应报错");
+        assert!(matches!(err, ChatError::BadRequest(_)));
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            2,
+            "只发 8192 与降到 4096 两次，不再多发一次剥离思考字段的 POST"
+        );
+    }
+
+    #[tokio::test]
+    async fn cancel_during_retry_non_400_error_returns_cancelled_outcome() {
+        use std::io::Write;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("绑定端口");
+        let port = listener.local_addr().expect("取端口").port();
+        let cancelled = std::sync::Arc::new(AtomicBool::new(false));
+        let cancelled_bg = cancelled.clone();
+        std::thread::spawn(move || {
+            if let Ok((mut s1, _)) = listener.accept() {
+                let _ = read_request_text(&mut s1);
+                let body = r#"{"error":{"message":"invalid temperature: only 1 is allowed"}}"#;
+                let _ = s1.write_all(
+                    format!(
+                        "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
+                );
+                let _ = s1.flush();
+            }
+            if let Ok((mut s2, _)) = listener.accept() {
+                let _ = read_request_text(&mut s2);
+                // 模拟用户在重试请求返回 503 前点了停止
+                cancelled_bg.store(true, Ordering::SeqCst);
+                let body = r#"{"error":{"message":"unavailable"}}"#;
+                let _ = s2.write_all(
+                    format!(
+                        "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
+                );
+                let _ = s2.flush();
+            }
+        });
+
+        let provider = test_provider(&format!("http://127.0.0.1:{port}/v1"));
+        let client = reqwest::Client::builder().no_proxy().build().expect("构建客户端");
+        let body = build_body("m-cancel", "sys", "user", 0.3, None, MAX_TOKENS);
+        let check = || cancelled.load(Ordering::SeqCst);
+
+        let outcome = stream_chat_adaptive(&client, &provider, None, &body, None, &mut |_| {}, Some(&check))
+            .await
+            .expect("重试途中被取消应返回 cancelled 而非 503 错误");
+        assert!(outcome.cancelled);
+        assert!(!temperature_rejected_before(&provider), "取消的请求绝不写缓存");
     }
 }
