@@ -4,6 +4,31 @@
 
 ## [Unreleased]
 
+## [Unreleased]
+
+### 新增 · 2027-01-01 — 阅读视图左栏「原文」始终可编辑
+
+**需求与口径**：阅读视图（`LongTextView`）左栏「原文」在任意状态（空闲、完成、报错、中断、流式生成中）均可直接点击编辑、粘贴与中文输入法组字；`HistoryTextReview` 保持只读。停止输入约 **800ms 自动重新翻译**，并支持 **`⌘Enter` / `Ctrl+Enter`** 与**「翻译」按钮**立即触发（普通 `Enter` 换行）；左栏继续保留鼠标划词与 `⌘⇧D` 查义浮层，开始打字或组字时**立即收起**。
+
+**改了什么**
+- **`sense/src/features/lookup/sourceEdit.ts`**（及 `sourceEdit.test.ts`）：抽取 `AUTO_TRANSLATE_DELAY_MS`（800ms）、`shouldAutoTranslate`、`isImmediateTranslateShortcut`、`shouldFocusTopInputOnWindowFocus`、`issuesStillRelevant`、`readTextareaSelection`、`mirrorSelectionRect` 等纯函数。
+- **`sense/src/features/lookup/LongTextView.tsx`**（及 `LongTextView.test.tsx`、`LongTextView.runtime.test.tsx`）：
+  - 左栏改为「波浪线镜像层 + 透明背景 `<textarea data-source-editor>`」，编辑时按词重叠度（`>= 1/3`）保留未改错误波浪线，全选粘贴无关文字或清空时立即清除；
+  - 容器显式声明 `grid-cols-1`、镜像与输入框声明 `min-w-0` 防超长不断行 URL 横向撑爆，镜像层加 `[unicode-bidi:plaintext]` 与 `<textarea dir="auto">` 对齐多段 RTL/LTR 混排；
+  - 区分外部换篇（`sourceRev` 递增，覆盖草稿并重置左栏滚动）与左栏原地提交回显（保持滚动且不冲掉继续输入的新字）；防抖定时器回调读取最新 ref 并在 `[source]` 变化时重新核对，防止尾随空格重复请求或 `A → B → A` 撤回导致两栏永久错位；
+  - 划词浮层支持 `<textarea>` 选区与 `⌘⇧D` 定位，打字或组字立即关闭；将 `glossSeq.current` 守卫移到 `recordGlossStudy` 之前并在 `fresh` 分支同步递增 `glossSeq.current`，防止被取消/收起的划词写入 30 天排行榜；
+  - 出错/不完整后若已清空原文再点「重试 / 重新翻译」，先把原 `source` 恢复进编辑器再重翻；`Esc` 分层为「关浮层 → 失焦原文编辑器 → 退回查词页」。
+- **`sense/src/features/history/HistoryTextReview.tsx`**：同类路径修复——将 `if (my !== glossSeq.current) return;` 移至 `api.recordGlossStudy` 之前，确保已收起或切走的历史划词也不污染排行榜。
+- **`sense/src/lib/store.ts`**（及 `store.test.ts`）：`runLong` 增加 `{ inPlace?: boolean }`、`longSourceRev` 与 `cancelledEpoch`；在等待 `stopLongIfBusy` 之前领号，点「停止」后阻塞仍在等待取消或订阅事件的 `runLong`，防止多发付费请求。
+- **`sense/src/features/lookup/LookupView.tsx`**（及 `LookupView.test.tsx`、`wiring.test.ts`）：传递 `sourceRev` 与原地重翻回调 `onTranslate`；窗口重获焦点时若焦点仍在 `data-source-editor` 内不再抢回顶部输入框。
+- **`sense/src/styles/index.css`**：`caret-color: var(--color-acc)` 扩展到 `textarea`。
+
+**影响面**：仅改前端阅读视图、历史划词排行榜守卫与查询状态机；不改 Rust 后端、不改 `SENSE-v1.0/spec/`、不改 SQLite 表结构、零新增依赖。
+
+**Review 与验证**：三轮独立跨模型审查（`code-reviewer`，Gemini 4 Neon / Extra High）与两轮独立质检（`verifier`）收口全部 6 项 P1（含 Round 2 检出的 2 处 `P1-6` 同类缺口），终判 **`NO_BLOCKERS` / `PASS`**。实测 `npm run typecheck` 通过、`npm test` 53 文件 / 1229 用例全绿、`npm run build` 通过；无激活离屏真 macOS `WKWebView`（`NSApplication.ActivationPolicy.prohibited`，零前台弹窗）实拍验证 `960×900` 与 `760×720` 下 `retune` 波浪线对齐、无幽灵滚动条、改字 800ms 自动重翻、划词弹窗与打字即收、`⌘Enter`、`IME` 组字延后、`Esc` 失焦、清空占位符、长文滚动保持、超长 URL 零横向溢出（`442/442`）以及阿语 RTL + 英文 LTR 多段混排对齐。本机 `/Applications/SENSE.app` 尚未重装（避免前台弹窗打扰）。
+
+**回滚方式**：`git revert 802b8a6`（无数据迁移）。
+
 ## [0.1.13] - 2026-12-29
 
 ### 正式发布 · 2026-12-29 — GitHub Release `v0.1.13`
