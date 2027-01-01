@@ -621,6 +621,61 @@ describe("长文：订阅事件期间被取代", () => {
     expect(useLookup.getState().longSource).toBeNull(); // 状态也没被旧请求写回去
   });
 
+  it("等待 cancelTranslate 期间又发了新请求：旧请求让位，不覆盖 longSource 也不发 translateText", async () => {
+    let releaseCancel: () => void = () => {};
+    mocks.cancelTranslate.mockImplementationOnce(() => new Promise<void>((resolve) => (releaseCancel = resolve)));
+    useLookup.setState({ longBusy: true, longSource: "initial".repeat(10) });
+    mocks.translateText.mockResolvedValue({ text: "newest", truncated: false, incomplete: null });
+
+    const first = useLookup.getState().runLong("first-edit".repeat(8));
+    await Promise.resolve();
+    const second = useLookup.getState().runLong("second-edit".repeat(8), { inPlace: true });
+    releaseCancel();
+    await Promise.all([first, second]);
+
+    expect(mocks.translateText).toHaveBeenCalledTimes(1);
+    expect(mocks.translateText.mock.calls[0][0]).toBe("second-edit".repeat(8));
+    expect(useLookup.getState().longSource).toBe("second-edit".repeat(8));
+  });
+
+  it("原地重翻保持 longSourceRev 不变；外部提交递增 longSourceRev", async () => {
+    mocks.translateText.mockResolvedValue({ text: "ok", truncated: false, incomplete: null });
+    await useLookup.getState().runLong("external passage one.");
+    const rev1 = useLookup.getState().longSourceRev;
+    await useLookup.getState().runLong("edited passage one.", { inPlace: true });
+    expect(useLookup.getState().longSourceRev).toBe(rev1);
+    await useLookup.getState().runLong("external passage two.");
+    expect(useLookup.getState().longSourceRev).toBe(rev1 + 1);
+  });
+
+  it("等待 stopLongIfBusy 或订阅事件期间点「停止」：新 runLong 必须放弃，不再发 translateText", async () => {
+    let releaseCancel: () => void = () => {};
+    mocks.cancelTranslate.mockImplementationOnce(() => new Promise<void>((resolve) => (releaseCancel = resolve)));
+    useLookup.setState({ longBusy: true, longSource: "initial".repeat(10) });
+    mocks.translateText.mockResolvedValue({ text: "should-not-run", truncated: false, incomplete: null });
+
+    const pendingAfterCancel = useLookup.getState().runLong("edited-after-busy".repeat(5), { inPlace: true });
+    await Promise.resolve();
+    await useLookup.getState().cancelLong();
+    releaseCancel();
+    await pendingAfterCancel;
+    expect(mocks.translateText).not.toHaveBeenCalled();
+    expect(useLookup.getState().longBusy).toBe(false);
+    expect(useLookup.getState().longIncomplete).toBe("你点了停止");
+
+    // 订阅语言事件期间点「停止」：同样不发请求且清理两个订阅
+    let releaseListen: () => void = () => {};
+    mocks.holdLangListen = new Promise<void>((resolve) => (releaseListen = resolve));
+    const pendingAfterListen = useLookup.getState().runLong("second-after-stop".repeat(5), { inPlace: true });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    await useLookup.getState().cancelLong();
+    releaseListen();
+    await pendingAfterListen;
+    expect(mocks.translateText).not.toHaveBeenCalled();
+    expect(mocks.handlers.has("sense://longtext-delta")).toBe(false);
+    expect(mocks.handlers.has("sense://longtext-lang")).toBe(false);
+  });
+
   it("订阅期间又提交了别的：只有新的那次发请求", async () => {
     let release: () => void = () => {};
     mocks.holdLangListen = new Promise<void>((resolve) => (release = resolve));

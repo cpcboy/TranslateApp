@@ -35,8 +35,9 @@ type LookupState = {
   correction: Correction | null;
   error: LookupError | null;
   meta: LookupMeta | null;
-  /** 长文模式：原文、流式译文、是否还在生成 */
+  /** 长文模式：原文、外部更新计数、流式译文、是否还在生成 */
   longSource: string | null;
+  longSourceRev: number;
   longText: string;
   longBusy: boolean;
   longTruncated: boolean;
@@ -45,7 +46,7 @@ type LookupState = {
   /** 这一篇的原文语言与目标语言（翻译一开始 Rust 就发来）；还没到为 null */
   longLang: LanguagePair | null;
   run: (word: string) => Promise<void>;
-  runLong: (text: string) => Promise<void>;
+  runLong: (text: string, options?: { inPlace?: boolean }) => Promise<void>;
   cancelLong: () => Promise<void>;
   reset: () => void;
 };
@@ -74,6 +75,16 @@ const empty = {
  * 所有 set 之前都要确认「我还是最新的那一次」，否则旧查询会覆盖新查询的结果。
  */
 let epoch = 0;
+/**
+ * 用户点「停止」时已取消到的查询序号：
+ * 若有 runLong 仍在等待 cancelTranslate 或订阅事件，恢复后看到 `my <= cancelledEpoch` 就直接放弃，不再发新请求。
+ */
+let cancelledEpoch = 0;
+/**
+ * 外部切换原文的序号：从顶部输入框、历史记录或查词卡转入新原文时自增；
+ * 左栏原地编辑触发重新翻译时保持不变，方便组件区分「外部换篇」和「自己提交的回显」。
+ */
+let sourceRev = 0;
 
 function newRequestId(): string {
   return `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
@@ -89,20 +100,24 @@ function stopLongIfBusy(busy: boolean): Promise<void> {
 
 export const useLookup = create<LookupState>((set, get) => ({
   ...empty,
+  longSourceRev: sourceRev,
 
-  runLong: async (raw: string) => {
+  runLong: async (raw: string, options?: { inPlace?: boolean }) => {
     const text = raw.trim();
     if (!text) return;
 
-    // 先停掉上一条，再开新的：取消按请求编号算，等它生效后再领新编号
-    await stopLongIfBusy(get().longBusy);
+    // 先领号再停掉上一条：等待 cancelTranslate 期间如果又来了新调用或 reset，旧调用直接让位
     const my = ++epoch;
+    await stopLongIfBusy(get().longBusy);
+    if (my !== epoch || my <= cancelledEpoch) return;
+    if (!options?.inPlace) sourceRev += 1;
     const requestId = `long-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
     set({
       ...empty,
       status: "loading",
       query: text.slice(0, 24),
       longSource: text,
+      longSourceRev: sourceRev,
       longBusy: true,
     });
 
@@ -135,8 +150,8 @@ export const useLookup = create<LookupState>((set, get) => ({
       if (pair) set({ longLang: pair });
     }).catch(() => () => {});
 
-    // 订阅这两个事件的 await 期间被取代了（离开阅读视图、又提交了别的）：别再发请求。发出去的译文没人要，还白计费
-    if (my !== epoch) {
+    // 订阅这两个事件的 await 期间被取代或被点「停止」了：别再发请求。发出去的译文没人要，还白计费
+    if (my !== epoch || my <= cancelledEpoch) {
       unlisten();
       unlistenLang();
       return;
@@ -214,6 +229,7 @@ export const useLookup = create<LookupState>((set, get) => ({
     // 已经结束了（「停止」按钮还没来得及消失就点中）：没什么可停的。
     // 照常往下走会把一篇完整的译文标成「不完整」，还跳过学习笔记
     if (!get().longBusy) return;
+    cancelledEpoch = epoch;
     // 先把「不完整」记上再通知后端：translate_text 要等后端看到取消位才返回，
     // 这段空档里 longBusy 已经是 false。「不完整」没记上的话，界面会以为译文是完整的，
     // 学习笔记就会对着被放弃的译文白白发一次请求。后端返回的结果会覆盖它（同样是「你点了停止」）

@@ -23,6 +23,7 @@ const idle = () => ({
   error: null,
   meta: null,
   longSource: null,
+  longSourceRev: 0,
   longText: "",
   longBusy: false,
   longTruncated: false,

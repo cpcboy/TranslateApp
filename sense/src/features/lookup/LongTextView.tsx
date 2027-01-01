@@ -8,7 +8,6 @@ import {
   isEcho,
   lastBlockIsOpen,
   LOOKUP_MAX_CHARS,
-  markedCount,
   sliceAround,
   splitMarked,
   spokenLang,
@@ -16,6 +15,14 @@ import {
   studyRequest,
 } from "./reading";
 import { createScrollSync } from "./scrollSync";
+import {
+  AUTO_TRANSLATE_DELAY_MS,
+  isImmediateTranslateShortcut,
+  issuesStillRelevant,
+  mirrorSelectionRect,
+  readTextareaSelection,
+  shouldAutoTranslate,
+} from "./sourceEdit";
 import { SpeakButton, SpeakProblem, useSpeakProblemId } from "./SpeakButton";
 import { StudyPanel } from "./StudyPanel";
 import { useStudyNotes } from "./useStudyNotes";
@@ -111,6 +118,7 @@ type GlossState = {
 
 export function LongTextView({
   source,
+  sourceRev = 0,
   text,
   busy,
   truncated,
@@ -120,9 +128,12 @@ export function LongTextView({
   autoTarget,
   onStop,
   onRetry,
+  onTranslate,
   onBack,
 }: {
   source: string;
+  /** 外部提交/切换新原文时递增；左栏原地编辑重新翻译时不变 */
+  sourceRev?: number;
   text: string;
   busy: boolean;
   truncated: boolean;
@@ -135,12 +146,75 @@ export function LongTextView({
   autoTarget: boolean;
   onStop: () => void;
   onRetry: () => void;
+  /** 左栏原文编辑后触发重新翻译 */
+  onTranslate?: (text: string) => void;
   onBack: () => void;
 }) {
+  const [draft, setDraft] = useState(source);
   const [copied, setCopied] = useState<"source" | "target" | null>(null);
   const [gloss, setGloss] = useState<GlossState>(null);
   // 界面缩放倍数：划词浮层是 fixed 定位，要靠它把视口坐标换算回 zoom 里的长度
   const scale = useContext(UiScaleContext);
+
+  const sourceRef = useRef<HTMLTextAreaElement>(null);
+  const mirrorRef = useRef<HTMLDivElement>(null);
+  const draftRef = useRef(draft);
+  const latestSourceRef = useRef(source);
+  const triggerTranslateRef = useRef<(raw?: string) => void>(() => {});
+  const composingRef = useRef(false);
+  const debounceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const localSubmitsRef = useRef<string[]>([]);
+  const lastSyncedSourceRef = useRef(source);
+  const lastSourceRevRef = useRef(sourceRev);
+  const skipLeftScrollResetRef = useRef(false);
+
+  draftRef.current = draft;
+  latestSourceRef.current = source;
+
+  const clearDebounce = useCallback(() => {
+    if (debounceTimerRef.current !== null) {
+      clearTimeout(debounceTimerRef.current);
+      debounceTimerRef.current = null;
+    }
+  }, []);
+
+  // 区分「外部换篇」与「左栏原地编辑提交后的回显」：
+  // 外部换篇时覆盖草稿并重置左栏滚动；原地回显时不冲掉用户继续敲的新字、也不把左栏拉回顶部
+  if (sourceRev !== lastSourceRevRef.current) {
+    lastSourceRevRef.current = sourceRev;
+    lastSyncedSourceRef.current = source;
+    localSubmitsRef.current = [];
+    skipLeftScrollResetRef.current = false;
+    if (debounceTimerRef.current !== null) {
+      clearTimeout(debounceTimerRef.current);
+      debounceTimerRef.current = null;
+    }
+    if (draft !== source) {
+      draftRef.current = source;
+      setDraft(source);
+    }
+  } else if (source !== lastSyncedSourceRef.current) {
+    const hit = localSubmitsRef.current.indexOf(source);
+    if (hit >= 0) {
+      localSubmitsRef.current.splice(0, hit + 1);
+      lastSyncedSourceRef.current = source;
+      skipLeftScrollResetRef.current = true;
+    } else {
+      lastSyncedSourceRef.current = source;
+      localSubmitsRef.current = [];
+      skipLeftScrollResetRef.current = false;
+      if (debounceTimerRef.current !== null) {
+        clearTimeout(debounceTimerRef.current);
+        debounceTimerRef.current = null;
+      }
+      if (draft !== source) {
+        draftRef.current = source;
+        setDraft(source);
+      }
+    }
+  }
+
+  useEffect(() => clearDebounce, [clearDebounce]);
 
   // 学习笔记放在译文之后（先出译文，笔记后到）：要不要、拿哪一段去要，规则见 studyRequest
   const request = studyRequest({ busy, text, source, error, incomplete, languages });
@@ -153,8 +227,19 @@ export function LongTextView({
   const [toggled, setToggled] = useState<{ source: string; open: boolean } | null>(null);
   const studyOpen = toggled?.source === source ? toggled.open : source.length <= STUDY_OPEN_CHARS;
 
+  const dirty = shouldAutoTranslate(draft, source);
+  const hasDraft = draft.trim().length > 0;
+  // 正在编辑时，只保留还对得上的未改错误；全选换了无关文字就立刻清掉旧波浪线
+  const visibleIssues = useMemo(() => issuesStillRelevant(source, draft, issues), [source, draft, issues]);
+  const markedPieces = useMemo(
+    () => (visibleIssues.length > 0 ? splitMarked(draft, visibleIssues) : [draft]),
+    [draft, visibleIssues],
+  );
   // 真正画出来的标记数，不是模型给的问题条数
-  const marks = useMemo(() => markedCount(source, issues), [source, issues]);
+  const marks = useMemo(
+    () => markedPieces.reduce((count, piece) => count + (typeof piece === "string" ? 0 : 1), 0),
+    [markedPieces],
+  );
   const titles = paneTitles(languages);
 
   const leftRef = useRef<HTMLDivElement>(null);
@@ -162,22 +247,112 @@ export function LongTextView({
   // 两栏按比例同步滚动；写对方 scrollTop 引出的回响事件怎么挡住的，见 scrollSync.ts
   const [scrollSync] = useState(() => createScrollSync());
 
-  // 两栏的滚动位置只归用户：译文边出边长、写完、中断，都不许替他滚（以前右栏自动跟到底，还带着左栏一起跑，没法读）。
-  // 唯一的例外是新开始一次翻译（译文还是空的）：两栏回到开头，不留着上一篇的位置
-  const fresh = busy && !text;
-  useLayoutEffect(() => {
-    if (!fresh) return;
-    if (leftRef.current) leftRef.current.scrollTop = 0;
-    if (rightRef.current) rightRef.current.scrollTop = 0;
-    // 换了一篇：上一篇的浮层收起来，它正在读的也跟着停
-    setGloss(null);
-    scrollSync.reset();
-  }, [fresh, source, scrollSync]);
-
   // 划词请求的序号：连续选词时，先发的请求后返回，不能盖掉后选的那个词的浮层
   const glossSeq = useRef(0);
   // 同一个词 + 同一段上下文，再选一次直接用上次的答案，不再花一次请求
   const glossCache = useRef(new Map<string, WordGloss>());
+
+  // 两栏的滚动位置只归用户：译文边出边长、写完、中断，都不许替他滚（以前右栏自动跟到底，还带着左栏一起跑，没法读）。
+  // 唯一的例外是新开始一次翻译（译文还是空的）：两栏回到开头，不留着上一篇的位置（左栏原地编辑时不拉回顶部）
+  const fresh = busy && !text;
+  useLayoutEffect(() => {
+    if (!fresh) return;
+    const preserveLeftScroll = skipLeftScrollResetRef.current;
+    skipLeftScrollResetRef.current = false;
+    if (!preserveLeftScroll && leftRef.current) leftRef.current.scrollTop = 0;
+    if (rightRef.current) rightRef.current.scrollTop = 0;
+    // 换了一篇：上一篇的浮层收起来，它正在读的和还在路上的释义也跟着停
+    glossSeq.current += 1;
+    setGloss(null);
+    scrollSync.reset();
+  }, [fresh, source, scrollSync]);
+
+  const dismissGloss = useCallback(() => {
+    glossSeq.current += 1;
+    setGloss(null);
+  }, []);
+
+  const triggerTranslate = useCallback(
+    (raw?: string) => {
+      clearDebounce();
+      const trimmed = (raw ?? draftRef.current).trim();
+      if (!trimmed) return;
+      if (trimmed !== latestSourceRef.current) {
+        if (localSubmitsRef.current.length >= 20) localSubmitsRef.current.shift();
+        localSubmitsRef.current.push(trimmed);
+      }
+      skipLeftScrollResetRef.current = true;
+      if (onTranslate) onTranslate(trimmed);
+      else onRetry();
+    },
+    [clearDebounce, onTranslate, onRetry],
+  );
+  triggerTranslateRef.current = triggerTranslate;
+
+  const scheduleAutoTranslate = useCallback(
+    (next: string) => {
+      clearDebounce();
+      if (composingRef.current || !shouldAutoTranslate(next, latestSourceRef.current)) return;
+      debounceTimerRef.current = setTimeout(() => {
+        debounceTimerRef.current = null;
+        const latestDraft = draftRef.current;
+        if (composingRef.current || !shouldAutoTranslate(latestDraft, latestSourceRef.current)) return;
+        triggerTranslateRef.current(latestDraft);
+      }, AUTO_TRANSLATE_DELAY_MS);
+    },
+    [clearDebounce],
+  );
+
+  // 原地提交的回显到达后，重新核对草稿与最新 source：
+  // 已一致（如仅多了尾随空格）就清掉旧定时器防重复付费；
+  // 等待 cancelTranslate 期间被撤回成旧原文（A→B→A）则补挂防抖，避免左右两栏永久错位
+  useEffect(() => {
+    const currentDraft = draftRef.current;
+    if (!shouldAutoTranslate(currentDraft, source)) {
+      clearDebounce();
+    } else if (debounceTimerRef.current === null && !composingRef.current) {
+      scheduleAutoTranslate(currentDraft);
+    }
+  }, [source, clearDebounce, scheduleAutoTranslate]);
+
+  const handleSourceChange = useCallback(
+    (next: string) => {
+      draftRef.current = next;
+      setDraft(next);
+      dismissGloss();
+      scheduleAutoTranslate(next);
+    },
+    [dismissGloss, scheduleAutoTranslate],
+  );
+
+  const retryFromNotice = useCallback(() => {
+    if (!draftRef.current.trim()) {
+      draftRef.current = latestSourceRef.current;
+      setDraft(latestSourceRef.current);
+      triggerTranslate(latestSourceRef.current);
+      return;
+    }
+    triggerTranslate(draftRef.current);
+  }, [triggerTranslate]);
+
+  const handleCompositionStart = useCallback(() => {
+    composingRef.current = true;
+    dismissGloss();
+    clearDebounce();
+  }, [clearDebounce, dismissGloss]);
+
+  const handleCompositionEnd = useCallback(
+    (value: string) => {
+      composingRef.current = false;
+      scheduleAutoTranslate(value);
+    },
+    [scheduleAutoTranslate],
+  );
+
+  const handleStop = useCallback(() => {
+    clearDebounce();
+    onStop();
+  }, [clearDebounce, onStop]);
 
   /** 打开浮层：鼠标划选后调用，键盘快捷键也走这里。`context` 为 null 时只给朗读，不查词、不发请求 */
   const explain = useCallback(async (term: string, lang: string | null, context: string | null, x: number, y: number) => {
@@ -199,6 +374,7 @@ export function LongTextView({
       // 先缓存再看有没有被顶掉：钱已经花了，下次选同一个词就不用再付
       if (glossCache.current.size >= 50) glossCache.current.clear();
       glossCache.current.set(cacheKey, data);
+      if (my !== glossSeq.current) return;
       if (typeof api.recordGlossStudy === "function") {
         void api
           .recordGlossStudy({
@@ -210,7 +386,6 @@ export function LongTextView({
           })
           .catch(() => {});
       }
-      if (my !== glossSeq.current) return;
       setGloss((current) => (current ? { ...current, data } : current));
     } catch (err) {
       if (my !== glossSeq.current) return;
@@ -229,18 +404,28 @@ export function LongTextView({
     pair?.source_confident === false &&
     ((found?.status === "done" && !found.notes.english) || (request?.check === true && !studyChecks));
   const sourceCode = notEnglish ? null : (pair?.source?.code ?? null);
+  const sourceSpeakLang = dirty ? spokenLang(draft, sourceCode) : sourceCode;
   const targetCode = pair?.target.code ?? null;
-  /** 一个节点在哪一块正文里；别处（标题、按钮、浮层、栏里的报错和说明）为 null */
+  /** 一个节点在哪一块正文里（原文走 textarea 单独读）；别处（标题、按钮、浮层、栏里的报错和说明）为 null */
   const blockOf = useCallback((node: Node | null): Block | null => {
     if (!node) return null;
-    for (const [place, box] of [["source", leftRef.current], ["target", rightRef.current]] as const) {
-      const body = box?.firstElementChild;
-      if (box && body?.contains(node)) return { place, box, body };
-    }
+    const box = rightRef.current;
+    const body = box?.firstElementChild;
+    if (box && body?.contains(node)) return { place: "target", box, body };
     const element = node.nodeType === Node.ELEMENT_NODE ? (node as Element) : node.parentElement;
     const notes = element?.closest("[data-notes]");
     return notes ? { place: "notes", box: notes, body: notes } : null;
   }, []);
+  /** 读取原文 textarea 里选中的文字和朗读语言 */
+  const readSourceSelection = useCallback(() => {
+    const picked = readTextareaSelection(sourceRef.current);
+    if (!picked) return null;
+    const lang = spokenLang(picked.text, sourceCode);
+    return {
+      ...picked,
+      lang: !dirty && notEnglish && lang === "en" ? null : lang,
+    };
+  }, [dirty, notEnglish, sourceCode]);
   /** 选中的文字、用哪种语言念、在哪一块；什么都没选为 null。`point` 是鼠标松开的地方 */
   const readSelection = useCallback((point: { x: number; y: number } | null) => {
     const selection = window.getSelection();
@@ -250,13 +435,12 @@ export function LongTextView({
     const text = selection.toString().trim();
     if (!/[\p{L}\p{N}]/u.test(text)) return null; // 只有标点、表情：没有意思可查，也没有字可念
     const place = block?.place ?? null;
-    const pane = place === "source" ? sourceCode : place === "target" ? targetCode : null;
+    const pane = place === "target" ? targetCode : null;
     // 两栏以外的字（学习笔记、标题）不是正文，不能当成上下文交给模型
-    const context = place === "source" || place === "target" ? selectionContext(selection) : "";
+    const context = place === "target" ? selectionContext(selection) : "";
     const lang = spokenLang(text, pane);
-    // 原文不是英文、又不知道是什么：里面的拉丁字母不能猜成英文
-    return { text, lang: place === "source" && notEnglish && lang === "en" ? null : lang, context, place, selection };
-  }, [blockOf, sourceCode, targetCode, notEnglish]);
+    return { text, lang, context, place, selection };
+  }, [blockOf, targetCode]);
 
   // 选区从正文里开始的才算划选；松手在哪儿都行（选一整句时，多半会拖到文字外面才松手）。
   // 点按钮、拖滚动条、点在已经选中的字上，原来的选区都还在：从按下到松手没变过就不算，不能让浮层自己又弹出来。
@@ -264,16 +448,46 @@ export function LongTextView({
   // 记在 ref 里：拖到一半语言到了，下面这个 effect 会重来，按下的那一次不能跟着丢
   const pressed = useRef<ReturnType<typeof selectionEnds> | null>(null);
   const changed = useRef(false);
+  const pressedSourceRef = useRef<[number | null, number | null] | null>(null);
+  const sourceSelectChangedRef = useRef(false);
   useEffect(() => {
     const onDown = (event: MouseEvent) => {
+      if (event.button !== undefined && event.button !== 0) {
+        pressed.current = null;
+        pressedSourceRef.current = null;
+        return;
+      }
+      if ((event.target as Element | null)?.closest?.("button")) {
+        pressed.current = null;
+        pressedSourceRef.current = null;
+        return;
+      }
+      if (sourceRef.current && event.target === sourceRef.current) {
+        sourceSelectChangedRef.current = false;
+        pressedSourceRef.current = [sourceRef.current.selectionStart, sourceRef.current.selectionEnd];
+        pressed.current = null;
+        return;
+      }
+      pressedSourceRef.current = null;
       changed.current = false;
-      pressed.current = (event.target as Element | null)?.closest?.("button") ? null : selectionEnds();
+      pressed.current = selectionEnds();
     };
     // 又选了一遍同样的字：两头和原来一样，但中间变过
     const onChange = () => {
       changed.current = true;
     };
     const onUp = (event: MouseEvent) => {
+      if (pressedSourceRef.current) {
+        const before = pressedSourceRef.current;
+        pressedSourceRef.current = null;
+        const area = sourceRef.current;
+        const sameRange = area ? area.selectionStart === before[0] && area.selectionEnd === before[1] : true;
+        if (!sourceSelectChangedRef.current && sameRange && (event.detail ?? 1) < 2) return;
+        const picked = readSourceSelection();
+        if (!picked) return;
+        void explain(picked.text, picked.lang, picked.context, event.clientX, event.clientY);
+        return;
+      }
       const before = pressed.current;
       if (!before || (!changed.current && selectionEnds().every((end, at) => end === before[at]))) return;
       // 连点三下选一整段：浏览器把尾巴放在下一块的开头，该到段尾，不是鼠标的位置
@@ -291,7 +505,7 @@ export function LongTextView({
       document.removeEventListener("selectionchange", onChange);
       window.removeEventListener("mouseup", onUp);
     };
-  }, [explain, readSelection]);
+  }, [explain, readSelection, readSourceSelection]);
 
   // Esc 处理器要知道浮层开没开，但不想每次开关都重新挂监听
   const glossOpen = useRef(false);
@@ -302,19 +516,36 @@ export function LongTextView({
   // 键盘可达：选中后 ⌘⇧D 打开浮层（鼠标不是唯一入口）
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
+      if (event.defaultPrevented) return;
       if (event.key === "Escape") {
-        // 浮层开着时这个 Esc 只关浮层：不能再传到 App，让它把整篇译文一起退掉。
         // 输入法组字时的 Esc 是取消候选词，不拦。
-        if (glossOpen.current && !event.isComposing && event.keyCode !== 229) {
+        if (event.isComposing || event.keyCode === 229) return;
+        // 浮层开着时这个 Esc 只关浮层：不失焦编辑器，也不退掉整篇译文。
+        if (glossOpen.current) {
           event.preventDefault();
           event.stopImmediatePropagation();
-          glossSeq.current += 1;
-          setGloss(null);
+          dismissGloss();
+          return;
+        }
+        // 原文编辑器聚焦时，先失焦编辑器，不直接把整篇译文退掉
+        if (sourceRef.current && document.activeElement === sourceRef.current) {
+          event.preventDefault();
+          event.stopImmediatePropagation();
+          sourceRef.current.blur();
+          return;
         }
         return;
       }
       if (!(event.metaKey && event.shiftKey) || event.key.toLowerCase() !== "d") return;
 
+      const sourcePicked = readSourceSelection();
+      if (sourcePicked && (document.activeElement === sourceRef.current || !readSelection(null))) {
+        event.preventDefault();
+        const fallback = sourceRef.current?.getBoundingClientRect?.() ?? { left: 216, top: 192 };
+        const pos = mirrorSelectionRect(mirrorRef.current, sourcePicked.start, sourcePicked.end, fallback);
+        void explain(sourcePicked.text, sourcePicked.lang, sourcePicked.context, pos.left, pos.bottom);
+        return;
+      }
       const picked = readSelection(null);
       if (!picked) return;
       event.preventDefault();
@@ -327,17 +558,14 @@ export function LongTextView({
     // 捕获阶段：保证排在 App 的冒泡监听之前，与挂载先后无关
     window.addEventListener("keydown", onKey, true);
     return () => window.removeEventListener("keydown", onKey, true);
-  }, [explain, readSelection]);
+  }, [dismissGloss, explain, readSelection, readSourceSelection]);
 
   // 点别处收起浮层（浮层内部的 mousedown 已 stopPropagation）
   useEffect(() => {
-    const close = () => {
-      glossSeq.current += 1;
-      setGloss(null);
-    };
+    const close = () => dismissGloss();
     window.addEventListener("mousedown", close);
     return () => window.removeEventListener("mousedown", close);
-  }, []);
+  }, [dismissGloss]);
 
   const syncScroll = (from: "left" | "right") => () => {
     // 译文还在长：按「只出了一部分的译文」算比例，右栏动一下左栏就会窜出老远。写完再同步
@@ -384,7 +612,7 @@ export function LongTextView({
           </p>
           <button
             type="button"
-            onClick={onRetry}
+            onClick={retryFromNotice}
             className="mt-2 rounded-md border border-line-strong px-3 py-1.5 text-[13px] text-paper hover:bg-[rgba(248,246,241,0.06)]"
           >
             {text ? "重新翻译" : "重试"}
@@ -400,7 +628,7 @@ export function LongTextView({
           </p>
           <button
             type="button"
-            onClick={onRetry}
+            onClick={retryFromNotice}
             className="mt-2 rounded-md border border-line-strong px-3 py-1.5 text-[13px] text-paper hover:bg-[rgba(248,246,241,0.06)]"
           >
             重新翻译
@@ -425,7 +653,9 @@ export function LongTextView({
       <div className="flex min-h-0 flex-1 gap-3">
         <Pane
           title={titles.source}
-          hint={marks > 0 ? `${marks} 处标记` : `${source.length} 字符`}
+          hint={dirty ? `待翻译 · ${draft.length} 字符` : marks > 0 ? `${marks} 处标记` : `${draft.length} 字符`}
+          className="transition-colors focus-within:border-line-strong"
+          bodyClassName="flex flex-col p-0 cursor-text"
           action={
             <div className="flex flex-wrap items-center gap-2">
               <button
@@ -436,21 +666,35 @@ export function LongTextView({
               >
                 ← 返回
               </button>
+              {dirty && (
+                <button
+                  type="button"
+                  title="立即翻译（⌘↵）"
+                  onMouseDown={(event) => event.preventDefault()}
+                  onClick={() => triggerTranslate()}
+                  className="whitespace-nowrap rounded-md border border-[rgba(255,107,74,0.5)] bg-[rgba(255,82,48,0.12)] px-2.5 py-1 text-[12.5px] text-acc hover:bg-[rgba(255,82,48,0.2)]"
+                >
+                  翻译
+                  <span className="ml-1 hidden font-mono text-[11px] opacity-80 @min-[420px]:inline">⌘↵</span>
+                </button>
+              )}
               {/* 不等译完就能听。没把握的按英文念（多半是写错的短句）；认不出、或者模型说不是英文的，不给读 */}
-              {sourceCode && (
+              {sourceSpeakLang && (
                 <SpeakButton
-                  text={source}
-                  lang={sourceCode}
+                  text={draft}
+                  lang={sourceSpeakLang}
                   label="朗读原文"
                   caption="朗读"
                   captionClassName="hidden @min-[400px]:inline"
+                  disabled={!hasDraft}
                   speakId={sourceSpeakId}
                 />
               )}
               <CopyButton
                 label="复制原文"
                 copied={copied === "source"}
-                onClick={() => void copy("source", source)}
+                disabled={!hasDraft}
+                onClick={() => void copy("source", draft)}
               />
             </div>
           }
@@ -458,7 +702,69 @@ export function LongTextView({
           onScroll={syncScroll("left")}
           footer={problemId === sourceSpeakId && <SpeakProblem id={sourceSpeakId} />}
         >
-          <Prose text={source} tone="source" issues={issues} />
+          <div className="relative grid w-full flex-[1_0_auto] grid-cols-1">
+            <div
+              ref={mirrorRef}
+              aria-hidden="true"
+              dir="auto"
+              className="pointer-events-none col-start-1 row-start-1 min-w-0 select-none whitespace-pre-wrap [overflow-wrap:break-word] break-normal [unicode-bidi:plaintext] px-4 py-3 font-sans text-[15px] font-normal leading-[1.75] tracking-normal text-transparent"
+            >
+              {markedPieces.map((piece, key) =>
+                typeof piece === "string" ? (
+                  piece
+                ) : (
+                  <span
+                    key={`i${key}`}
+                    data-issue-mark
+                    className="underline decoration-[#ff6b4a] decoration-wavy decoration-2 underline-offset-[3px]"
+                  >
+                    {piece.text}
+                  </span>
+                ),
+              )}
+              {draft.endsWith("\n") || draft.length === 0 ? "\u200b" : ""}
+            </div>
+            <textarea
+              ref={sourceRef}
+              data-source-editor
+              dir="auto"
+              rows={1}
+              spellCheck={false}
+              autoCorrect="off"
+              autoCapitalize="off"
+              aria-label="原文"
+              value={draft}
+              onChange={(event) => handleSourceChange(event.currentTarget.value)}
+              onCompositionStart={handleCompositionStart}
+              onCompositionEnd={(event) => handleCompositionEnd(event.currentTarget.value)}
+              onSelect={() => {
+                sourceSelectChangedRef.current = true;
+              }}
+              onKeyDown={(event) => {
+                if (
+                  isImmediateTranslateShortcut({
+                    key: event.key,
+                    metaKey: event.metaKey,
+                    ctrlKey: event.ctrlKey,
+                    isComposing: event.nativeEvent.isComposing,
+                    keyCode: event.nativeEvent.keyCode,
+                  })
+                ) {
+                  event.preventDefault();
+                  triggerTranslate();
+                }
+              }}
+              className="relative z-10 col-start-1 row-start-1 h-full w-full min-w-0 resize-none overflow-hidden border-0 bg-transparent whitespace-pre-wrap [overflow-wrap:break-word] break-normal px-4 py-3 font-sans text-[15px] font-normal leading-[1.75] tracking-normal text-[#e6e1d8] caret-acc focus:outline-none"
+            />
+            {draft.length === 0 && (
+              <span
+                aria-hidden="true"
+                className="pointer-events-none col-start-1 row-start-1 px-4 py-3 text-[15px] leading-[1.75] text-subtle"
+              >
+                输入或粘贴原文…
+              </span>
+            )}
+          </div>
         </Pane>
 
         <Pane
@@ -485,7 +791,7 @@ export function LongTextView({
               {busy && (
                 <button
                   type="button"
-                  onClick={onStop}
+                  onClick={handleStop}
                   className="whitespace-nowrap rounded-md border border-[rgba(255,107,74,0.5)] px-2.5 py-1 text-[12.5px] text-acc hover:bg-[rgba(255,107,74,0.12)]"
                 >
                   停止
@@ -615,6 +921,8 @@ export function Pane({
   scrollRef,
   onScroll,
   footer,
+  className,
+  bodyClassName,
 }: {
   title: string;
   hint?: string;
@@ -624,9 +932,13 @@ export function Pane({
   onScroll?: () => void;
   /** 钉在滚动区下面的内容：不随正文滚，出现和消失也不挪动正文 */
   footer?: React.ReactNode;
+  className?: string;
+  bodyClassName?: string;
 }) {
   return (
-    <section className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-2xl border border-line bg-panel">
+    <section
+      className={`flex min-h-0 flex-1 flex-col overflow-hidden rounded-2xl border border-line bg-panel${className ? ` ${className}` : ""}`}
+    >
       {/* 窄窗口、放大字号时标题 + 提示 + 按钮一行放不下：整块换到下一行，按钮的字不换（以前「停止」会被挤成竖排） */}
       <header className="@container flex shrink-0 flex-wrap items-center justify-between gap-x-3 gap-y-1.5 border-b border-line px-4 py-2.5">
         <div className="flex items-baseline gap-2 whitespace-nowrap">
@@ -635,7 +947,11 @@ export function Pane({
         </div>
         {action}
       </header>
-      <div ref={scrollRef} onScroll={onScroll} className="min-h-0 flex-1 overflow-y-auto px-4 py-3">
+      <div
+        ref={scrollRef}
+        onScroll={onScroll}
+        className={`min-h-0 flex-1 overflow-y-auto${bodyClassName ? ` ${bodyClassName}` : " px-4 py-3"}`}
+      >
         {children}
       </div>
       {footer && <div className="max-h-[40%] shrink-0 overflow-y-auto border-t border-line px-4 py-3">{footer}</div>}

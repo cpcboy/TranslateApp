@@ -13,6 +13,7 @@ import { cancelInput, draftAfterTranslate, pickerEscHandler, pickTarget, submitI
 import { LongTextView } from "./LongTextView";
 import { SenseCard } from "./SenseCard";
 import { Skeleton } from "./Skeleton";
+import { shouldFocusTopInputOnWindowFocus } from "./sourceEdit";
 import { TargetButton, TargetPanel } from "./TargetPicker";
 
 const EXAMPLES = ["charge", "落实", "run", "交代"];
@@ -29,6 +30,7 @@ export function LookupView({ onOpenSettings }: { onOpenSettings: () => void }) {
     error,
     meta,
     longSource,
+    longSourceRev,
     longText,
     longBusy,
     longTruncated,
@@ -81,7 +83,7 @@ export function LookupView({ onOpenSettings }: { onOpenSettings: () => void }) {
     let unlisten: (() => void) | undefined;
     void getCurrentWindow()
       .onFocusChanged(({ payload }) => {
-        if (payload) inputRef.current?.focus();
+        if (payload && shouldFocusTopInputOnWindowFocus(document.activeElement)) inputRef.current?.focus();
       })
       .then((fn) => {
         unlisten = fn;
@@ -188,6 +190,7 @@ export function LookupView({ onOpenSettings }: { onOpenSettings: () => void }) {
         {longSource ? (
           <LongTextView
             source={longSource}
+            sourceRev={longSourceRev}
             text={longText}
             busy={longBusy}
             truncated={longTruncated}
@@ -197,6 +200,7 @@ export function LookupView({ onOpenSettings }: { onOpenSettings: () => void }) {
             autoTarget={pref === AUTO}
             onStop={() => void cancelLong()}
             onRetry={() => void runLong(longSource)}
+            onTranslate={(next) => void runLong(next, { inPlace: true })}
             onBack={() => reset()}
           />
         ) : error ? (

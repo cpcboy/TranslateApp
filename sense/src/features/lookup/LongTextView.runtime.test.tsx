@@ -64,7 +64,11 @@ vi.mock("./scrollSync", () => ({ createScrollSync: () => Object.assign(() => {},
 const speech = vi.hoisted(() => ({ problem: null as string | null }));
 vi.mock("./SpeakButton", () => ({ SpeakButton: () => null, SpeakProblem: () => null, useSpeakProblemId: () => speech.problem }));
 /** 没有 DOM：窗口只记住谁在听，选区由用例给 */
-const page = vi.hoisted(() => ({ heard: [] as Array<{ type: string; fn: (event: object) => void }>, selection: null as object | null }));
+const page = vi.hoisted(() => ({
+  heard: [] as Array<{ type: string; fn: (event: object) => void }>,
+  selection: null as object | null,
+  activeElement: null as object | null,
+}));
 const fire = (type: string, event: object = {}) => page.heard.filter((item) => item.type === type).forEach((item) => item.fn(event));
 const target = {
   addEventListener: (type: string, fn: (event: object) => void) => void page.heard.push({ type, fn }),
@@ -77,7 +81,13 @@ vi.stubGlobal("window", {
   ...target,
   getSelection: () => page.selection,
 });
-vi.stubGlobal("document", { ...target, caretRangeFromPoint: near });
+vi.stubGlobal("document", {
+  ...target,
+  caretRangeFromPoint: near,
+  get activeElement() {
+    return page.activeElement;
+  },
+});
 vi.stubGlobal("Node", { ELEMENT_NODE: 1, DOCUMENT_POSITION_FOLLOWING: 4 });
 
 import { useLookup } from "../../lib/store";
@@ -104,18 +114,23 @@ let known = true;
 let arrived = true;
 let translation = "译文";
 let source = "";
+let sourceRev = 0;
 let confident = true;
 let busy = false;
 let round = 0;
 let tree: ReactNode;
+const onTranslate = vi.fn();
+const onStop = vi.fn();
+const onRetry = vi.fn();
+const onBack = vi.fn();
 
 const paint = () => {
   do {
     rt.idx = 0;
     rt.dirty = false;
     const languages: LanguagePair | null = arrived ? { source: known ? en : null, source_confident: confident, target: zh } : null;
-    const props = { source, languages, text: translation, busy, truncated: false, incomplete: null, error: null, autoTarget: true };
-    tree = LongTextView({ ...props, onStop() {}, onRetry() {}, onBack() {} });
+    const props = { source, sourceRev, languages, text: translation, busy, truncated: false, incomplete: null, error: null, autoTarget: true };
+    tree = LongTextView({ ...props, onStop, onRetry, onTranslate, onBack });
     for (const run of rt.effects.splice(0)) run();
   } while (rt.dirty);
 };
@@ -128,6 +143,16 @@ const open = async () => {
   useLookup.setState({ longSource: source, longText: "译文" });
   paint();
   await refresh();
+};
+const sourceEditor = () => walk(tree).find((element) => element.type === "textarea" && element.props["data-source-editor"] !== undefined);
+const issueMarks = () =>
+  walk(tree)
+    .filter((element) => element.props["data-issue-mark"] !== undefined)
+    .map((element) => element.props.children);
+const typeSource = (next: string) => {
+  const area = sourceEditor();
+  (area?.props.onChange as (event: { currentTarget: { value: string } }) => void)({ currentTarget: { value: next } });
+  if (rt.dirty) paint();
 };
 const panel = () => walk(tree).find((element) => element.type === StudyPanel);
 const press = async (label: string) => {
@@ -145,22 +170,28 @@ const notes = (over: Partial<StudyNotes> = {}): StudyNotes => ({
 beforeEach(() => {
   round += 1;
   source = `He go home ${round}.`;
+  sourceRev = 0;
   confident = true;
   busy = false;
   known = true;
   arrived = true;
   translation = "译文";
   speech.problem = null;
-  Object.assign(page, { heard: [], selection: null });
+  Object.assign(page, { heard: [], selection: null, activeElement: null });
   Object.assign(rt, { cells: [], effects: [], dirty: false });
   lib.fetchStudyNotes.mockReset();
+  onTranslate.mockReset();
+  onStop.mockReset();
+  onRetry.mockReset();
+  onBack.mockReset();
 });
 
-it("笔记回来了：面板自己重画，原文画上波浪线，译文不画", async () => {
+it("笔记回来了：面板自己重画，原文镜像层画上波浪线，译文不画", async () => {
   lib.fetchStudyNotes.mockResolvedValue(notes());
   await open();
   expect(panel()?.props.study).toEqual({ status: "done", notes: notes() });
-  expect(walk(tree).filter((element) => element.type === Prose).map((element) => element.props.issues)).toEqual([issues, undefined]);
+  expect(issueMarks()).toEqual(["He go"]);
+  expect(walk(tree).filter((element) => element.type === Prose).map((element) => element.props.issues)).toEqual([undefined]);
 });
 
 it("收起、展开、重试三个按钮都接上了；重试没成，笔记还在", async () => {
@@ -240,15 +271,52 @@ describe("朗读", () => {
     textContent: text,
     parentElement: { nodeType: 1, closest: (what: string) => (what === "[data-notes]" && place === "notes" ? { contains: () => true } : null) },
   });
-  /** 在 `press`（缺省是正文）按下，选中 `text`，松手。`stray` 改选区的样子 */
-  const drag = async (place: Place, text: string, { button = false, detail = 1, ...stray }: Record<string, unknown> = {}) => {
+  /** 挂载两栏容器与原文 textarea 引用；`source` 走 textarea 选区，其余走 window.getSelection() */
+  const attachRefs = (value = sourceEditor()?.props.value as string ?? source) => {
     for (const [index, ref] of walk(tree).flatMap((element) => (element.props.scrollRef as { current: unknown } | undefined) ?? []).entries()) {
       const side = ["source", "target"][index];
       const contains = (node: { place?: string }) => node.place === side;
       const getBoundingClientRect = () => ({ left: 100, right: 400, top: 200, bottom: 600 });
-      ref.current = { getBoundingClientRect, firstElementChild: { contains, getBoundingClientRect, body: side, childNodes: [1, 2, 3] } };
+      ref.current = { scrollTop: 0, getBoundingClientRect, firstElementChild: { contains, getBoundingClientRect, body: side, childNodes: [1, 2, 3] } };
     }
-    fire("mousedown", { target: { closest: (what: string) => (what === "button" && button ? {} : null) } });
+    const areaEl = sourceEditor();
+    const areaRef = areaEl?.props.ref as { current: Record<string, unknown> | null } | undefined;
+    const area = (areaRef?.current ?? {
+      value,
+      selectionStart: 0,
+      selectionEnd: 0,
+      blur: vi.fn(),
+      getBoundingClientRect: () => ({ left: 100, top: 200 }),
+    }) as Record<string, unknown>;
+    area.value = value;
+    if (areaRef) areaRef.current = area;
+    return area;
+  };
+  /** 在 `place` 按下，选中 `text`，松手。`stray` 改选区的样子 */
+  const drag = async (place: Place, text: string, { button = false, detail = 1, ...stray }: Record<string, unknown> = {}) => {
+    const area = attachRefs();
+    if (place === "source") {
+      const areaValue = String(area.value ?? "");
+      const foundAt = areaValue.indexOf(text);
+      const nextValue = foundAt >= 0 ? areaValue : text;
+      const start = foundAt >= 0 ? foundAt : 0;
+      const end = start + text.length;
+      area.value = nextValue;
+      if (!button) page.activeElement = area;
+      fire("mousedown", { target: button ? { closest: () => ({}) } : area, button: 0 });
+      if (!stray.kept) {
+        area.selectionStart = start;
+        area.selectionEnd = end;
+        (sourceEditor()?.props.onSelect as (() => void) | undefined)?.();
+      }
+      if (rt.dirty) paint();
+      fire("mouseup", { clientX: 10, clientY: 20, detail });
+      if (rt.dirty) paint();
+      await refresh();
+      return;
+    }
+    page.activeElement = null;
+    fire("mousedown", { target: { closest: (what: string) => (what === "button" && button ? {} : null) }, button: 0 });
     if (!stray.kept) {
       const node = at(place, text);
       const range = { startContainer: node, startOffset: 0, toString: () => text, getBoundingClientRect: () => ({ left: 1, bottom: 2 }) };
@@ -325,24 +393,24 @@ describe("朗读", () => {
   it("拖到一半语言才到：松手照样弹出来", async () => {
     arrived = false;
     await open();
-    await drag("source", "home"); // 先让两栏的容器就位
-    fire("mousedown", { target: {} });
-    const node = at("source", "go");
-    const range = { startContainer: node, startOffset: 0, toString: () => "go", getBoundingClientRect: () => ({ left: 1, bottom: 2 }) };
-    page.selection = { anchorNode: node, focusNode: node, anchorOffset: 0, focusOffset: 2, rangeCount: 1, getRangeAt: () => range, toString: () => "go" };
+    await drag("target", "译文"); // 先让两栏的容器就位
+    fire("mousedown", { target: {}, button: 0 });
+    const node = at("target", "译文");
+    const range = { startContainer: node, startOffset: 0, toString: () => "译文", getBoundingClientRect: () => ({ left: 1, bottom: 2 }) };
+    page.selection = { anchorNode: node, focusNode: node, anchorOffset: 0, focusOffset: 2, rangeCount: 1, getRangeAt: () => range, toString: () => "译文" };
     fire("selectionchange");
     arrived = true;
     paint();
     fire("mouseup", { clientX: 1, clientY: 1, detail: 1 });
     paint();
-    expect(popup()).toMatchObject({ text: "go", lang: "en" });
+    expect(popup()).toMatchObject({ text: "译文", lang: "zh" });
   });
 
   it("选中一个词：照旧查意思，浮层里多一颗朗读；查到以后还是同一颗，读的是选中的那几个字", async () => {
     await open();
     explainWord.mockReturnValue(new Promise(() => {}));
     await drag("source", "go");
-    expect(explainWord).toHaveBeenCalledExactlyOnceWith("go", "go");
+    expect(explainWord).toHaveBeenCalledExactlyOnceWith("go", source);
     const before = popup();
     expect(before).toMatchObject({ text: "go", lang: "en" });
     explainWord.mockResolvedValue({ term: "go home", pos: "phr.", gloss: "回家", note: "" });
@@ -375,23 +443,23 @@ describe("朗读", () => {
 
   it("拖到一栏外面松手：收回到这一栏里离松手处最近的字；那里没有字、或者连点三下选整段，就到这一栏的头或尾", async () => {
     await open();
-    for (const [place, following, end, found, detail] of [
-      ["source", 4, 3, true, 1],
-      ["source", 4, 3, false, 1],
-      ["source", 4, 3, true, 3],
-      ["target", 2, 0, false, 1],
+    for (const [following, end, found, detail] of [
+      [4, 3, true, 1],
+      [4, 3, false, 1],
+      [4, 3, true, 3],
+      [2, 0, false, 1],
     ] as const) {
-      const spot = { place: found ? place : "elsewhere" };
+      const spot = { place: found ? "target" : "elsewhere" };
       near.mockReset().mockReturnValue({ startContainer: spot, startOffset: 9 });
       let whole = "He go home 译文 朗读 复制译文 他回家";
-      const setBaseAndExtent = vi.fn(() => void (whole = "He go home"));
-      const anchorNode = { ...at(place, "x"), compareDocumentPosition: () => following };
-      await drag(place, "x", { focusNode: { place: "elsewhere" }, setBaseAndExtent, toString: () => whole, anchorNode, detail });
+      const setBaseAndExtent = vi.fn(() => void (whole = "译文"));
+      const anchorNode = { ...at("target", "x"), compareDocumentPosition: () => following };
+      await drag("target", "x", { focusNode: { place: "elsewhere" }, setBaseAndExtent, toString: () => whole, anchorNode, detail });
       const byMouse = detail === 1;
       expect(near.mock.calls).toEqual(byMouse ? [[101, 201]] : []); // 松手在 (10, 20)：挪进这一栏
-      const to = found && byMouse ? [spot, 9] : [expect.objectContaining({ body: place }), end];
-      expect(setBaseAndExtent).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ place }), 5, ...to);
-      expect(popup()).toMatchObject({ text: "He go home" });
+      const to = found && byMouse ? [spot, 9] : [expect.objectContaining({ body: "target" }), end];
+      expect(setBaseAndExtent).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ place: "target" }), 5, ...to);
+      expect(popup()).toMatchObject({ text: "译文" });
     }
   });
 
@@ -409,12 +477,13 @@ describe("朗读", () => {
     await drag("source", "go");
     await drag("source", "go", { kept: true });
     expect(popup()).toBeUndefined(); // 按下时收起了，松手不会又弹出来
-    fire("mousedown", { target: {} });
-    fire("selectionchange");
+    const area = attachRefs();
+    fire("mousedown", { target: area, button: 0 });
+    (sourceEditor()?.props.onSelect as (() => void) | undefined)?.();
     fire("mouseup", { clientX: 1, clientY: 1, detail: 1 });
     paint();
     expect(popup()).toMatchObject({ text: "go" });
-    fire("mousedown", { target: { closest: () => ({}) } }); // 点别处的按钮：收起
+    fire("mousedown", { target: { closest: () => ({}) }, button: 0 }); // 点别处的按钮：收起
     fire("mouseup", { clientX: 1, clientY: 1, detail: 1 });
     paint();
     expect(popup()).toBeUndefined();
@@ -458,7 +527,9 @@ describe("朗读", () => {
     await drag("source", "বাংলা");
     const written = () => walk(tree).flatMap((element) => element.props.children as ReactNode);
     expect(written().includes("查询中…")).toBe(true);
-    page.selection = { ...page.selection, toString: () => "ব".repeat(61) };
+    const area = attachRefs("ব".repeat(61));
+    area.selectionStart = 0;
+    area.selectionEnd = 61;
     fire("keydown", { key: "D", metaKey: true, shiftKey: true, preventDefault() {} });
     answer({ term: "বাংলা", pos: "n.", gloss: "孟加拉语", note: "" });
     await refresh();
@@ -504,5 +575,336 @@ describe("朗读", () => {
     expect(shown()).toEqual({ left: false, right: false, popup: true });
     speech.problem = "笔记里的一个词";
     expect(shown()).toEqual({ left: false, right: true, popup: false });
+  });
+});
+
+describe("原文实时编辑", () => {
+  const explainWord = vi.spyOn(api, "explainWord");
+  const actionButtons = (paneIndex: 0 | 1) => {
+    const pane = walk(tree).filter((element) => element.type === Pane)[paneIndex];
+    return walk(pane?.props.action as ReactNode, true).filter((element) => element.type === "button");
+  };
+  const buttonNamed = (paneIndex: 0 | 1, label: string) =>
+    actionButtons(paneIndex).find((element) => {
+      const text = [element.props.children].flat(Infinity).map((child) => (typeof child === "string" ? child : "")).join("");
+      return text.includes(label) || element.props["aria-label"] === label || element.props.title === label;
+    });
+
+  beforeEach(() => {
+    explainWord.mockReset().mockResolvedValue({ term: "go", pos: "v.", gloss: "去", note: "" });
+    lib.fetchStudyNotes.mockResolvedValue(notes());
+  });
+
+  it("连续编辑 800ms 防抖合并成 1 次 onTranslate", async () => {
+    await open();
+    vi.useFakeTimers();
+    try {
+      typeSource("He goes");
+      vi.advanceTimersByTime(500);
+      typeSource("He goes home.");
+      vi.advanceTimersByTime(799);
+      expect(onTranslate).not.toHaveBeenCalled();
+      vi.advanceTimersByTime(1);
+      expect(onTranslate).toHaveBeenCalledExactlyOnceWith("He goes home.");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("输入法组字期间不触发自动翻译，组字结束后 800ms 才触发", async () => {
+    await open();
+    vi.useFakeTimers();
+    try {
+      const area = sourceEditor();
+      (area?.props.onCompositionStart as () => void)();
+      typeSource("你好");
+      vi.advanceTimersByTime(1500);
+      expect(onTranslate).not.toHaveBeenCalled();
+      (sourceEditor()?.props.onCompositionEnd as (event: { currentTarget: { value: string } }) => void)({
+        currentTarget: { value: "你好世界" },
+      });
+      typeSource("你好世界");
+      vi.advanceTimersByTime(799);
+      expect(onTranslate).not.toHaveBeenCalled();
+      vi.advanceTimersByTime(1);
+      expect(onTranslate).toHaveBeenCalledExactlyOnceWith("你好世界");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("⌘Enter 与「翻译」按钮立即触发并取消挂起的防抖（不会重复发）", async () => {
+    await open();
+    vi.useFakeTimers();
+    try {
+      typeSource("He goes home now.");
+      const preventDefault = vi.fn();
+      (sourceEditor()?.props.onKeyDown as (event: object) => void)({
+        key: "Enter",
+        metaKey: true,
+        ctrlKey: false,
+        nativeEvent: { isComposing: false, keyCode: 13 },
+        preventDefault,
+      });
+      expect(preventDefault).toHaveBeenCalledTimes(1);
+      expect(onTranslate).toHaveBeenCalledExactlyOnceWith("He goes home now.");
+      vi.advanceTimersByTime(1000);
+      expect(onTranslate).toHaveBeenCalledTimes(1);
+
+      typeSource("She goes home now.");
+      const btn = buttonNamed(0, "翻译");
+      expect(btn).toBeDefined();
+      (btn?.props.onClick as () => void)();
+      expect(onTranslate).toHaveBeenLastCalledWith("She goes home now.");
+      expect(onTranslate).toHaveBeenCalledTimes(2);
+      vi.advanceTimersByTime(1000);
+      expect(onTranslate).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("打字或开始组字立刻收起划词浮层，并丢弃迟到的释义", async () => {
+    await open();
+    let answer: (value: object) => void = () => {};
+    explainWord.mockReturnValue(new Promise((resolve) => (answer = resolve as typeof answer)));
+    const areaRef = sourceEditor()?.props.ref as { current: Record<string, unknown> | null };
+    const area = { value: source, selectionStart: 3, selectionEnd: 5, blur: vi.fn(), getBoundingClientRect: () => ({ left: 10, top: 20 }) };
+    areaRef.current = area;
+    fire("mousedown", { target: area, button: 0 });
+    (sourceEditor()?.props.onSelect as () => void)();
+    fire("mouseup", { clientX: 10, clientY: 20, detail: 1 });
+    paint();
+    expect(walk(tree).some((element) => element.props.children === "查询中…")).toBe(true);
+
+    typeSource("She goes home.");
+    answer({ term: "go", pos: "v.", gloss: "去", note: "" });
+    await refresh();
+    expect(walk(tree).some((element) => element.props.children === "查询中…")).toBe(false);
+    expect(walk(tree).some((element) => element.props.children === "去")).toBe(false);
+
+    // 选一个没缓存过的新词测 onCompositionStart 立即收起浮层
+    area.selectionStart = 6;
+    area.selectionEnd = 10; // "home"
+    explainWord.mockReturnValue(new Promise(() => {}));
+    fire("mousedown", { target: area, button: 0 });
+    (sourceEditor()?.props.onSelect as () => void)();
+    fire("mouseup", { clientX: 10, clientY: 20, detail: 1 });
+    paint();
+    expect(walk(tree).some((element) => element.props.children === "查询中…")).toBe(true);
+    (sourceEditor()?.props.onCompositionStart as () => void)();
+    if (rt.dirty) paint();
+    expect(walk(tree).some((element) => element.props.children === "查询中…")).toBe(false);
+  });
+
+  it("清空草稿时不触发翻译、禁用复制与朗读、隐藏「翻译」按钮；非空草稿的复制与朗读用实时内容", async () => {
+    await open();
+    typeSource("   ");
+    expect(buttonNamed(0, "翻译")).toBeUndefined();
+    expect(buttonNamed(0, "复制原文")?.props.disabled).toBe(true);
+    const speak = walk(walk(tree).filter((element) => element.type === Pane)[0]?.props.action as ReactNode).find(
+      (element) => element.type === SpeakButton,
+    );
+    expect(speak?.props.disabled).toBe(true);
+
+    typeSource("Updated text here.");
+    const speakNow = walk(walk(tree).filter((element) => element.type === Pane)[0]?.props.action as ReactNode).find(
+      (element) => element.type === SpeakButton,
+    );
+    expect(speakNow?.props.text).toBe("Updated text here.");
+    expect(speakNow?.props.disabled).toBe(false);
+    expect(buttonNamed(0, "复制原文")?.props.disabled).toBe(false);
+  });
+
+  it("Esc 分层：浮层开着先关浮层不失焦；否则编辑器聚焦时先 blur 并拦住冒泡", async () => {
+    await open();
+    const areaRef = sourceEditor()?.props.ref as { current: Record<string, unknown> | null };
+    const blur = vi.fn();
+    const area = { value: source, selectionStart: 3, selectionEnd: 5, blur, getBoundingClientRect: () => ({ left: 10, top: 20 }) };
+    areaRef.current = area;
+    page.activeElement = area;
+
+    // 先打开浮层
+    fire("mousedown", { target: area, button: 0 });
+    (sourceEditor()?.props.onSelect as () => void)();
+    fire("mouseup", { clientX: 10, clientY: 20, detail: 1 });
+    paint();
+    const stop1 = vi.fn();
+    fire("keydown", { key: "Escape", isComposing: false, keyCode: 27, preventDefault: vi.fn(), stopImmediatePropagation: stop1 });
+    paint();
+    expect(stop1).toHaveBeenCalledTimes(1);
+    expect(blur).not.toHaveBeenCalled();
+
+    // 浮层关了再按 Esc：失焦编辑器并拦住冒泡
+    const stop2 = vi.fn();
+    fire("keydown", { key: "Escape", isComposing: false, keyCode: 27, preventDefault: vi.fn(), stopImmediatePropagation: stop2 });
+    expect(stop2).toHaveBeenCalledTimes(1);
+    expect(blur).toHaveBeenCalledTimes(1);
+  });
+
+  it("外部 sourceRev 递增时覆盖草稿并重置左栏滚动；原地编辑回显保留滚动且不冲掉后续输入", async () => {
+    await open();
+    const [leftRef] = walk(tree).flatMap((element) => (element.props.scrollRef as { current: unknown } | undefined) ?? []);
+    leftRef.current = { scrollTop: 240 };
+
+    // 原地编辑并提交
+    typeSource("Edited once");
+    (buttonNamed(0, "翻译")?.props.onClick as () => void)();
+    // 在回显回来之前用户又敲了新字
+    typeSource("Edited twice");
+    // 回显 "Edited once" 到达
+    source = "Edited once";
+    busy = true;
+    translation = "";
+    paint();
+    expect(sourceEditor()?.props.value).toBe("Edited twice");
+    expect((leftRef.current as { scrollTop: number }).scrollTop).toBe(240);
+
+    // 外部换篇：sourceRev 递增
+    sourceRev = 1;
+    source = "Brand new article.";
+    busy = true;
+    translation = "";
+    paint();
+    expect(sourceEditor()?.props.value).toBe("Brand new article.");
+    expect((leftRef.current as { scrollTop: number }).scrollTop).toBe(0);
+  });
+
+  it("点「停止」或卸载组件时会清掉挂起的防抖定时器", async () => {
+    await open();
+    vi.useFakeTimers();
+    try {
+      busy = true;
+      paint();
+      typeSource("Pending draft while busy");
+      (buttonNamed(1, "停止")?.props.onClick as () => void)();
+      expect(onStop).toHaveBeenCalledTimes(1);
+      vi.advanceTimersByTime(1000);
+      expect(onTranslate).not.toHaveBeenCalled();
+
+      typeSource("Pending draft before unmount");
+      // 模拟卸载：执行所有 cleanup
+      for (const cell of rt.cells) {
+        if (typeof cell.off === "function") (cell.off as () => void)();
+      }
+      vi.advanceTimersByTime(1000);
+      expect(onTranslate).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("P1-3：原地提交回显到达时，仅多出尾随空格不重复翻译；撤回成旧原文（A→B→A）则补挂防抖自动对齐", async () => {
+    await open();
+    vi.useFakeTimers();
+    try {
+      // A → B → 提交 B → 输入 "B " → 回显 B 到达：不得再发一次 B
+      const initial = source;
+      typeSource("Hello back.");
+      (buttonNamed(0, "翻译")?.props.onClick as () => void)();
+      expect(onTranslate).toHaveBeenCalledTimes(1);
+      expect(onTranslate).toHaveBeenLastCalledWith("Hello back.");
+      typeSource("Hello back. ");
+      source = "Hello back.";
+      busy = true;
+      translation = "";
+      paint();
+      vi.advanceTimersByTime(1000);
+      expect(onTranslate).toHaveBeenCalledTimes(1);
+
+      // A → B → 提交 B → 撤回成 A → 回显 B 到达：应自动补挂防抖并重新翻译 A
+      typeSource("Alpha again.");
+      (buttonNamed(0, "翻译")?.props.onClick as () => void)();
+      expect(onTranslate).toHaveBeenCalledTimes(2);
+      expect(onTranslate).toHaveBeenLastCalledWith("Alpha again.");
+      typeSource(source); // 撤回成上一版 source ("Hello back.")
+      source = "Alpha again.";
+      busy = true;
+      translation = "";
+      paint();
+      vi.advanceTimersByTime(799);
+      expect(onTranslate).toHaveBeenCalledTimes(2);
+      vi.advanceTimersByTime(1);
+      expect(onTranslate).toHaveBeenCalledTimes(3);
+      expect(onTranslate).toHaveBeenLastCalledWith("Hello back.");
+      expect(initial.length).toBeGreaterThan(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("P1-4：出错后清空原文再点「重试」，会先把原文恢复进编辑器再重翻", async () => {
+    useLookup.setState({ longSource: source, longText: "" });
+    const renderError = () => {
+      rt.idx = 0;
+      rt.dirty = false;
+      tree = LongTextView({
+        source,
+        sourceRev,
+        languages: { source: en, source_confident: true, target: zh },
+        text: "",
+        busy: false,
+        truncated: false,
+        incomplete: null,
+        error: "网络超时",
+        autoTarget: true,
+        onStop,
+        onRetry,
+        onTranslate,
+        onBack,
+      });
+      for (const run of rt.effects.splice(0)) run();
+    };
+    renderError();
+    typeSource("");
+    renderError();
+    const retryBtn = walk(tree, true).find(
+      (element) => element.type === "button" && [element.props.children].flat().includes("重试"),
+    );
+    expect(retryBtn).toBeDefined();
+    (retryBtn?.props.onClick as () => void)();
+    renderError();
+    expect(onTranslate).toHaveBeenCalledExactlyOnceWith(source);
+    expect(sourceEditor()?.props.value).toBe(source);
+  });
+
+  it("P1-6：划词查义还没回来就打字取消，迟到的结果不再记入 30 天排行榜", async () => {
+    const recordSpy = vi.spyOn(api, "recordGlossStudy").mockResolvedValue(true);
+    try {
+      await open();
+      let answer: (value: object) => void = () => {};
+      explainWord.mockReturnValue(new Promise((resolve) => (answer = resolve as typeof answer)));
+      const areaRef = sourceEditor()?.props.ref as { current: Record<string, unknown> | null };
+      const area = { value: source, selectionStart: 3, selectionEnd: 5, blur: vi.fn(), getBoundingClientRect: () => ({ left: 10, top: 20 }) };
+      areaRef.current = area;
+      fire("mousedown", { target: area, button: 0 });
+      (sourceEditor()?.props.onSelect as () => void)();
+      fire("mouseup", { clientX: 10, clientY: 20, detail: 1 });
+      paint();
+
+      typeSource("She goes home.");
+      answer({ term: "go", pos: "v.", gloss: "去", note: "" });
+      await refresh();
+      expect(recordSpy).not.toHaveBeenCalled();
+
+      // fresh 开始新翻译收起浮层时，同样必须递增 glossSeq 拦掉迟到的 recordGlossStudy
+      let answer2: (value: object) => void = () => {};
+      explainWord.mockReturnValue(new Promise((resolve) => (answer2 = resolve as typeof answer2)));
+      area.value = "She goes home.";
+      area.selectionStart = 4;
+      area.selectionEnd = 8; // "goes"
+      fire("mousedown", { target: area, button: 0 });
+      (sourceEditor()?.props.onSelect as () => void)();
+      fire("mouseup", { clientX: 10, clientY: 20, detail: 1 });
+      paint();
+      busy = true;
+      translation = "";
+      paint();
+      answer2({ term: "goes", pos: "v.", gloss: "去", note: "" });
+      await refresh();
+      expect(recordSpy).not.toHaveBeenCalled();
+    } finally {
+      recordSpy.mockRestore();
+    }
   });
 });

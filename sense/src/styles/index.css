@@ -51,7 +51,8 @@
   }
 
   /* 输入框里的光标也加粗一点，深底上更醒目 */
-  input {
+  input,
+  textarea {
     caret-color: var(--color-acc);
   }
 

@@ -188,6 +188,7 @@ export function HistoryTextReview({
       const data = await api.explainWord(term, context);
       if (glossCache.current.size >= 50) glossCache.current.clear();
       glossCache.current.set(cacheKey, data);
+      if (my !== glossSeq.current) return;
       if (typeof api.recordGlossStudy === "function") {
         void api
           .recordGlossStudy({
@@ -199,7 +200,6 @@ export function HistoryTextReview({
           })
           .catch(() => {});
       }
-      if (my !== glossSeq.current) return;
       setGloss((current) => (current ? { ...current, data } : current));
     } catch (err) {
       if (my !== glossSeq.current) return;

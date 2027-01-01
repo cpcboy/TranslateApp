@@ -128,3 +128,41 @@ describe("没写完的提示：不滚动也看得见，也不挪动正文", () =
     expect(answer(render({ busy: true })).footer).toBe("");
   });
 });
+
+describe("左栏「原文」可编辑与波浪线镜像层", () => {
+  const render = (props: Partial<Parameters<typeof LongTextView>[0]>) =>
+    renderToStaticMarkup(
+      <LongTextView
+        source="I sent it retune."
+        text="我退回去了。"
+        busy={false}
+        truncated={false}
+        incomplete={null}
+        error={null}
+        languages={null}
+        autoTarget
+        onStop={() => {}}
+        onRetry={() => {}}
+        onBack={() => {}}
+        {...props}
+      />,
+    );
+
+  it("渲染可编辑 textarea，并保留无障碍标签与初始文本", () => {
+    const html = render({});
+    expect(html).toMatch(/<textarea[^>]*data-source-editor[^>]*aria-label="原文"[^>]*>I sent it retune\.<\/textarea>/);
+    expect(html).not.toContain("输入或粘贴原文…");
+  });
+
+  it("原文为空时显示自绘中文占位符", () => {
+    const html = render({ source: "" });
+    expect(html).toContain("输入或粘贴原文…");
+  });
+
+  it("镜像层与编辑器具备 grid-cols-1 / min-w-0 防横向溢出，且镜像层启用 unicode-bidi: plaintext 对齐多段混排", () => {
+    const html = render({});
+    expect(html).toContain("grid-cols-1");
+    expect(html).toContain("[unicode-bidi:plaintext]");
+    expect(html).toMatch(/<textarea[^>]*min-w-0[^>]*whitespace-pre-wrap[^>]*\[overflow-wrap:break-word\]/);
+  });
+});

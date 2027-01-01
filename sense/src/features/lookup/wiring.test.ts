@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 // 用 Vite 的 ?raw 读源码：不引入 DOM 测试库，也不装依赖
 import appSource from "../../App.tsx?raw";
 import longTextViewSource from "./LongTextView.tsx?raw";
+import historyTextReviewSource from "../history/HistoryTextReview.tsx?raw";
 import settingsViewSource from "../settings/SettingsView.tsx?raw";
 import lookupViewSource from "./LookupView.tsx?raw";
 import senseCardSource from "./SenseCard.tsx?raw";
@@ -52,8 +53,14 @@ describe("LookupView 的接线", () => {
     expect(lookupView).toContain("onChoose={(code) => void pickTarget(code, choose, { closePicker, focusInput })}");
   });
 
-  it("阅读视图拿到两端语言", () => {
+  it("阅读视图拿到两端语言、sourceRev 与原地重翻回调", () => {
     expect(lookupView).toContain("languages={longLang}");
+    expect(lookupView).toContain("sourceRev={longSourceRev}");
+    expect(lookupView).toContain("onTranslate={(next) => void runLong(next, { inPlace: true })}");
+  });
+
+  it("窗口重新获焦时，焦点在原文编辑器里不抢回顶部输入框", () => {
+    expect(lookupView).toContain("if (payload && shouldFocusTopInputOnWindowFocus(document.activeElement)) inputRef.current?.focus();");
   });
 
   it("提交动作表：run 接 run、runLong 接 runLong（对调了，句子进查词卡、单词进阅读视图），提交时清输入框、收选择器", () => {
@@ -93,6 +100,23 @@ describe("LongTextView 的接线", () => {
     expect(longTextView).toContain("if (!fresh) return;");
     expect(longTextView).toContain("scrollSync.reset(); }, [fresh, source, scrollSync]);");
     expect(longTextView).toMatch(/const syncScroll = [^{]*\{[^}]*if \(busy\) return;/);
+  });
+
+  it("原文区始终可编辑：带 data-source-editor，接了 ⌘Enter / Ctrl+Enter 快捷重翻与防抖", () => {
+    expect(longTextView).toContain("data-source-editor");
+    expect(longTextView).toContain("isImmediateTranslateShortcut({");
+    expect(longTextView).toContain("AUTO_TRANSLATE_DELAY_MS");
+  });
+
+  it("已收起或已过期的划词结果不计入学习排行（LongTextView 与 HistoryTextReview 同守）", () => {
+    const historyTextReview = flat(historyTextReviewSource);
+    for (const src of [longTextView, historyTextReview]) {
+      const guardAt = src.indexOf("if (my !== glossSeq.current) return;");
+      const recordAt = src.indexOf(".recordGlossStudy(");
+      expect(guardAt).toBeGreaterThan(-1);
+      expect(recordAt).toBeGreaterThan(guardAt);
+    }
+    expect(longTextView).toContain("glossSeq.current += 1; setGloss(null); scrollSync.reset();");
   });
 
   it("写完时认下右栏的位置：光标撤掉引起的回夹不带动左栏", () => {
