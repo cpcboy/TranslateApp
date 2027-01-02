@@ -279,3 +279,34 @@ export function glossPosition(
     top: Math.max(0, Math.min(point.y + 14, maxTop)) / scale,
   };
 }
+
+/** 划词释义缓存条目：记录请求序号，避免并发乱序返回的旧回复覆盖新答案 */
+export type GlossCacheEntry<T> = {
+  data: T;
+  recorded: boolean;
+  seq: number;
+};
+
+/**
+ * 写入划词释义缓存：
+ * - 若已有更新请求（`existing.seq > seq`）的结果，直接保留较新的条目；
+ * - 若已有条目已计入学习排行，且当前迟到回复已不再展示给用户（`!isCurrent`），不覆盖已记录的答案；
+ * - 否则保留既有 `recorded` 标记并更新为本次答案（仅在新增键且达上限时清空缓存）。
+ */
+export function upsertGlossCache<T>(
+  cache: Map<string, GlossCacheEntry<T>>,
+  key: string,
+  data: T,
+  seq: number,
+  isCurrent: boolean,
+  maxSize = 50,
+): GlossCacheEntry<T> {
+  const existing = cache.get(key);
+  if (existing && (existing.seq > seq || (existing.recorded && !isCurrent))) {
+    return existing;
+  }
+  if (!existing && cache.size >= maxSize) cache.clear();
+  const entry: GlossCacheEntry<T> = { data, recorded: existing?.recorded ?? false, seq };
+  cache.set(key, entry);
+  return entry;
+}

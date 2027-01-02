@@ -12,6 +12,8 @@ import {
   sliceAround,
   spokenLang,
   STUDY_OPEN_CHARS,
+  upsertGlossCache,
+  type GlossCacheEntry,
 } from "../lookup/reading";
 import { createScrollSync } from "../lookup/scrollSync";
 import { SpeakButton, SpeakProblem, useSpeakProblemId } from "../lookup/SpeakButton";
@@ -129,7 +131,7 @@ export function HistoryTextReview({
   const copyTimer = useRef<number | null>(null);
 
   const glossSeq = useRef(0);
-  const glossCache = useRef(new Map<string, { data: WordGloss; recorded: boolean }>());
+  const glossCache = useRef(new Map<string, GlossCacheEntry<WordGloss>>());
   const glossOpen = useRef(false);
   useEffect(
     () => () => {
@@ -176,7 +178,7 @@ export function HistoryTextReview({
     if (leftRef.current && rightRef.current) scrollSync.hold(leftRef.current, rightRef.current);
   }, [studyState, studyOpen, scrollSync]);
 
-  const recordGlossOnce = useCallback((entry: { data: WordGloss; recorded: boolean }, term: string, context: string) => {
+  const recordGlossOnce = useCallback((entry: GlossCacheEntry<WordGloss>, term: string, context: string) => {
     if (entry.recorded) return;
     entry.recorded = true;
     if (typeof api.recordGlossStudy === "function") {
@@ -209,13 +211,10 @@ export function HistoryTextReview({
     setGloss({ ...opened, lookup: true });
     try {
       const data = await api.explainWord(term, context);
-      const existing = glossCache.current.get(cacheKey);
-      if (!existing && glossCache.current.size >= 50) glossCache.current.clear();
-      const entry = { data, recorded: existing?.recorded ?? false };
-      glossCache.current.set(cacheKey, entry);
+      const entry = upsertGlossCache(glossCache.current, cacheKey, data, my, my === glossSeq.current);
       if (my !== glossSeq.current) return;
       recordGlossOnce(entry, term, context);
-      setGloss((current) => (current ? { ...current, data } : current));
+      setGloss((current) => (current ? { ...current, data: entry.data } : current));
     } catch (err) {
       if (my !== glossSeq.current) return;
       setGloss((current) =>

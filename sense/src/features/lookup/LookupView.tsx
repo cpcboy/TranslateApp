@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { AUTO, useTarget } from "../../lib/languages";
 import { parseCorrection, type Correction } from "../../lib/correction";
@@ -7,6 +7,7 @@ import { dropRoute, routeInput, useLookup } from "../../lib/store";
 import type { WordEntry } from "../../lib/schema";
 import { useSpeech } from "../../lib/speech";
 import { previewForDisplay, translatedFrom, untranslatedNotice } from "../../lib/translated";
+import { UiScaleContext } from "../../lib/uiScaleContext";
 import { cn } from "../../lib/cn";
 import { ErrorState } from "./ErrorState";
 import { cancelInput, draftAfterTranslate, pickerEscHandler, pickTarget, submitInput } from "./inputFlow";
@@ -32,6 +33,8 @@ export function LookupView({ onOpenSettings }: { onOpenSettings: () => void }) {
     longSource,
     longSourceRev,
     longDraft,
+    longInPlacePending,
+    routingPending,
     longText,
     longBusy,
     longTruncated,
@@ -45,6 +48,9 @@ export function LookupView({ onOpenSettings }: { onOpenSettings: () => void }) {
   } = useLookup();
   const [text, setText] = useState("");
   const inputRef = useRef<HTMLTextAreaElement>(null);
+  const readerScrollRef = useRef<HTMLDivElement>(null);
+  const scale = useContext(UiScaleContext);
+  const topInputMaxHeight = longSource ? 88 : 200;
   const { pref, languages, error: targetError, load: loadTargets, choose, clearError } = useTarget();
   const [pickerOpen, setPickerOpen] = useState(false);
   const closePicker = () => setPickerOpen(false);
@@ -73,13 +79,31 @@ export function LookupView({ onOpenSettings }: { onOpenSettings: () => void }) {
     if (longSource) setText((draft) => draftAfterTranslate(draft, longSource));
   }, [longSource]);
 
-  // 输入框跟着内容长高：粘贴长文时不能只露出一行
+  // 输入框跟着内容长高：粘贴长文时不能只露出一行；阅读视图打开时收紧上限，避免小窗口放大后挤掉原文正文的可见高度
   useEffect(() => {
     const node = inputRef.current;
     if (!node) return;
     node.style.height = "auto";
-    node.style.height = `${Math.min(node.scrollHeight, 200)}px`;
-  }, [text]);
+    node.style.height = `${Math.min(node.scrollHeight, topInputMaxHeight)}px`;
+  }, [text, topInputMaxHeight]);
+
+  // 最小窗口放大后外层可能已滚动；重新聚焦或继续在原文编辑器里输入时，确保左栏正文顶部回到可视区
+  const ensureSourceVisible = useCallback(
+    (target: EventTarget | null) => {
+      const scroller = readerScrollRef.current;
+      if (!scroller || scroller.scrollTop <= 0) return;
+      if (!(target instanceof HTMLElement) || !target.hasAttribute("data-source-editor")) return;
+      const body = target.parentElement?.parentElement;
+      if (!body) return;
+      const scrollerRect = scroller.getBoundingClientRect();
+      const bodyRect = body.getBoundingClientRect();
+      if (bodyRect.top < scrollerRect.top) {
+        const delta = Math.ceil((scrollerRect.top - bodyRect.top) / (scale || 1));
+        scroller.scrollTop = Math.max(0, scroller.scrollTop - delta);
+      }
+    },
+    [scale],
+  );
 
   useEffect(() => {
     let unlisten: (() => void) | undefined;
@@ -142,7 +166,10 @@ export function LookupView({ onOpenSettings }: { onOpenSettings: () => void }) {
                 void submit();
               }
             }}
-            className="max-h-[200px] w-full resize-none overflow-y-auto bg-transparent text-[18px] leading-[1.6] text-paper focus:outline-none"
+            className={cn(
+              longSource ? "max-h-[88px]" : "max-h-[200px]",
+              "w-full resize-none overflow-y-auto bg-transparent text-[18px] leading-[1.6] text-paper focus:outline-none",
+            )}
           />
           {/* 自绘占位符：WKWebView 里 input 的 placeholder 渲染不出中文 */}
           {text.length === 0 && (
@@ -188,12 +215,19 @@ export function LookupView({ onOpenSettings }: { onOpenSettings: () => void }) {
         />
       )}
 
-      <div className="min-h-0 flex-1 overflow-y-auto pr-0.5">
+      <div
+        ref={readerScrollRef}
+        onFocusCapture={(event) => ensureSourceVisible(event.target)}
+        onInputCapture={(event) => ensureSourceVisible(event.target)}
+        className="min-h-0 flex-1 overflow-y-auto pr-0.5"
+      >
         {longSource ? (
           <LongTextView
             source={longSource}
             sourceRev={longSourceRev}
             savedDraft={longDraft?.rev === longSourceRev ? longDraft : null}
+            inPlacePending={longInPlacePending}
+            routingPending={routingPending}
             onDraftChange={setLongDraft}
             text={longText}
             busy={longBusy}
@@ -204,7 +238,7 @@ export function LookupView({ onOpenSettings }: { onOpenSettings: () => void }) {
             autoTarget={pref === AUTO}
             onStop={() => void cancelLong()}
             onRetry={() => void runLong(longSource)}
-            onTranslate={(next, expectedSourceRev) => void runLong(next, { inPlace: true, expectedSourceRev })}
+            onTranslate={(next, expectedSourceRev, auto) => void runLong(next, { inPlace: true, expectedSourceRev, auto })}
             onBack={() => reset()}
           />
         ) : error ? (

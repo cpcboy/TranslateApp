@@ -727,7 +727,230 @@ describe("长文：订阅事件期间被取代", () => {
 
     useLookup.getState().reset();
     expect(useLookup.getState().longDraft).toBeNull();
+    expect(useLookup.getState().longInPlacePending).toBe(false);
     expect(useLookup.getState().longSourceRev).toBeGreaterThan(rev);
+  });
+
+  it("F1：原地提交 B 等待取消时撤回成旧原文 A 保留草稿并标 pending；取消后 A 不被 B 冲掉；停止或正常回显清状态", async () => {
+    mocks.translateText.mockResolvedValue({ text: "ok", truncated: false, incomplete: null });
+    await useLookup.getState().runLong("Article A.");
+    const rev = useLookup.getState().longSourceRev;
+
+    // 1) A → B（未等取消结束就撤回成 A）：即使 A === longSource 也必须保留草稿
+    useLookup.getState().setLongDraft({ rev, text: "Article B.", pending: true });
+    let releaseCancel: () => void = () => {};
+    mocks.cancelTranslate.mockImplementationOnce(() => new Promise<void>((resolve) => (releaseCancel = resolve)));
+    useLookup.setState({ longBusy: true });
+    const inPlaceB = useLookup.getState().runLong("Article B.", { inPlace: true, expectedSourceRev: rev });
+    expect(useLookup.getState().longInPlacePending).toBe(true);
+    expect(useLookup.getState().longDraft).toEqual({ rev, text: "Article B.", pending: false });
+
+    // 模拟从历史页返回后把 B 撤回成 A（text === longSource）
+    useLookup.getState().setLongDraft({ rev, text: "Article A.", pending: true });
+    expect(useLookup.getState().longDraft).toEqual({ rev, text: "Article A.", pending: true });
+
+    releaseCancel();
+    await inPlaceB;
+    expect(useLookup.getState().longSource).toBe("Article B.");
+    expect(useLookup.getState().longInPlacePending).toBe(false);
+    expect(useLookup.getState().longDraft).toEqual({ rev, text: "Article A.", pending: true });
+
+    // 2) 没有更新编辑的原地提交回显到达后，清空 longDraft 和 longInPlacePending
+    mocks.cancelTranslate.mockImplementationOnce(() => new Promise<void>((resolve) => (releaseCancel = resolve)));
+    useLookup.setState({ longBusy: true });
+    const inPlaceA = useLookup.getState().runLong("Article A.", { inPlace: true, expectedSourceRev: rev });
+    expect(useLookup.getState().longDraft).toEqual({ rev, text: "Article A.", pending: false });
+    releaseCancel();
+    await inPlaceA;
+    expect(useLookup.getState().longSource).toBe("Article A.");
+    expect(useLookup.getState().longDraft).toBeNull();
+    expect(useLookup.getState().longInPlacePending).toBe(false);
+
+    // 3) 等待取消期间点「停止」清除 longInPlacePending，随后与原文一致的草稿可正常清为 null
+    mocks.cancelTranslate.mockImplementationOnce(() => new Promise<void>((resolve) => (releaseCancel = resolve)));
+    useLookup.setState({ longBusy: true });
+    const stoppedRun = useLookup.getState().runLong("Article B.", { inPlace: true, expectedSourceRev: rev });
+    expect(useLookup.getState().longInPlacePending).toBe(true);
+    await useLookup.getState().cancelLong();
+    expect(useLookup.getState().longInPlacePending).toBe(false);
+    useLookup.getState().setLongDraft({ rev, text: "Article A.", pending: false });
+    expect(useLookup.getState().longDraft).toBeNull();
+    releaseCancel();
+    await stoppedRun;
+    expect(useLookup.getState().longSource).toBe("Article A.");
+  });
+
+  it("F2：短输入路由等待期间阻塞左栏自动防抖；显式原地提交作废旧路由；dropRoute 不改既有草稿", async () => {
+    mocks.translateText.mockResolvedValue({ text: "ok", truncated: false, incomplete: null });
+    await useLookup.getState().runLong("Article A.");
+    const rev = useLookup.getState().longSourceRev;
+    useLookup.getState().setLongDraft({ rev, text: "Article B.", pending: true });
+
+    const plan = (dictionary: boolean) => ({ source: null, source_confident: false, target: ZH, dictionary });
+
+    // 1) dictionary: false 等待期间，自动防抖被阻断，routingPending 为 true
+    let resolveRoute: (value: ReturnType<typeof plan>) => void = () => {};
+    mocks.planTranslation.mockImplementationOnce(() => new Promise((resolve) => (resolveRoute = resolve)));
+    const asking = routeInput("bonjour");
+    expect(useLookup.getState().routingPending).toBe(true);
+    await useLookup.getState().runLong("Article B.", { inPlace: true, expectedSourceRev: rev, auto: true });
+    expect(mocks.translateText).toHaveBeenCalledTimes(1); // 仍只有 Article A.
+    resolveRoute(plan(false));
+    expect(await asking).toBe("long");
+    expect(useLookup.getState().routingPending).toBe(false);
+
+    // 2) 显式原地提交 B 作废挂起的短输入路由（dictionary: false 与 true 均返回 null）
+    for (const dict of [false, true]) {
+      mocks.translateText.mockClear();
+      mocks.planTranslation.mockImplementationOnce(() => new Promise((resolve) => (resolveRoute = resolve)));
+      const older = routeInput("bonjour");
+      expect(useLookup.getState().routingPending).toBe(true);
+      await useLookup.getState().runLong("Article B.", { inPlace: true, expectedSourceRev: rev });
+      expect(useLookup.getState().routingPending).toBe(false);
+      resolveRoute(plan(dict));
+      expect(await older).toBeNull();
+      expect(mocks.translateText).toHaveBeenCalledTimes(1);
+      expect(mocks.translateText.mock.calls[0][0]).toBe("Article B.");
+    }
+
+    // 3) dropRoute 清空 routingPending，但不破坏 pending: true / false 的左栏草稿
+    for (const pending of [true, false]) {
+      useLookup.getState().setLongDraft({ rev, text: "Draft keep.", pending });
+      mocks.planTranslation.mockImplementationOnce(() => new Promise((resolve) => (resolveRoute = resolve)));
+      const cancelled = routeInput("bonjour");
+      expect(useLookup.getState().routingPending).toBe(true);
+      dropRoute();
+      expect(useLookup.getState().routingPending).toBe(false);
+      expect(useLookup.getState().longDraft).toEqual({ rev, text: "Draft keep.", pending });
+      resolveRoute(plan(true));
+      expect(await cancelled).toBeNull();
+    }
+  });
+
+  it("F2 复审阻断 #1/#2：等待 cancelTranslate 或 isSentenceReply 时接受新短输入路由，不得清 routingPending 或抢跑覆盖", async () => {
+    const plan = (dictionary: boolean) => ({ source: null, source_confident: false, target: ZH, dictionary });
+
+    // 1) Blocker #1: B 等待 cancelTranslate 时提交 bonjour（dictionary: false 和 true），
+    // cancelTranslate 先返回时不得清掉 routingPending 或发送 B；bonjour 胜出
+    for (const dict of [false, true]) {
+      mocks.translateText.mockResolvedValue({ text: "ok A", truncated: false, incomplete: null });
+      mocks.lookup.mockResolvedValue({
+        raw: JSON.stringify(makeEntry("bonjour", "en")),
+        source: "network",
+        model: "fixture",
+        first_delta_ms: 1,
+        total_ms: 2,
+        finish_reason: "stop",
+      });
+      await useLookup.getState().runLong("Article A.");
+      const rev = useLookup.getState().longSourceRev;
+      mocks.translateText.mockClear();
+      mocks.lookup.mockClear();
+
+      let releaseCancel: () => void = () => {};
+      mocks.cancelTranslate.mockImplementationOnce(() => new Promise<void>((resolve) => (releaseCancel = resolve)));
+      useLookup.setState({ longBusy: true });
+      const inPlaceB = useLookup.getState().runLong("Article B.", { inPlace: true, expectedSourceRev: rev, auto: true });
+
+      let resolveRoute: (value: ReturnType<typeof plan>) => void = () => {};
+      mocks.planTranslation.mockImplementationOnce(() => new Promise((resolve) => (resolveRoute = resolve)));
+      const routeP = routeInput("bonjour").then((r) => {
+        if (r === "long") return useLookup.getState().runLong("bonjour");
+        if (r === "word") return useLookup.getState().run("bonjour");
+      });
+
+      releaseCancel();
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(useLookup.getState().routingPending).toBe(true);
+      expect(mocks.translateText).not.toHaveBeenCalled();
+      expect(useLookup.getState().longSource).toBe("Article A.");
+
+      resolveRoute(plan(dict));
+      await Promise.all([inPlaceB, routeP]);
+      expect(useLookup.getState().routingPending).toBe(false);
+      expect(useLookup.getState().longInPlacePending).toBe(false);
+      if (dict) {
+        expect(mocks.translateText).not.toHaveBeenCalled();
+        expect(mocks.lookup).toHaveBeenCalledTimes(1);
+      } else {
+        expect(mocks.translateText).toHaveBeenCalledTimes(1);
+        expect(mocks.translateText.mock.calls[0][0]).toBe("bonjour");
+      }
+    }
+
+    // 1b) dropRoute 分支：等待中的 B 在新短输入取消后正常恢复并收束 longBusy=false
+    mocks.translateText.mockResolvedValue({ text: "ok B", truncated: false, incomplete: null });
+    await useLookup.getState().runLong("Article A.");
+    const revDrop = useLookup.getState().longSourceRev;
+    mocks.translateText.mockClear();
+    let releaseCancelDrop: () => void = () => {};
+    mocks.cancelTranslate.mockImplementationOnce(() => new Promise<void>((resolve) => (releaseCancelDrop = resolve)));
+    useLookup.setState({ longBusy: true });
+    const pendingB = useLookup.getState().runLong("Article B.", { inPlace: true, expectedSourceRev: revDrop, auto: true });
+    let resolveDropRoute: (value: ReturnType<typeof plan>) => void = () => {};
+    mocks.planTranslation.mockImplementationOnce(() => new Promise((resolve) => (resolveDropRoute = resolve)));
+    const dropped = routeInput("bonjour");
+    releaseCancelDrop();
+    await Promise.resolve();
+    expect(useLookup.getState().routingPending).toBe(true);
+    expect(mocks.translateText).not.toHaveBeenCalled();
+    dropRoute();
+    resolveDropRoute(plan(false));
+    await Promise.all([pendingB, dropped]);
+    expect(mocks.translateText).toHaveBeenCalledTimes(1);
+    expect(mocks.translateText.mock.calls[0][0]).toBe("Article B.");
+    expect(useLookup.getState().longBusy).toBe(false);
+    expect(useLookup.getState().longInPlacePending).toBe(false);
+
+    // 2) Blocker #2: run("老板不在") 返回 {"kind":"sentence"} 时顶部已有挂起路由 bonjour，
+    // 不得调用 dropRoute() 误杀 bonjour（dictionary: false 和 true 均由 bonjour 胜出）
+    for (const dict of [false, true]) {
+      mocks.translateText.mockClear();
+      mocks.lookup.mockClear();
+      let resolveOldLookup: (value: object) => void = () => {};
+      mocks.lookup.mockImplementationOnce(() => new Promise((resolve) => (resolveOldLookup = resolve)));
+      const oldRun = useLookup.getState().run("老板不在");
+      await new Promise((resolve) => setTimeout(resolve, 0));
+
+      let resolveNewRoute: (value: ReturnType<typeof plan>) => void = () => {};
+      mocks.planTranslation.mockImplementationOnce(() => new Promise((resolve) => (resolveNewRoute = resolve)));
+      const newSubmit = routeInput("bonjour").then((r) => {
+        if (r === "long") return useLookup.getState().runLong("bonjour");
+        if (r === "word") return useLookup.getState().run("bonjour");
+      });
+
+      resolveOldLookup({
+        raw: JSON.stringify({ kind: "sentence" }),
+        source: "network",
+        model: "fixture",
+        first_delta_ms: 1,
+        total_ms: 2,
+        finish_reason: "stop",
+      });
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(useLookup.getState().routingPending).toBe(true);
+      expect(mocks.translateText).not.toHaveBeenCalled();
+
+      if (dict) {
+        mocks.lookup.mockResolvedValueOnce({
+          raw: JSON.stringify(makeEntry("bonjour", "en")),
+          source: "network",
+          model: "fixture",
+          first_delta_ms: 1,
+          total_ms: 2,
+          finish_reason: "stop",
+        });
+      }
+      resolveNewRoute(plan(dict));
+      await Promise.all([oldRun, newSubmit]);
+      if (dict) {
+        expect(mocks.translateText).not.toHaveBeenCalled();
+      } else {
+        expect(mocks.translateText).toHaveBeenCalledTimes(1);
+        expect(mocks.translateText.mock.calls[0][0]).toBe("bonjour");
+      }
+    }
   });
 
   it("P2-04：点「停止」后即使 translateText 晚到返回成功，也保持 stopped 且不保存历史/排行", async () => {

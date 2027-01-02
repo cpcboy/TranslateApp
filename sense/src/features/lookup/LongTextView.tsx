@@ -14,6 +14,8 @@ import {
   spokenLang,
   STUDY_OPEN_CHARS,
   studyRequest,
+  upsertGlossCache,
+  type GlossCacheEntry,
 } from "./reading";
 import { createScrollSync } from "./scrollSync";
 import {
@@ -121,6 +123,8 @@ export function LongTextView({
   source,
   sourceRev = 0,
   savedDraft = null,
+  inPlacePending = false,
+  routingPending = false,
   onDraftChange,
   text,
   busy,
@@ -139,6 +143,10 @@ export function LongTextView({
   sourceRev?: number;
   /** 切换标签页后恢复的未发送草稿（与 `sourceRev` 匹配时生效） */
   savedDraft?: LongDraft | null;
+  /** 是否有原地重翻正在等待上一条 cancelTranslate 完成 */
+  inPlacePending?: boolean;
+  /** 顶部输入框短文本是否正在等待路由判定（期间挂起旧防抖） */
+  routingPending?: boolean;
   onDraftChange?: (draft: LongDraft | null) => void;
   text: string;
   busy: boolean;
@@ -152,8 +160,8 @@ export function LongTextView({
   autoTarget: boolean;
   onStop: () => void;
   onRetry: () => void;
-  /** 左栏原文编辑后触发重新翻译（带发起时的文档版本，避免过期任务越过换篇） */
-  onTranslate?: (text: string, expectedSourceRev: number) => void;
+  /** 左栏原文编辑后触发重新翻译（带发起时的文档版本与是否由防抖自动发起） */
+  onTranslate?: (text: string, expectedSourceRev: number, auto?: boolean) => void;
   onBack: () => void;
 }) {
   const initialDraft = savedDraft && savedDraft.rev === sourceRev ? savedDraft : null;
@@ -167,7 +175,10 @@ export function LongTextView({
   const mirrorRef = useRef<HTMLDivElement>(null);
   const draftRef = useRef(draft);
   const latestSourceRef = useRef(source);
-  const triggerTranslateRef = useRef<(raw?: string, rev?: number) => void>(() => {});
+  const inPlacePendingRef = useRef(inPlacePending);
+  const routingPendingRef = useRef(routingPending);
+  const savedDraftRef = useRef(savedDraft);
+  const triggerTranslateRef = useRef<(raw?: string, rev?: number, auto?: boolean) => void>(() => {});
   const composingRef = useRef(false);
   const autoPausedRef = useRef(Boolean(initialDraft && !initialDraft.pending));
   const debounceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -179,6 +190,9 @@ export function LongTextView({
 
   draftRef.current = draft;
   latestSourceRef.current = source;
+  inPlacePendingRef.current = inPlacePending;
+  routingPendingRef.current = routingPending;
+  savedDraftRef.current = savedDraft;
 
   const clearDebounce = useCallback(() => {
     if (debounceTimerRef.current !== null) {
@@ -190,8 +204,10 @@ export function LongTextView({
   const syncStoreDraft = useCallback(
     (next: string, pending: boolean) => {
       if (!onDraftChange) return;
-      // 若仍有挂起的原地提交（如 A→B 等待取消时撤回 A），不能清掉草稿，否则切页会丢掉 A
-      if (next === latestSourceRef.current && localSubmitsRef.current.length === 0) {
+      // 若仍有挂起的原地提交（含跨标签页返回后 store 仍在等待 cancelTranslate 的情形），
+      // 即使文本撤回到旧原文 A 也不能清掉草稿，否则迟到的 B 回显会覆盖 A
+      const hasPendingSubmit = inPlacePendingRef.current || localSubmitsRef.current.length > 0;
+      if (next === latestSourceRef.current && !hasPendingSubmit) {
         onDraftChange(null);
       } else {
         onDraftChange({
@@ -200,7 +216,7 @@ export function LongTextView({
           pending:
             !autoPausedRef.current &&
             !composingRef.current &&
-            (pending || (localSubmitsRef.current.length > 0 && next.trim().length > 0)),
+            (pending || (hasPendingSubmit && next.trim().length > 0)),
         });
       }
     },
@@ -234,7 +250,7 @@ export function LongTextView({
     } else {
       lastSyncedSourceRef.current = source;
       localSubmitsRef.current = [];
-      skipLeftScrollResetRef.current = false;
+      skipLeftScrollResetRef.current = draft === source;
       autoPausedRef.current = false;
       if (debounceTimerRef.current !== null) {
         clearTimeout(debounceTimerRef.current);
@@ -282,8 +298,8 @@ export function LongTextView({
 
   // 划词请求的序号：连续选词时，先发的请求后返回，不能盖掉后选的那个词的浮层
   const glossSeq = useRef(0);
-  // 同一个词 + 同一段上下文，再选一次直接用上次的答案，不再花一次请求；recorded 标记是否已因展示而计入排行
-  const glossCache = useRef(new Map<string, { data: WordGloss; recorded: boolean }>());
+  // 同一个词 + 同一段上下文，再选一次直接用上次的答案，不再花一次请求；recorded 标记是否已因展示而计入排行，seq 防止并发旧回复覆盖新答案
+  const glossCache = useRef(new Map<string, GlossCacheEntry<WordGloss>>());
   useEffect(
     () => () => {
       glossSeq.current += 1;
@@ -312,10 +328,12 @@ export function LongTextView({
   }, []);
 
   const triggerTranslate = useCallback(
-    (raw?: string, expectedRev?: number) => {
+    (raw?: string, expectedRev?: number, auto = false) => {
+      if (composingRef.current) return;
       clearDebounce();
       const rev = expectedRev ?? lastSourceRevRef.current;
       if (rev !== lastSourceRevRef.current) return;
+      if (auto && routingPendingRef.current) return;
       const trimmed = (raw ?? draftRef.current).trim();
       if (!trimmed) return;
       if (trimmed !== latestSourceRef.current) {
@@ -323,8 +341,12 @@ export function LongTextView({
         localSubmitsRef.current.push(trimmed);
       }
       skipLeftScrollResetRef.current = true;
-      if (onTranslate) onTranslate(trimmed, rev);
-      else onRetry();
+      if (onTranslate) {
+        if (auto) onTranslate(trimmed, rev, true);
+        else onTranslate(trimmed, rev);
+      } else {
+        onRetry();
+      }
     },
     [clearDebounce, onTranslate, onRetry],
   );
@@ -334,13 +356,15 @@ export function LongTextView({
     (next: string) => {
       clearDebounce();
       const rev = lastSourceRevRef.current;
-      if (composingRef.current || !shouldAutoTranslate(next, latestSourceRef.current)) return;
+      if (composingRef.current || routingPendingRef.current || !shouldAutoTranslate(next, latestSourceRef.current)) return;
       debounceTimerRef.current = setTimeout(() => {
         debounceTimerRef.current = null;
         if (rev !== lastSourceRevRef.current) return;
         const latestDraft = draftRef.current;
-        if (composingRef.current || !shouldAutoTranslate(latestDraft, latestSourceRef.current)) return;
-        triggerTranslateRef.current(latestDraft, rev);
+        if (composingRef.current || routingPendingRef.current || !shouldAutoTranslate(latestDraft, latestSourceRef.current)) {
+          return;
+        }
+        triggerTranslateRef.current(latestDraft, rev, true);
       }, AUTO_TRANSLATE_DELAY_MS);
     },
     [clearDebounce],
@@ -349,19 +373,51 @@ export function LongTextView({
   // 原地提交的回显到达后，或切回标签页恢复待翻译草稿时，重新核对草稿与最新 source：
   // 已一致（如仅多了尾随空格）就清掉旧定时器防重复付费；
   // 等待 cancelTranslate 期间被撤回成旧原文（A→B→A）或从其他标签页切回，则补挂防抖。
-  // 仅在 source 真正变化时才清掉已一致的 store 草稿，避免重挂载（如 A→B→A 切页返回等待 B 回显）误清 savedDraft
+  // 仅在 source 真正变化且无挂起提交时才清掉已一致的 store 草稿，避免重挂载误清 savedDraft
   useEffect(() => {
     const sourceChanged = lastEffectSourceRef.current !== source;
     lastEffectSourceRef.current = source;
     const currentDraft = draftRef.current;
     if (!shouldAutoTranslate(currentDraft, source)) {
       clearDebounce();
-      if (sourceChanged && currentDraft === source && localSubmitsRef.current.length === 0) onDraftChange?.(null);
+      if (
+        sourceChanged &&
+        currentDraft === source &&
+        localSubmitsRef.current.length === 0 &&
+        !inPlacePendingRef.current
+      ) {
+        onDraftChange?.(null);
+      }
     } else if (!autoPausedRef.current && !composingRef.current) {
       syncStoreDraft(currentDraft, true);
-      if (debounceTimerRef.current === null) scheduleAutoTranslate(currentDraft);
+      if (!routingPendingRef.current && debounceTimerRef.current === null) scheduleAutoTranslate(currentDraft);
     }
   }, [source, clearDebounce, scheduleAutoTranslate, syncStoreDraft, onDraftChange]);
+
+  // 顶部短输入等待路由期间挂起旧防抖；若该次路由被取消且仍停留在原文档，恢复待翻译草稿的防抖（不重复调度已在等待取消的原地提交）
+  useEffect(() => {
+    if (routingPending) {
+      clearDebounce();
+      return;
+    }
+    const currentDraft = draftRef.current;
+    const trimmed = currentDraft.trim();
+    const matchesPendingSubmit =
+      inPlacePendingRef.current &&
+      (localSubmitsRef.current[localSubmitsRef.current.length - 1] === trimmed ||
+        (savedDraftRef.current?.rev === lastSourceRevRef.current &&
+          !savedDraftRef.current.pending &&
+          savedDraftRef.current.text.trim() === trimmed));
+    if (
+      !matchesPendingSubmit &&
+      shouldAutoTranslate(currentDraft, source) &&
+      !autoPausedRef.current &&
+      !composingRef.current &&
+      debounceTimerRef.current === null
+    ) {
+      scheduleAutoTranslate(currentDraft);
+    }
+  }, [routingPending, source, clearDebounce, scheduleAutoTranslate]);
 
   const handleSourceChange = useCallback(
     (next: string) => {
@@ -376,6 +432,7 @@ export function LongTextView({
   );
 
   const retryFromNotice = useCallback(() => {
+    if (composingRef.current) return;
     if (!draftRef.current.trim()) {
       autoPausedRef.current = false;
       draftRef.current = latestSourceRef.current;
@@ -407,13 +464,14 @@ export function LongTextView({
   const handleStop = useCallback(() => {
     autoPausedRef.current = true;
     localSubmitsRef.current = [];
+    inPlacePendingRef.current = false;
     clearDebounce();
-    syncStoreDraft(draftRef.current, false);
     onStop();
+    syncStoreDraft(draftRef.current, false);
   }, [clearDebounce, syncStoreDraft, onStop]);
 
   /** 仅在释义真正展示给用户时计入一次学习排行（缓存命中后若之前未计入，本次补记一次） */
-  const recordGlossOnce = useCallback((entry: { data: WordGloss; recorded: boolean }, term: string, context: string) => {
+  const recordGlossOnce = useCallback((entry: GlossCacheEntry<WordGloss>, term: string, context: string) => {
     if (entry.recorded) return;
     entry.recorded = true;
     if (typeof api.recordGlossStudy === "function") {
@@ -448,14 +506,11 @@ export function LongTextView({
     try {
       const data = await api.explainWord(term, context);
       // 先缓存再看有没有被顶掉：钱已经花了，下次选同一个词就不用再付；
-      // 若并发请求已把同一词条标为 recorded，不能被迟到的旧回复覆盖回 false
-      const existing = glossCache.current.get(cacheKey);
-      if (!existing && glossCache.current.size >= 50) glossCache.current.clear();
-      const entry = { data, recorded: existing?.recorded ?? false };
-      glossCache.current.set(cacheKey, entry);
+      // 若并发请求已有更新序号或已展示记录，不能被迟到的旧回复覆盖
+      const entry = upsertGlossCache(glossCache.current, cacheKey, data, my, my === glossSeq.current);
       if (my !== glossSeq.current) return;
       recordGlossOnce(entry, term, context);
-      setGloss((current) => (current ? { ...current, data } : current));
+      setGloss((current) => (current ? { ...current, data: entry.data } : current));
     } catch (err) {
       if (my !== glossSeq.current) return;
       setGloss((current) =>
@@ -828,6 +883,7 @@ export function LongTextView({
               }}
               onKeyDown={(event) => {
                 if (
+                  !composingRef.current &&
                   isImmediateTranslateShortcut({
                     key: event.key,
                     metaKey: event.metaKey,

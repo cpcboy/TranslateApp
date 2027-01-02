@@ -25,6 +25,8 @@ const idle = () => ({
   longSource: null,
   longSourceRev: 0,
   longDraft: null,
+  longInPlacePending: false,
+  routingPending: false,
   longText: "",
   longBusy: false,
   longTruncated: false,
@@ -207,5 +209,16 @@ describe("英文写错了：卡片上方说改成什么、为什么", () => {
 
   it("没写错：没有这一条", () => {
     expect(render({ status: "done", query: "charge", entry: makeEntry("charge") })).not.toContain("写法有误");
+  });
+});
+
+describe("F4：阅读视图打开时收紧顶部输入框最大高度", () => {
+  it("查词/首页保持 max-h-[200px]，阅读视图打开时收紧到 max-h-[88px]", () => {
+    const home = render({});
+    expect(home).toContain("max-h-[200px]");
+    expect(home).not.toContain("max-h-[88px]");
+
+    const reader = render({ status: "done", longSource: "Hello world from reader.", longText: "你好世界。" });
+    expect(reader).toContain("max-h-[88px]");
   });
 });

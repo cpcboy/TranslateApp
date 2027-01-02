@@ -43,10 +43,13 @@ type LookupState = {
   correction: Correction | null;
   error: LookupError | null;
   meta: LookupMeta | null;
-  /** 长文模式：原文、外部更新计数、暂存草稿、流式译文、是否还在生成 */
+  /** 长文模式：原文、外部更新计数、暂存草稿、原地重翻是否仍在等待取消、流式译文、是否还在生成 */
   longSource: string | null;
   longSourceRev: number;
   longDraft: LongDraft | null;
+  longInPlacePending: boolean;
+  /** 顶部短输入是否正在等待异步路由判定（期间暂停左栏旧防抖，避免先发旧稿） */
+  routingPending: boolean;
   longText: string;
   longBusy: boolean;
   longTruncated: boolean;
@@ -56,7 +59,7 @@ type LookupState = {
   longLang: LanguagePair | null;
   setLongDraft: (draft: LongDraft | null) => void;
   run: (word: string) => Promise<void>;
-  runLong: (text: string, options?: { inPlace?: boolean; expectedSourceRev?: number }) => Promise<void>;
+  runLong: (text: string, options?: { inPlace?: boolean; expectedSourceRev?: number; auto?: boolean }) => Promise<void>;
   cancelLong: () => Promise<void>;
   reset: () => void;
 };
@@ -74,6 +77,7 @@ const empty = {
   meta: null,
   longSource: null,
   longDraft: null as LongDraft | null,
+  longInPlacePending: false,
   longText: "",
   longBusy: false,
   longTruncated: false,
@@ -96,6 +100,33 @@ let cancelledEpoch = 0;
  * 左栏原地编辑触发重新翻译时保持不变，方便组件区分「外部换篇」和「自己提交的回显」。
  */
 let sourceRev = 0;
+/** 当前文档上的草稿编辑序号：每次真实编辑单调递增，用于判断等待 cancelTranslate 期间是否出现更新编辑（即使文本改回旧原文 A） */
+let draftEditSeq = 0;
+/** 当前 store.longDraft 对应的编辑序号 */
+let longDraftEditSeq = 0;
+/** 正在等待 cancelTranslate 完成的原地提交 */
+let pendingInPlace: { epoch: number; rev: number; editSeq: number; text: string } | null = null;
+/** 当前仍在等待 Rust 返回的短输入路由序号 */
+let activeRouteSeq: number | null = null;
+/** 挂起短输入路由的等待 Promise（复用至最新路由收束或被 dropRoute 取消，避免旧请求抢跑） */
+let activeRouteWait: Promise<void> | null = null;
+let resolveActiveRouteWait: (() => void) | null = null;
+
+function settleActiveRouteWait(): void {
+  const resolve = resolveActiveRouteWait;
+  activeRouteWait = null;
+  resolveActiveRouteWait = null;
+  resolve?.();
+}
+
+async function waitForActiveRoute(): Promise<void> {
+  while (activeRouteWait) {
+    await activeRouteWait;
+    // 让出两个微任务：确保 submitInput 在 await routeInput(...) 之后能同步调用 runLong/run 并推进 epoch
+    await Promise.resolve();
+    await Promise.resolve();
+  }
+}
 
 function newRequestId(): string {
   return `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
@@ -111,20 +142,42 @@ function stopLongIfBusy(busy: boolean): Promise<void> {
 
 export const useLookup = create<LookupState>((set, get) => ({
   ...empty,
+  routingPending: false,
   longSourceRev: sourceRev,
 
   setLongDraft: (draft) => {
-    if (draft !== null && draft.rev !== sourceRev) return;
-    set({ longDraft: draft });
+    if (draft === null) {
+      set({ longDraft: null });
+      return;
+    }
+    if (draft.rev !== sourceRev) return;
+    const hasPendingInPlace = pendingInPlace !== null && pendingInPlace.rev === sourceRev;
+    const prev = get().longDraft;
+    if (!hasPendingInPlace && draft.text === get().longSource) {
+      draftEditSeq += 1;
+      longDraftEditSeq = draftEditSeq;
+      set({ longDraft: null });
+      return;
+    }
+    if (!prev || prev.rev !== draft.rev || prev.text !== draft.text || prev.pending !== draft.pending || hasPendingInPlace) {
+      draftEditSeq += 1;
+      longDraftEditSeq = draftEditSeq;
+      set({ longDraft: draft });
+    }
   },
 
-  runLong: async (raw: string, options?: { inPlace?: boolean; expectedSourceRev?: number }) => {
+  runLong: async (raw: string, options?: { inPlace?: boolean; expectedSourceRev?: number; auto?: boolean }) => {
     const text = raw.trim();
     if (!text) return;
     // 旧文档的防抖/快捷提交不得越过新文档推进 epoch 或打断取消中的换篇
     if (options?.inPlace && options.expectedSourceRev !== undefined && options.expectedSourceRev !== sourceRev) {
       return;
     }
+    // 顶部短输入正在等路由结果时，旧自动防抖不能抢跑；显式提交或外部换篇则立即作废更早的短输入路由
+    if (options?.inPlace && options.auto && activeRouteSeq !== null) {
+      return;
+    }
+    dropRoute();
 
     // 先领号并在外部换篇时同步切换 longSource / longSourceRev / 清空草稿，再停掉上一条：
     // 等待 cancelTranslate 期间旧定时器立刻失效，且点「停止」不会丢掉已经清空出顶部输入框的新文章 D；
@@ -132,8 +185,12 @@ export const useLookup = create<LookupState>((set, get) => ({
     const wasBusy = get().longBusy;
     const my = ++epoch;
     const requestId = `long-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    let submittedEditSeq = draftEditSeq;
     if (!options?.inPlace) {
       sourceRev += 1;
+      draftEditSeq = 0;
+      longDraftEditSeq = 0;
+      pendingInPlace = null;
       set({
         ...empty,
         status: "loading",
@@ -141,15 +198,39 @@ export const useLookup = create<LookupState>((set, get) => ({
         longSource: text,
         longSourceRev: sourceRev,
         longDraft: null,
+        longInPlacePending: false,
         longBusy: true,
       });
+    } else {
+      submittedEditSeq = draftEditSeq;
+      pendingInPlace = { epoch: my, rev: sourceRev, editSeq: submittedEditSeq, text };
+      const currentDraft = get().longDraft;
+      if (currentDraft && currentDraft.rev === sourceRev && currentDraft.text.trim() === text) {
+        set({
+          longInPlacePending: true,
+          longDraft: currentDraft.pending ? { ...currentDraft, pending: false } : currentDraft,
+        });
+      } else {
+        set({ longInPlacePending: true });
+      }
     }
     await stopLongIfBusy(wasBusy);
-    if (my !== epoch || my <= cancelledEpoch) return;
+    // 若等待取消期间顶部接受了更新的短输入路由，等它落定再决定继续还是让位（不覆盖 routingPending）
+    if (activeRouteSeq !== null) await waitForActiveRoute();
+    if (my !== epoch || my <= cancelledEpoch) {
+      if (pendingInPlace?.epoch === my) {
+        pendingInPlace = null;
+        set({ longInPlacePending: false });
+      }
+      return;
+    }
     if (options?.inPlace) {
+      if (pendingInPlace?.epoch === my) pendingInPlace = null;
       const currentDraft = get().longDraft;
       const keptDraft =
-        currentDraft && currentDraft.rev === sourceRev && currentDraft.text.trim() !== text
+        currentDraft &&
+        currentDraft.rev === sourceRev &&
+        (longDraftEditSeq > submittedEditSeq ? currentDraft.text !== text : currentDraft.text.trim() !== text)
           ? currentDraft
           : null;
       set({
@@ -159,6 +240,7 @@ export const useLookup = create<LookupState>((set, get) => ({
         longSource: text,
         longSourceRev: sourceRev,
         longDraft: keptDraft,
+        longInPlacePending: false,
         longBusy: true,
       });
     }
@@ -192,10 +274,15 @@ export const useLookup = create<LookupState>((set, get) => ({
       if (pair) set({ longLang: pair });
     }).catch(() => () => {});
 
-    // 订阅这两个事件的 await 期间被取代或被点「停止」了：别再发请求。发出去的译文没人要，还白计费
+    // 订阅这两个事件的 await 期间被取代、被点「停止」或出现更新的短输入路由：别再发旧请求
+    if (activeRouteSeq !== null) await waitForActiveRoute();
     if (my !== epoch || my <= cancelledEpoch) {
       unlisten();
       unlistenLang();
+      if (pendingInPlace?.epoch === my) {
+        pendingInPlace = null;
+        set({ longInPlacePending: false });
+      }
       return;
     }
 
@@ -273,16 +360,21 @@ export const useLookup = create<LookupState>((set, get) => ({
     // 照常往下走会把一篇完整的译文标成「不完整」，还跳过学习笔记
     if (!get().longBusy) return;
     cancelledEpoch = epoch;
+    pendingInPlace = null;
     // 先把「不完整」记上并退出 loading/streaming，再通知后端：
     // 若 runLong 正在等待 cancelTranslate 或事件订阅而直接早退，顶栏「查询中」也不会永久卡住
-    set({ status: "done", longBusy: false, longIncomplete: "你点了停止" });
+    set({ status: "done", longBusy: false, longIncomplete: "你点了停止", longInPlacePending: false });
     await api.cancelTranslate().catch(() => {});
   },
 
   reset: () => {
+    dropRoute();
     void stopLongIfBusy(get().longBusy);
     epoch += 1;
     sourceRev += 1;
+    draftEditSeq = 0;
+    longDraftEditSeq = 0;
+    pendingInPlace = null;
     set({ ...empty, longSourceRev: sourceRev });
   },
 
@@ -290,9 +382,13 @@ export const useLookup = create<LookupState>((set, get) => ({
     const word = rawWord.trim();
     if (!word) return;
 
+    dropRoute();
     void stopLongIfBusy(get().longBusy);
     const my = ++epoch;
     sourceRev += 1;
+    draftEditSeq = 0;
+    longDraftEditSeq = 0;
+    pendingInPlace = null;
     // 重试会换新的 requestId：第一轮迟到的增量带的是旧 id，混不进第二轮的预览
     let requestId = newRequestId();
     set({ ...empty, status: "loading", query: word, longSourceRev: sourceRev });
@@ -338,8 +434,13 @@ export const useLookup = create<LookupState>((set, get) => ({
       const first = await api.lookup({ word, requestId, temperature: 0.3 });
       if (my !== epoch) return;
 
-      // 模型说这是一句话，不是词：从句子里挑一个词来解析是错的答案，改走整句翻译
+      // 模型说这是一句话，不是词：从句子里挑一个词来解析是错的答案，改走整句翻译；
+      // 若期间顶部已接受更新的短输入路由，先等它落定，避免调用 runLong 里的 dropRoute() 误杀新输入
       if (isSentenceReply(word, parseFinal(first.raw)?.value)) {
+        if (activeRouteSeq !== null) {
+          await waitForActiveRoute();
+          if (my !== epoch) return;
+        }
         await get().runLong(word);
         return;
       }
@@ -373,6 +474,10 @@ export const useLookup = create<LookupState>((set, get) => ({
         if (my !== epoch) return;
 
         if (isSentenceReply(word, parseFinal(second.raw)?.value)) {
+          if (activeRouteSeq !== null) {
+            await waitForActiveRoute();
+            if (my !== epoch) return;
+          }
           await get().runLong(word);
           return;
         }
@@ -454,14 +559,34 @@ export async function routeInput(raw: string): Promise<Route | null> {
   const value = raw.trim();
   if (!value) return null;
   const my = ++routeSeq;
-  const plan = isLongText(value) ? null : await api.planTranslation(value).catch(() => null);
-  if (my !== routeSeq) return null;
-  return routeOf(value, plan);
+  activeRouteSeq = my;
+  if (!activeRouteWait) {
+    activeRouteWait = new Promise<void>((resolve) => {
+      resolveActiveRouteWait = resolve;
+    });
+  }
+  useLookup.setState({ routingPending: true });
+  try {
+    const plan = isLongText(value) ? null : await api.planTranslation(value).catch(() => null);
+    if (my !== routeSeq) return null;
+    return routeOf(value, plan);
+  } finally {
+    if (activeRouteSeq === my) {
+      activeRouteSeq = null;
+      useLookup.setState({ routingPending: false });
+      settleActiveRouteWait();
+    }
+  }
 }
 
-/** 点了「取消」：还在问走哪条路的那一次不要了 */
+/** 点了「取消」或被更新的提交取代：还在问走哪条路的那一次不要了 */
 export function dropRoute(): void {
   routeSeq += 1;
+  if (activeRouteSeq !== null) {
+    activeRouteSeq = null;
+    useLookup.setState({ routingPending: false });
+    settleActiveRouteWait();
+  }
 }
 
 type Validated =

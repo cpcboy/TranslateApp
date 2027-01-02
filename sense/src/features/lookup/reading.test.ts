@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { LanguagePair } from "../../lib/ipc";
 import type { StudyIssue } from "../../lib/studyNotes";
-import { findWhole, GLOSS_WIDTH, glossPosition, isEcho, lastBlockIsOpen, markableSegments, markedCount, sliceAround, splitMarked, spokenLang, studyRequest } from "./reading";
+import { findWhole, GLOSS_WIDTH, glossPosition, isEcho, lastBlockIsOpen, markableSegments, markedCount, sliceAround, splitMarked, spokenLang, studyRequest, upsertGlossCache, type GlossCacheEntry } from "./reading";
 
 const issue = (fragment: string): StudyIssue => ({ fragment, replacement: "", category: "other", explanation: "x" });
 const marked = (pieces: ReturnType<typeof splitMarked>) =>
@@ -435,5 +435,43 @@ describe("划词浮层的位置（fixed 定位 + 界面缩放 CSS zoom）", () =
     const { left, top } = glossPosition({ x: 50, y: 50 }, { width: 200, height: 100 }, 1.6);
     expect(left).toBe(0);
     expect(top).toBe(0);
+  });
+});
+
+describe("upsertGlossCache：并发划词按请求序号与展示语义写入", () => {
+  it("乱序返回（新先旧后）保留较新答案与 recorded 状态", () => {
+    const cache = new Map<string, GlossCacheEntry<string>>();
+    const newer = upsertGlossCache(cache, "report\u0000ctx", "NEWER-SECOND", 3, true);
+    newer.recorded = true;
+    const stale = upsertGlossCache(cache, "report\u0000ctx", "OLDER-FIRST", 1, false);
+    expect(stale.data).toBe("NEWER-SECOND");
+    expect(stale.recorded).toBe(true);
+    expect(cache.get("report\u0000ctx")).toEqual({ data: "NEWER-SECOND", recorded: true, seq: 3 });
+  });
+
+  it("正序返回（旧先被收起、新后展示）更新为较新答案；未展示的旧回复可被缓存", () => {
+    const cache = new Map<string, GlossCacheEntry<string>>();
+    const first = upsertGlossCache(cache, "review\u0000ctx", "OLDER-FIRST", 1, false);
+    expect(first).toEqual({ data: "OLDER-FIRST", recorded: false, seq: 1 });
+    const second = upsertGlossCache(cache, "review\u0000ctx", "NEWER-SECOND", 3, true);
+    expect(second).toEqual({ data: "NEWER-SECOND", recorded: false, seq: 3 });
+  });
+
+  it("已计入排行的条目不会被已收起的迟到回复覆盖；仅在新增键达上限时淘汰", () => {
+    const cache = new Map<string, GlossCacheEntry<string>>();
+    const shown = upsertGlossCache(cache, "k1", "SHOWN", 1, true, 2);
+    shown.recorded = true;
+    const lateHidden = upsertGlossCache(cache, "k1", "HIDDEN", 2, false, 2);
+    expect(lateHidden.data).toBe("SHOWN");
+    expect(lateHidden.recorded).toBe(true);
+
+    upsertGlossCache(cache, "k2", "TWO", 3, true, 2);
+    // 更新已有键不触发清空
+    upsertGlossCache(cache, "k2", "TWO-NEW", 4, true, 2);
+    expect(cache.size).toBe(2);
+    // 新增第 3 个键才清空再写入
+    upsertGlossCache(cache, "k3", "THREE", 5, true, 2);
+    expect(cache.size).toBe(1);
+    expect(cache.get("k3")?.data).toBe("THREE");
   });
 });

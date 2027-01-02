@@ -53,12 +53,16 @@ describe("LookupView 的接线", () => {
     expect(lookupView).toContain("onChoose={(code) => void pickTarget(code, choose, { closePicker, focusInput })}");
   });
 
-  it("阅读视图拿到两端语言、sourceRev、草稿暂存与原地重翻回调", () => {
+  it("阅读视图拿到两端语言、sourceRev、草稿暂存、待取消/路由状态与原地重翻回调", () => {
     expect(lookupView).toContain("languages={longLang}");
     expect(lookupView).toContain("sourceRev={longSourceRev}");
     expect(lookupView).toContain("savedDraft={longDraft?.rev === longSourceRev ? longDraft : null}");
+    expect(lookupView).toContain("inPlacePending={longInPlacePending}");
+    expect(lookupView).toContain("routingPending={routingPending}");
     expect(lookupView).toContain("onDraftChange={setLongDraft}");
-    expect(lookupView).toContain("onTranslate={(next, expectedSourceRev) => void runLong(next, { inPlace: true, expectedSourceRev })}");
+    expect(lookupView).toContain(
+      "onTranslate={(next, expectedSourceRev, auto) => void runLong(next, { inPlace: true, expectedSourceRev, auto })}",
+    );
   });
 
   it("窗口重新获焦时，焦点在原文编辑器里不抢回顶部输入框", () => {
@@ -119,6 +123,7 @@ describe("LongTextView 的接线", () => {
       expect(guardAt).toBeGreaterThan(-1);
       expect(recordAt).toBeGreaterThan(-1);
       expect(cacheHitAt).toBeGreaterThan(-1);
+      expect(src).toContain("upsertGlossCache(glossCache.current, cacheKey, data, my, my === glossSeq.current)");
       expect(src).toContain("useEffect( () => () => { glossSeq.current += 1; }, [], );");
     }
     expect(longTextView).toContain("glossSeq.current += 1; setGloss(null); scrollSync.reset();");
