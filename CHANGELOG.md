@@ -6,6 +6,30 @@
 
 ## [Unreleased]
 
+### 修复 · 2027-01-02 — 可编辑「原文」栏跟进评审全部 4 项问题（F1–F4）、IME 守卫收口与两轮复审阻断清零
+
+**起因**：独立跟进评审（`SENSE-Editable-Source-Follow-Up-8525ac95.md`）确认上一轮（`6795de4` / `eb12ae7`）已闭环原 5 项复现，但仍存在 1 项 P1（`F1`）与 3 项 P2（`F2`–`F4`）及若干边界说明；本条目更正上一条「全部收口」的表述，并记录本次整改与最新验证边界。
+
+**改了什么**
+- **P1 · F1（切回历史页后再撤回成旧原文 A，挂起的 B 回显仍会覆盖 A）**：[store.ts](sense/src/lib/store.ts) 增加 `draftEditSeq`、`longDraftEditSeq`、`pendingInPlace` 与 `longInPlacePending`，在等待 `cancelTranslate` 期间即使文本改回旧原文 `A` 也保留带编辑序号的草稿；仅在回显确认该编辑或更新编辑时才清草稿，原地提交前先把同文本 `longDraft.pending` 置 `false` 防重复防抖。[LongTextView.tsx](sense/src/features/lookup/LongTextView.tsx) 接入 `inPlacePending`（`syncStoreDraft` 与挂载/更新 `useEffect` 均受其保护），并在 `handleStop` 先调 `onStop()`（并同步置 `inPlacePendingRef.current = false`）再调用 `syncStoreDraft`。
+- **P2 · F2（短输入异步路由与左栏编辑乱序，含两轮 `code-reviewer` 阻断 #1/#2 及 P2 #3）**：
+  - [store.ts](sense/src/lib/store.ts) 增加 `activeRouteSeq`、`routingPending` 与共享 `activeRouteWait` / `waitForActiveRoute()`（从 `empty` 中移出 `routingPending`，仅由 `routeInput`/`dropRoute` 维护，避免在途 `runLong` 清掉 `routingPending`）；`runLong` 增加 `auto` 标记，等待路由期间阻塞旧自动防抖，显式提交或外部换篇立即 `dropRoute()` 作废旧短输入；`stopLongIfBusy` 与 `listen` 返回后以及 `run(word)` 两处 `isSentenceReply` 回落前若仍有活跃短输入路由，均先 `waitForActiveRoute()` 再复检 `epoch`/`cancelledEpoch`（防止旧 `B` 或旧 `{"kind":"sentence"}` 抢跑或误杀新 `bonjour`）。
+  - [LongTextView.tsx](sense/src/features/lookup/LongTextView.tsx) 接入 `routingPending` 挂起/恢复防抖，并新增 `savedDraftRef` 与 `matchesPendingSubmit` 守卫，避免显式提交 `B` 取消旧路由后（`routingPending` 由 `true` 转 `false`）给已在等待取消的 `B` 重复补挂 800ms 防抖。
+- **P2 · F3（并发划词乱序返回时旧回复覆盖新缓存答案）**：[reading.ts](sense/src/features/lookup/reading.ts) 抽取 `GlossCacheEntry<T>` 与 `upsertGlossCache`（按请求 `seq` 保护更新答案、保护已展示计入排行的条目不被收起后的迟到回复覆盖、保留单次收起缓存补记语义、仅新增键达 `50` 上限时淘汰）。[LongTextView.tsx](sense/src/features/lookup/LongTextView.tsx) 与 [HistoryTextReview.tsx](sense/src/features/history/HistoryTextReview.tsx)（保持只读）统一复用该函数。
+- **P2 · F4（`760×720 @ 160%` 顶部 8 行输入把原文正文挤出可视区）**：[LookupView.tsx](sense/src/features/lookup/LookupView.tsx) 在阅读视图打开时将顶部输入框高度上限由 `200px` 收紧至 `88px`（仍完整容纳 3 行输入），并在外层滚动容器挂载 `readerScrollRef` + `ensureSourceVisible`（`onFocusCapture` / `onInputCapture`，按 `UiScaleContext` 换算 `zoom`），在重新聚焦或继续编辑时将左栏正文顶部带回可视区。
+- **IME 守卫收口**：[LongTextView.tsx](sense/src/features/lookup/LongTextView.tsx) 在 `triggerTranslate`、`retryFromNotice` 与 `<textarea> onKeyDown` 统一检查 `composingRef.current`，拦截组字期间的「翻译」、报错「重试」、未完成「重新翻译」与未标记 `⌘Enter`。
+
+**影响面**：涉及 5 个源码文件（`store.ts`、`reading.ts`、`LongTextView.tsx`、`HistoryTextReview.tsx`、`LookupView.tsx`）与 6 个测试文件（新增 `HistoryTextReview.runtime.test.tsx`）；不改 Rust 后端、不改 `SENSE-v1.0/spec/`、不改 SQLite 表结构、零新增依赖。
+
+**Review 与验证**：
+- 独立跨模型审查（`code-reviewer`，Gemini 4 Neon / Extra High）：Round 1 确认 F1/F3/F4/IME 洁净，检出 F2 两项 P1 阻断（`...empty` 覆盖 `routingPending` + 等待后抢跑；`isSentenceReply` 调 `dropRoute()` 误杀新路由）与 1 项 P2（`routingPending` 转 `false` 后给已提交 `B` 重复挂防抖）→ 全部修复；Round 2 锁定复审终判 **`NO_BLOCKERS`**。
+- 独立质检（`verifier`）：Round 1 **PASS**（并确认 `ShortRouteExtra2.log` `dict-auto` 打印 `lookups: [null, null]` 属测试脚本读取 `c.args.word` 而非 `c.args.req.word` 所致，真实调用确为 `req.word === "charge"`）；Round 2 锁定质检 **PASS**（隔离克隆 `54/54`、`1250/1250`，JS bundle `799f48b5...` 逐字节一致，独立验证全部 12 组 Blocker #1 阶段组合、attempt 1/2 Blocker #2、P2 #3 同挂载/重挂载及 `B→B2` 恢复、F1 `restore-first`/`return-first`）。
+- 终态实测：`npm run typecheck` 通过、`npm test` **54 文件 / 1250 用例全绿**、`npm run build` 通过（`index-BrmasMOY.css` 39.08 kB、`index-fGfH_SwZ.js` 597.63 kB）。
+- 无激活离屏真 macOS `WKWebView`（`NSApplication.ActivationPolicy.prohibited`，零前台弹窗）：首轮跑通全部 18 项探针（含全部 7 项跟进探针、`ShortRouteExtra2.log` 与全部 9 项原始探针）并肉眼核验 7 张关键截图（`Overwritten-B.png` 现保留 `A`、`Earlier-route-wins.png` 现保留 `B`、`Reader-Reopened.png`/`History-Reopened.png` 均为 `NEWER-SECOND`、`Top-8-760.png`/`Tall-edit-760.png`/`Refocus-760.png` 均完整展示 `source: 192` 与 `glyph: [33, 33, true]`）；Round 2 后复跑 5 项 F1/F2 探针（`ShortRoute-r2`、`ShortRouteExtra-r2`、`Restore-r2`、`Timing-r2`、`Transitions-r2`）全部 `DONE` 零回归。
+- **未验证与明确延后项**：未测真机物理中文拼音输入法候选窗按键流、真实付费模型网关、真实 SQLite 写入、Rust 测试（未改动）及已安装 `/Applications/SENSE.app`（当前仍为 `0.1.12`，避免前台弹窗未重装）；延后的非阻断产品选择项包括：① 点「停止」后同请求迟到成功是否完全冻结右栏显示（目前仍标 `不完整` 且零写库）；② 镜像层波浪线悬停 `title` 提示；③ 原文尾随空白与请求 `trim()` 分离存储；④ `HistoryTextReview` 继承的截断提示页脚在 `760×720 @ 160%` 下的高度表现（不改只读定位）。
+
+**回滚方式**：仅回退本次跟进修复执行 `git revert dfd01f5`；若完整回退「可编辑原文」全部代码与文档，须按顺序回退完整提交链：`git revert <本次docs提交> dfd01f5 eb12ae7 6795de4 64e1c72 802b8a6`（无数据迁移，无 `spec/` 或 SQLite 变更）。
+
 ### 修复 · 2027-01-01 — 可编辑「原文」栏独立评审 5 项问题与三轮复审全部收口
 
 **起因**：对照独立评审报告（`SENSE-Editable-Source-Review-8525ac95.md`）全部 5 项主要问题与 4 项低优先级建议逐条整改，并在三轮独立跨模型审查（`code-reviewer`）与两轮质检（`verifier`）中一并清零复审检出的全部阻断与残余缺口。
