@@ -53,10 +53,12 @@ describe("LookupView 的接线", () => {
     expect(lookupView).toContain("onChoose={(code) => void pickTarget(code, choose, { closePicker, focusInput })}");
   });
 
-  it("阅读视图拿到两端语言、sourceRev 与原地重翻回调", () => {
+  it("阅读视图拿到两端语言、sourceRev、草稿暂存与原地重翻回调", () => {
     expect(lookupView).toContain("languages={longLang}");
     expect(lookupView).toContain("sourceRev={longSourceRev}");
-    expect(lookupView).toContain("onTranslate={(next) => void runLong(next, { inPlace: true })}");
+    expect(lookupView).toContain("savedDraft={longDraft?.rev === longSourceRev ? longDraft : null}");
+    expect(lookupView).toContain("onDraftChange={setLongDraft}");
+    expect(lookupView).toContain("onTranslate={(next, expectedSourceRev) => void runLong(next, { inPlace: true, expectedSourceRev })}");
   });
 
   it("窗口重新获焦时，焦点在原文编辑器里不抢回顶部输入框", () => {
@@ -108,13 +110,16 @@ describe("LongTextView 的接线", () => {
     expect(longTextView).toContain("AUTO_TRANSLATE_DELAY_MS");
   });
 
-  it("已收起或已过期的划词结果不计入学习排行（LongTextView 与 HistoryTextReview 同守）", () => {
+  it("已收起或已过期的划词结果不计入学习排行，且缓存重开与卸载均按展示语义处理（LongTextView 与 HistoryTextReview 同守）", () => {
     const historyTextReview = flat(historyTextReviewSource);
     for (const src of [longTextView, historyTextReview]) {
       const guardAt = src.indexOf("if (my !== glossSeq.current) return;");
       const recordAt = src.indexOf(".recordGlossStudy(");
+      const cacheHitAt = src.indexOf("if (cached) { recordGlossOnce(cached, term, context);");
       expect(guardAt).toBeGreaterThan(-1);
-      expect(recordAt).toBeGreaterThan(guardAt);
+      expect(recordAt).toBeGreaterThan(-1);
+      expect(cacheHitAt).toBeGreaterThan(-1);
+      expect(src).toContain("useEffect( () => () => { glossSeq.current += 1; }, [], );");
     }
     expect(longTextView).toContain("glossSeq.current += 1; setGloss(null); scrollSync.reset();");
   });

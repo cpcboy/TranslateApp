@@ -129,8 +129,14 @@ export function HistoryTextReview({
   const copyTimer = useRef<number | null>(null);
 
   const glossSeq = useRef(0);
-  const glossCache = useRef(new Map<string, WordGloss>());
+  const glossCache = useRef(new Map<string, { data: WordGloss; recorded: boolean }>());
   const glossOpen = useRef(false);
+  useEffect(
+    () => () => {
+      glossSeq.current += 1;
+    },
+    [],
+  );
   useEffect(() => {
     glossOpen.current = gloss !== null;
   }, [gloss]);
@@ -170,6 +176,22 @@ export function HistoryTextReview({
     if (leftRef.current && rightRef.current) scrollSync.hold(leftRef.current, rightRef.current);
   }, [studyState, studyOpen, scrollSync]);
 
+  const recordGlossOnce = useCallback((entry: { data: WordGloss; recorded: boolean }, term: string, context: string) => {
+    if (entry.recorded) return;
+    entry.recorded = true;
+    if (typeof api.recordGlossStudy === "function") {
+      void api
+        .recordGlossStudy({
+          term: entry.data.term || term,
+          pos: entry.data.pos,
+          gloss: entry.data.gloss,
+          note: entry.data.note,
+          context,
+        })
+        .catch(() => {});
+    }
+  }, []);
+
   const explain = useCallback(async (term: string, lang: string | null, context: string | null, x: number, y: number) => {
     const my = ++glossSeq.current;
     const opened = { text: term, lang, data: null, error: null, x, y };
@@ -180,26 +202,19 @@ export function HistoryTextReview({
     const cacheKey = `${term}\u0000${context}`;
     const cached = glossCache.current.get(cacheKey);
     if (cached) {
-      setGloss({ ...opened, lookup: true, data: cached });
+      recordGlossOnce(cached, term, context);
+      setGloss({ ...opened, lookup: true, data: cached.data });
       return;
     }
     setGloss({ ...opened, lookup: true });
     try {
       const data = await api.explainWord(term, context);
-      if (glossCache.current.size >= 50) glossCache.current.clear();
-      glossCache.current.set(cacheKey, data);
+      const existing = glossCache.current.get(cacheKey);
+      if (!existing && glossCache.current.size >= 50) glossCache.current.clear();
+      const entry = { data, recorded: existing?.recorded ?? false };
+      glossCache.current.set(cacheKey, entry);
       if (my !== glossSeq.current) return;
-      if (typeof api.recordGlossStudy === "function") {
-        void api
-          .recordGlossStudy({
-            term: data.term || term,
-            pos: data.pos,
-            gloss: data.gloss,
-            note: data.note,
-            context,
-          })
-          .catch(() => {});
-      }
+      recordGlossOnce(entry, term, context);
       setGloss((current) => (current ? { ...current, data } : current));
     } catch (err) {
       if (my !== glossSeq.current) return;
@@ -207,7 +222,7 @@ export function HistoryTextReview({
         current ? { ...current, error: String(err).replace(/^Error:\s*/, "") } : current,
       );
     }
-  }, []);
+  }, [recordGlossOnce]);
 
   const notEnglish = languages?.source_confident === false && savedStudy !== null && !savedStudy.notes.english;
   const sourceCode = notEnglish ? null : (languages?.source?.code ?? null);

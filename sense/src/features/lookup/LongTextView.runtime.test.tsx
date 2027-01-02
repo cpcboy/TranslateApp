@@ -115,11 +115,13 @@ let arrived = true;
 let translation = "译文";
 let source = "";
 let sourceRev = 0;
+let savedDraft: { rev: number; text: string; pending: boolean } | null = null;
 let confident = true;
 let busy = false;
 let round = 0;
 let tree: ReactNode;
 const onTranslate = vi.fn();
+const onDraftChange = vi.fn();
 const onStop = vi.fn();
 const onRetry = vi.fn();
 const onBack = vi.fn();
@@ -129,7 +131,19 @@ const paint = () => {
     rt.idx = 0;
     rt.dirty = false;
     const languages: LanguagePair | null = arrived ? { source: known ? en : null, source_confident: confident, target: zh } : null;
-    const props = { source, sourceRev, languages, text: translation, busy, truncated: false, incomplete: null, error: null, autoTarget: true };
+    const props = {
+      source,
+      sourceRev,
+      savedDraft,
+      onDraftChange,
+      languages,
+      text: translation,
+      busy,
+      truncated: false,
+      incomplete: null,
+      error: null,
+      autoTarget: true,
+    };
     tree = LongTextView({ ...props, onStop, onRetry, onTranslate, onBack });
     for (const run of rt.effects.splice(0)) run();
   } while (rt.dirty);
@@ -171,6 +185,7 @@ beforeEach(() => {
   round += 1;
   source = `He go home ${round}.`;
   sourceRev = 0;
+  savedDraft = null;
   confident = true;
   busy = false;
   known = true;
@@ -181,6 +196,7 @@ beforeEach(() => {
   Object.assign(rt, { cells: [], effects: [], dirty: false });
   lib.fetchStudyNotes.mockReset();
   onTranslate.mockReset();
+  onDraftChange.mockReset();
   onStop.mockReset();
   onRetry.mockReset();
   onBack.mockReset();
@@ -605,7 +621,7 @@ describe("原文实时编辑", () => {
       vi.advanceTimersByTime(799);
       expect(onTranslate).not.toHaveBeenCalled();
       vi.advanceTimersByTime(1);
-      expect(onTranslate).toHaveBeenCalledExactlyOnceWith("He goes home.");
+      expect(onTranslate).toHaveBeenCalledExactlyOnceWith("He goes home.", 0);
     } finally {
       vi.useRealTimers();
     }
@@ -627,7 +643,7 @@ describe("原文实时编辑", () => {
       vi.advanceTimersByTime(799);
       expect(onTranslate).not.toHaveBeenCalled();
       vi.advanceTimersByTime(1);
-      expect(onTranslate).toHaveBeenCalledExactlyOnceWith("你好世界");
+      expect(onTranslate).toHaveBeenCalledExactlyOnceWith("你好世界", 0);
     } finally {
       vi.useRealTimers();
     }
@@ -647,7 +663,7 @@ describe("原文实时编辑", () => {
         preventDefault,
       });
       expect(preventDefault).toHaveBeenCalledTimes(1);
-      expect(onTranslate).toHaveBeenCalledExactlyOnceWith("He goes home now.");
+      expect(onTranslate).toHaveBeenCalledExactlyOnceWith("He goes home now.", 0);
       vi.advanceTimersByTime(1000);
       expect(onTranslate).toHaveBeenCalledTimes(1);
 
@@ -655,7 +671,7 @@ describe("原文实时编辑", () => {
       const btn = buttonNamed(0, "翻译");
       expect(btn).toBeDefined();
       (btn?.props.onClick as () => void)();
-      expect(onTranslate).toHaveBeenLastCalledWith("She goes home now.");
+      expect(onTranslate).toHaveBeenLastCalledWith("She goes home now.", 0);
       expect(onTranslate).toHaveBeenCalledTimes(2);
       vi.advanceTimersByTime(1000);
       expect(onTranslate).toHaveBeenCalledTimes(2);
@@ -803,7 +819,7 @@ describe("原文实时编辑", () => {
       typeSource("Hello back.");
       (buttonNamed(0, "翻译")?.props.onClick as () => void)();
       expect(onTranslate).toHaveBeenCalledTimes(1);
-      expect(onTranslate).toHaveBeenLastCalledWith("Hello back.");
+      expect(onTranslate).toHaveBeenLastCalledWith("Hello back.", 0);
       typeSource("Hello back. ");
       source = "Hello back.";
       busy = true;
@@ -816,7 +832,7 @@ describe("原文实时编辑", () => {
       typeSource("Alpha again.");
       (buttonNamed(0, "翻译")?.props.onClick as () => void)();
       expect(onTranslate).toHaveBeenCalledTimes(2);
-      expect(onTranslate).toHaveBeenLastCalledWith("Alpha again.");
+      expect(onTranslate).toHaveBeenLastCalledWith("Alpha again.", 0);
       typeSource(source); // 撤回成上一版 source ("Hello back.")
       source = "Alpha again.";
       busy = true;
@@ -826,7 +842,7 @@ describe("原文实时编辑", () => {
       expect(onTranslate).toHaveBeenCalledTimes(2);
       vi.advanceTimersByTime(1);
       expect(onTranslate).toHaveBeenCalledTimes(3);
-      expect(onTranslate).toHaveBeenLastCalledWith("Hello back.");
+      expect(onTranslate).toHaveBeenLastCalledWith("Hello back.", 0);
       expect(initial.length).toBeGreaterThan(0);
     } finally {
       vi.useRealTimers();
@@ -864,7 +880,7 @@ describe("原文实时编辑", () => {
     expect(retryBtn).toBeDefined();
     (retryBtn?.props.onClick as () => void)();
     renderError();
-    expect(onTranslate).toHaveBeenCalledExactlyOnceWith(source);
+    expect(onTranslate).toHaveBeenCalledExactlyOnceWith(source, 0);
     expect(sourceEditor()?.props.value).toBe(source);
   });
 
@@ -903,6 +919,208 @@ describe("原文实时编辑", () => {
       answer2({ term: "goes", pos: "v.", gloss: "去", note: "" });
       await refresh();
       expect(recordSpy).not.toHaveBeenCalled();
+
+      // P2-05：重新选刚才被收起但已进缓存的词，0 次新请求、恰好计入 1 次排行；第三次不再重复计
+      explainWord.mockClear();
+      area.value = source;
+      area.selectionStart = 3;
+      area.selectionEnd = 5; // "go"
+      fire("mousedown", { target: area, button: 0 });
+      (sourceEditor()?.props.onSelect as () => void)();
+      fire("mouseup", { clientX: 10, clientY: 20, detail: 1 });
+      paint();
+      expect(explainWord).not.toHaveBeenCalled();
+      expect(recordSpy).toHaveBeenCalledTimes(1);
+      fire("mousedown", { target: area, button: 0 });
+      (sourceEditor()?.props.onSelect as () => void)();
+      fire("mouseup", { clientX: 10, clientY: 20, detail: 1 });
+      paint();
+      expect(recordSpy).toHaveBeenCalledTimes(1);
+
+      // P2-05：卸载时递增 glossSeq，迟到释义不得写入排行
+      let answer3: (value: object) => void = () => {};
+      explainWord.mockReturnValue(new Promise((resolve) => (answer3 = resolve as typeof answer3)));
+      area.value = "Try another word.";
+      area.selectionStart = 4;
+      area.selectionEnd = 11; // "another"
+      fire("mousedown", { target: area, button: 0 });
+      (sourceEditor()?.props.onSelect as () => void)();
+      fire("mouseup", { clientX: 10, clientY: 20, detail: 1 });
+      paint();
+      for (const cell of rt.cells) {
+        if (typeof cell.off === "function") (cell.off as () => void)();
+      }
+      answer3({ term: "another", pos: "det.", gloss: "另一个", note: "" });
+      await refresh();
+      expect(recordSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      recordSpy.mockRestore();
+    }
+  });
+
+  it("P1-02：切走再切回恢复未发送草稿与防抖；清空/停止后的草稿恢复但不自动重翻", async () => {
+    await open();
+    vi.useFakeTimers();
+    try {
+      typeSource("Restored pending edit.");
+      expect(onDraftChange).toHaveBeenLastCalledWith({ rev: 0, text: "Restored pending edit.", pending: true });
+
+      // 模拟切走标签页（先跑 unmount cleanup）并重新挂载：pending=true 时恢复并补发 1 次
+      const unmount = () => {
+        for (const cell of rt.cells) {
+          if (typeof cell.off === "function") (cell.off as () => void)();
+        }
+        Object.assign(rt, { cells: [], effects: [], dirty: false });
+      };
+      unmount();
+      savedDraft = { rev: 0, text: "Restored pending edit.", pending: true };
+      paint();
+      expect(sourceEditor()?.props.value).toBe("Restored pending edit.");
+      vi.advanceTimersByTime(799);
+      expect(onTranslate).not.toHaveBeenCalled();
+      vi.advanceTimersByTime(1);
+      expect(onTranslate).toHaveBeenCalledExactlyOnceWith("Restored pending edit.", 0);
+
+      // 模拟点「停止」后切走再切回：保留草稿但不自动发请求
+      unmount();
+      savedDraft = { rev: 0, text: "Stopped edit.", pending: false };
+      paint();
+      expect(sourceEditor()?.props.value).toBe("Stopped edit.");
+      vi.advanceTimersByTime(1000);
+      expect(onTranslate).toHaveBeenCalledTimes(1);
+
+      // 模拟清空后切走再切回：保持空串且不发请求
+      unmount();
+      savedDraft = { rev: 0, text: "", pending: false };
+      paint();
+      expect(sourceEditor()?.props.value).toBe("");
+      vi.advanceTimersByTime(1000);
+      expect(onTranslate).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("输入法组字期间点「翻译」不发送，焦点不在原文编辑器时 ⌘⇧D 不重开旧选区", async () => {
+    await open();
+    typeSource("hanyi");
+    (sourceEditor()?.props.onCompositionStart as () => void)();
+    (buttonNamed(0, "翻译")?.props.onClick as () => void)();
+    expect(onTranslate).not.toHaveBeenCalled();
+
+    const areaRef = sourceEditor()?.props.ref as { current: Record<string, unknown> | null };
+    areaRef.current = { value: source, selectionStart: 3, selectionEnd: 5, blur: vi.fn(), getBoundingClientRect: () => ({ left: 10, top: 20 }) };
+    page.activeElement = { tagName: "TEXTAREA" }; // 模拟焦点在顶部输入框
+    page.selection = null;
+    explainWord.mockClear();
+    fire("keydown", { key: "D", metaKey: true, shiftKey: true, preventDefault: vi.fn() });
+    expect(explainWord).not.toHaveBeenCalled();
+  });
+
+  it("P1-C：切页重挂载后收到原地回显 B 不冲掉新草稿 B2；A→B 提交期间撤回 A 仍保持 pending 草稿并补发", async () => {
+    await open();
+    vi.useFakeTimers();
+    try {
+      const unmount = () => {
+        for (const cell of rt.cells) {
+          if (typeof cell.off === "function") (cell.off as () => void)();
+        }
+        Object.assign(rt, { cells: [], effects: [], dirty: false });
+      };
+
+      // Case 1: 重挂载带有 savedDraft=B2，此时回显 B 到达不得把 B2 冲回 B
+      unmount();
+      savedDraft = { rev: 0, text: "Draft B2.", pending: true };
+      paint();
+      source = "Submitted B.";
+      busy = true;
+      translation = "";
+      paint();
+      expect(sourceEditor()?.props.value).toBe("Draft B2.");
+      vi.advanceTimersByTime(800);
+      expect(onTranslate).toHaveBeenCalledExactlyOnceWith("Draft B2.", 0);
+
+      // Case 2: A→B 提交后立刻撤回成 A，onDraftChange 必须仍保留 pending=true（不能清为 null）
+      onDraftChange.mockClear();
+      onTranslate.mockClear();
+      typeSource("Edit B again.");
+      (buttonNamed(0, "翻译")?.props.onClick as () => void)();
+      onDraftChange.mockClear();
+      typeSource(source); // 撤回成当前 source ("Submitted B.")，此时 localSubmitsRef 仍有 "Edit B again."
+      expect(onDraftChange).toHaveBeenLastCalledWith({ rev: 0, text: source, pending: true });
+
+      // 回显到达后补挂防抖并再次同步 store 草稿，切走再切回仍能自动重翻
+      const prevSource = source;
+      source = "Edit B again.";
+      busy = true;
+      translation = "";
+      paint();
+      expect(onDraftChange).toHaveBeenLastCalledWith({ rev: 0, text: prevSource, pending: true });
+      vi.advanceTimersByTime(800);
+      expect(onTranslate).toHaveBeenLastCalledWith(prevSource, 0);
+
+      // Case 3 (Round 2 residual): A→B→A 撤回后切页返回时，source 仍为 A 且 savedDraft={rev:0,text:"A",pending:true}，
+      // 挂载 effect 不得把 savedDraft 清成 null，随后迟到的 B 回显不得把草稿覆盖成 B，800ms 后重翻 A
+      unmount();
+      source = "Original A.";
+      busy = true;
+      translation = "";
+      savedDraft = { rev: 0, text: "Original A.", pending: true };
+      onDraftChange.mockClear();
+      onTranslate.mockClear();
+      paint();
+      expect(onDraftChange).not.toHaveBeenCalledWith(null);
+      expect(sourceEditor()?.props.value).toBe("Original A.");
+      source = "Late echo B.";
+      paint();
+      expect(sourceEditor()?.props.value).toBe("Original A.");
+      vi.advanceTimersByTime(799);
+      expect(onTranslate).not.toHaveBeenCalled();
+      vi.advanceTimersByTime(1);
+      expect(onTranslate).toHaveBeenCalledExactlyOnceWith("Original A.", 0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("P2-1：并发划词乱序返回时，迟到的旧回复不得把 recorded 重置为 false", async () => {
+    const recordSpy = vi.spyOn(api, "recordGlossStudy").mockResolvedValue(true);
+    try {
+      await open();
+      let resolveFirst: (value: object) => void = () => {};
+      let resolveSecond: (value: object) => void = () => {};
+      explainWord
+        .mockReturnValueOnce(new Promise((resolve) => (resolveFirst = resolve as typeof resolveFirst)))
+        .mockReturnValueOnce(new Promise((resolve) => (resolveSecond = resolve as typeof resolveSecond)));
+
+      const areaRef = sourceEditor()?.props.ref as { current: Record<string, unknown> | null };
+      const area = { value: source, selectionStart: 3, selectionEnd: 5, blur: vi.fn(), getBoundingClientRect: () => ({ left: 10, top: 20 }) };
+      areaRef.current = area;
+      const selectGo = () => {
+        fire("mousedown", { target: area, button: 0 });
+        (sourceEditor()?.props.onSelect as () => void)();
+        fire("mouseup", { clientX: 10, clientY: 20, detail: 1 });
+        paint();
+      };
+
+      selectGo(); // req 1
+      fire("keydown", { key: "Escape", isComposing: false, keyCode: 27, preventDefault: vi.fn(), stopImmediatePropagation: vi.fn() });
+      paint();
+      selectGo(); // req 2
+
+      // req 2 先返回 -> 缓存为 recorded: true 并计 1 次
+      resolveSecond({ term: "go", pos: "v.", gloss: "去2", note: "" });
+      await refresh();
+      expect(recordSpy).toHaveBeenCalledTimes(1);
+
+      // req 1 后返回 -> 不得把缓存重置回 recorded: false
+      resolveFirst({ term: "go", pos: "v.", gloss: "去1", note: "" });
+      await refresh();
+      expect(recordSpy).toHaveBeenCalledTimes(1);
+
+      // 第 3 次打开直接命中缓存 -> 不得再计第 2 次
+      selectGo();
+      expect(recordSpy).toHaveBeenCalledTimes(1);
     } finally {
       recordSpy.mockRestore();
     }

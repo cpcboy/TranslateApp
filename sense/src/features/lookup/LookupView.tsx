@@ -31,11 +31,13 @@ export function LookupView({ onOpenSettings }: { onOpenSettings: () => void }) {
     meta,
     longSource,
     longSourceRev,
+    longDraft,
     longText,
     longBusy,
     longTruncated,
     longIncomplete,
     longLang,
+    setLongDraft,
     run,
     runLong,
     cancelLong,
@@ -191,6 +193,8 @@ export function LookupView({ onOpenSettings }: { onOpenSettings: () => void }) {
           <LongTextView
             source={longSource}
             sourceRev={longSourceRev}
+            savedDraft={longDraft?.rev === longSourceRev ? longDraft : null}
+            onDraftChange={setLongDraft}
             text={longText}
             busy={longBusy}
             truncated={longTruncated}
@@ -200,7 +204,7 @@ export function LookupView({ onOpenSettings }: { onOpenSettings: () => void }) {
             autoTarget={pref === AUTO}
             onStop={() => void cancelLong()}
             onRetry={() => void runLong(longSource)}
-            onTranslate={(next) => void runLong(next, { inPlace: true })}
+            onTranslate={(next, expectedSourceRev) => void runLong(next, { inPlace: true, expectedSourceRev })}
             onBack={() => reset()}
           />
         ) : error ? (

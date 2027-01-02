@@ -21,6 +21,14 @@ export type LookupMeta = {
   totalMs: number;
 };
 
+export type LongDraft = {
+  /** 该草稿所属的文档版本；只有与当前 `sourceRev` 匹配时才恢复 */
+  rev: number;
+  text: string;
+  /** 切走标签页前是否还有待自动翻译的防抖任务 */
+  pending: boolean;
+};
+
 type LookupState = {
   status: LookupStatus;
   query: string;
@@ -35,9 +43,10 @@ type LookupState = {
   correction: Correction | null;
   error: LookupError | null;
   meta: LookupMeta | null;
-  /** 长文模式：原文、外部更新计数、流式译文、是否还在生成 */
+  /** 长文模式：原文、外部更新计数、暂存草稿、流式译文、是否还在生成 */
   longSource: string | null;
   longSourceRev: number;
+  longDraft: LongDraft | null;
   longText: string;
   longBusy: boolean;
   longTruncated: boolean;
@@ -45,8 +54,9 @@ type LookupState = {
   longIncomplete: string | null;
   /** 这一篇的原文语言与目标语言（翻译一开始 Rust 就发来）；还没到为 null */
   longLang: LanguagePair | null;
+  setLongDraft: (draft: LongDraft | null) => void;
   run: (word: string) => Promise<void>;
-  runLong: (text: string, options?: { inPlace?: boolean }) => Promise<void>;
+  runLong: (text: string, options?: { inPlace?: boolean; expectedSourceRev?: number }) => Promise<void>;
   cancelLong: () => Promise<void>;
   reset: () => void;
 };
@@ -63,6 +73,7 @@ const empty = {
   error: null,
   meta: null,
   longSource: null,
+  longDraft: null as LongDraft | null,
   longText: "",
   longBusy: false,
   longTruncated: false,
@@ -102,32 +113,63 @@ export const useLookup = create<LookupState>((set, get) => ({
   ...empty,
   longSourceRev: sourceRev,
 
-  runLong: async (raw: string, options?: { inPlace?: boolean }) => {
+  setLongDraft: (draft) => {
+    if (draft !== null && draft.rev !== sourceRev) return;
+    set({ longDraft: draft });
+  },
+
+  runLong: async (raw: string, options?: { inPlace?: boolean; expectedSourceRev?: number }) => {
     const text = raw.trim();
     if (!text) return;
+    // 旧文档的防抖/快捷提交不得越过新文档推进 epoch 或打断取消中的换篇
+    if (options?.inPlace && options.expectedSourceRev !== undefined && options.expectedSourceRev !== sourceRev) {
+      return;
+    }
 
-    // 先领号再停掉上一条：等待 cancelTranslate 期间如果又来了新调用或 reset，旧调用直接让位
+    // 先领号并在外部换篇时同步切换 longSource / longSourceRev / 清空草稿，再停掉上一条：
+    // 等待 cancelTranslate 期间旧定时器立刻失效，且点「停止」不会丢掉已经清空出顶部输入框的新文章 D；
+    // 原地编辑仍等 cancelTranslate 完成再落盘 longSource，以便取消时保留上一版原文
+    const wasBusy = get().longBusy;
     const my = ++epoch;
-    await stopLongIfBusy(get().longBusy);
-    if (my !== epoch || my <= cancelledEpoch) return;
-    if (!options?.inPlace) sourceRev += 1;
     const requestId = `long-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
-    set({
-      ...empty,
-      status: "loading",
-      query: text.slice(0, 24),
-      longSource: text,
-      longSourceRev: sourceRev,
-      longBusy: true,
-    });
+    if (!options?.inPlace) {
+      sourceRev += 1;
+      set({
+        ...empty,
+        status: "loading",
+        query: text.slice(0, 24),
+        longSource: text,
+        longSourceRev: sourceRev,
+        longDraft: null,
+        longBusy: true,
+      });
+    }
+    await stopLongIfBusy(wasBusy);
+    if (my !== epoch || my <= cancelledEpoch) return;
+    if (options?.inPlace) {
+      const currentDraft = get().longDraft;
+      const keptDraft =
+        currentDraft && currentDraft.rev === sourceRev && currentDraft.text.trim() !== text
+          ? currentDraft
+          : null;
+      set({
+        ...empty,
+        status: "loading",
+        query: text.slice(0, 24),
+        longSource: text,
+        longSourceRev: sourceRev,
+        longDraft: keptDraft,
+        longBusy: true,
+      });
+    }
 
     // 增量按 60ms 合流：8192 token 的输出如果每片都 setState，右栏会卡成幻灯片
     let buffer = "";
     let pending: ReturnType<typeof setTimeout> | null = null;
     const flush = () => {
       pending = null;
-      // 旧请求的定时器可能在新请求开始后才触发，不能把旧片段写进新状态
-      if (my !== epoch || !buffer) return;
+      // 旧请求的定时器或已被「停止」的请求可能稍后才触发，不能写回 streaming 顶掉已完成态
+      if (my !== epoch || my <= cancelledEpoch || !buffer) return;
       const chunk = buffer;
       buffer = "";
       set((state) => ({ longText: state.longText + chunk, status: "streaming" }));
@@ -137,7 +179,7 @@ export const useLookup = create<LookupState>((set, get) => ({
     const unlisten = await listen<{ request_id: string; text: string }>(
       "sense://longtext-delta",
       (event) => {
-        if (my !== epoch || event.payload.request_id !== requestId) return;
+        if (my !== epoch || my <= cancelledEpoch || event.payload.request_id !== requestId) return;
         buffer += event.payload.text;
         if (pending === null) pending = setTimeout(flush, 60);
       },
@@ -163,16 +205,17 @@ export const useLookup = create<LookupState>((set, get) => ({
       if (my !== epoch) return;
       flush();
       const resolvedLang = parsePair(result) ?? get().longLang;
+      const incomplete = result.incomplete ?? (my <= cancelledEpoch ? "你点了停止" : null);
       set({
         status: "done",
         longText: result.text,
         longTruncated: result.truncated,
-        longIncomplete: result.incomplete,
+        longIncomplete: incomplete,
         longLang: resolvedLang,
         longBusy: false,
       });
       // 只有写完且有内容才进学习历史（用户点停止或中途异常中断的不污染 100 条复习记录）
-      if (!result.incomplete && result.text.trim().length > 0 && typeof api.saveHistory === "function") {
+      if (!incomplete && result.text.trim().length > 0 && typeof api.saveHistory === "function") {
         void api
           .saveHistory(
             buildTextHistoryInput({
@@ -188,7 +231,7 @@ export const useLookup = create<LookupState>((set, get) => ({
           })
           .catch(() => {});
       }
-      if (!result.incomplete && result.text.trim().length > 0 && typeof api.recordTextStudy === "function") {
+      if (!incomplete && result.text.trim().length > 0 && typeof api.recordTextStudy === "function") {
         void api
           .recordTextStudy(
             buildTextStudyInput({
@@ -200,7 +243,7 @@ export const useLookup = create<LookupState>((set, get) => ({
           .catch(() => {});
       }
     } catch (err) {
-      if (my !== epoch) return;
+      if (my !== epoch || my <= cancelledEpoch) return;
       // 断流前已收到、还在合流缓冲里的部分也要上屏；界面会把它标成「不完整」
       flush();
       set({
@@ -230,17 +273,17 @@ export const useLookup = create<LookupState>((set, get) => ({
     // 照常往下走会把一篇完整的译文标成「不完整」，还跳过学习笔记
     if (!get().longBusy) return;
     cancelledEpoch = epoch;
-    // 先把「不完整」记上再通知后端：translate_text 要等后端看到取消位才返回，
-    // 这段空档里 longBusy 已经是 false。「不完整」没记上的话，界面会以为译文是完整的，
-    // 学习笔记就会对着被放弃的译文白白发一次请求。后端返回的结果会覆盖它（同样是「你点了停止」）
-    set({ longBusy: false, longIncomplete: "你点了停止" });
+    // 先把「不完整」记上并退出 loading/streaming，再通知后端：
+    // 若 runLong 正在等待 cancelTranslate 或事件订阅而直接早退，顶栏「查询中」也不会永久卡住
+    set({ status: "done", longBusy: false, longIncomplete: "你点了停止" });
     await api.cancelTranslate().catch(() => {});
   },
 
   reset: () => {
     void stopLongIfBusy(get().longBusy);
     epoch += 1;
-    set({ ...empty });
+    sourceRev += 1;
+    set({ ...empty, longSourceRev: sourceRev });
   },
 
   run: async (rawWord: string) => {
@@ -249,9 +292,10 @@ export const useLookup = create<LookupState>((set, get) => ({
 
     void stopLongIfBusy(get().longBusy);
     const my = ++epoch;
+    sourceRev += 1;
     // 重试会换新的 requestId：第一轮迟到的增量带的是旧 id，混不进第二轮的预览
     let requestId = newRequestId();
-    set({ ...empty, status: "loading", query: word });
+    set({ ...empty, status: "loading", query: word, longSourceRev: sourceRev });
 
     let buffer = "";
     let attemptStart = performance.now();

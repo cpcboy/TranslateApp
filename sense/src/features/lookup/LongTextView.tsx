@@ -1,6 +1,7 @@
 import { useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { api, type LanguagePair, type WordGloss } from "../../lib/ipc";
 import { confirmedSourceCode, paneTitles } from "../../lib/languages";
+import type { LongDraft } from "../../lib/store";
 import type { StudyIssue } from "../../lib/studyNotes";
 import { UiScaleContext } from "../../lib/uiScaleContext";
 import {
@@ -119,6 +120,8 @@ type GlossState = {
 export function LongTextView({
   source,
   sourceRev = 0,
+  savedDraft = null,
+  onDraftChange,
   text,
   busy,
   truncated,
@@ -134,6 +137,9 @@ export function LongTextView({
   source: string;
   /** 外部提交/切换新原文时递增；左栏原地编辑重新翻译时不变 */
   sourceRev?: number;
+  /** 切换标签页后恢复的未发送草稿（与 `sourceRev` 匹配时生效） */
+  savedDraft?: LongDraft | null;
+  onDraftChange?: (draft: LongDraft | null) => void;
   text: string;
   busy: boolean;
   truncated: boolean;
@@ -146,11 +152,12 @@ export function LongTextView({
   autoTarget: boolean;
   onStop: () => void;
   onRetry: () => void;
-  /** 左栏原文编辑后触发重新翻译 */
-  onTranslate?: (text: string) => void;
+  /** 左栏原文编辑后触发重新翻译（带发起时的文档版本，避免过期任务越过换篇） */
+  onTranslate?: (text: string, expectedSourceRev: number) => void;
   onBack: () => void;
 }) {
-  const [draft, setDraft] = useState(source);
+  const initialDraft = savedDraft && savedDraft.rev === sourceRev ? savedDraft : null;
+  const [draft, setDraft] = useState(initialDraft ? initialDraft.text : source);
   const [copied, setCopied] = useState<"source" | "target" | null>(null);
   const [gloss, setGloss] = useState<GlossState>(null);
   // 界面缩放倍数：划词浮层是 fixed 定位，要靠它把视口坐标换算回 zoom 里的长度
@@ -160,11 +167,13 @@ export function LongTextView({
   const mirrorRef = useRef<HTMLDivElement>(null);
   const draftRef = useRef(draft);
   const latestSourceRef = useRef(source);
-  const triggerTranslateRef = useRef<(raw?: string) => void>(() => {});
+  const triggerTranslateRef = useRef<(raw?: string, rev?: number) => void>(() => {});
   const composingRef = useRef(false);
+  const autoPausedRef = useRef(Boolean(initialDraft && !initialDraft.pending));
   const debounceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const localSubmitsRef = useRef<string[]>([]);
   const lastSyncedSourceRef = useRef(source);
+  const lastEffectSourceRef = useRef(source);
   const lastSourceRevRef = useRef(sourceRev);
   const skipLeftScrollResetRef = useRef(false);
 
@@ -178,6 +187,26 @@ export function LongTextView({
     }
   }, []);
 
+  const syncStoreDraft = useCallback(
+    (next: string, pending: boolean) => {
+      if (!onDraftChange) return;
+      // 若仍有挂起的原地提交（如 A→B 等待取消时撤回 A），不能清掉草稿，否则切页会丢掉 A
+      if (next === latestSourceRef.current && localSubmitsRef.current.length === 0) {
+        onDraftChange(null);
+      } else {
+        onDraftChange({
+          rev: lastSourceRevRef.current,
+          text: next,
+          pending:
+            !autoPausedRef.current &&
+            !composingRef.current &&
+            (pending || (localSubmitsRef.current.length > 0 && next.trim().length > 0)),
+        });
+      }
+    },
+    [onDraftChange],
+  );
+
   // 区分「外部换篇」与「左栏原地编辑提交后的回显」：
   // 外部换篇时覆盖草稿并重置左栏滚动；原地回显时不冲掉用户继续敲的新字、也不把左栏拉回顶部
   if (sourceRev !== lastSourceRevRef.current) {
@@ -185,6 +214,7 @@ export function LongTextView({
     lastSyncedSourceRef.current = source;
     localSubmitsRef.current = [];
     skipLeftScrollResetRef.current = false;
+    autoPausedRef.current = false;
     if (debounceTimerRef.current !== null) {
       clearTimeout(debounceTimerRef.current);
       debounceTimerRef.current = null;
@@ -195,14 +225,17 @@ export function LongTextView({
     }
   } else if (source !== lastSyncedSourceRef.current) {
     const hit = localSubmitsRef.current.indexOf(source);
-    if (hit >= 0) {
-      localSubmitsRef.current.splice(0, hit + 1);
+    // 同一 sourceRev 下的外部换篇一定会递增 sourceRev 并清空 savedDraft；
+    // 若切页重挂载后 localSubmitsRef 已清空但 savedDraft 仍在，同样视为原地回显，避免冲掉更新的 B2 草稿
+    if (hit >= 0 || (savedDraft !== null && savedDraft.rev === sourceRev)) {
+      if (hit >= 0) localSubmitsRef.current.splice(0, hit + 1);
       lastSyncedSourceRef.current = source;
       skipLeftScrollResetRef.current = true;
     } else {
       lastSyncedSourceRef.current = source;
       localSubmitsRef.current = [];
       skipLeftScrollResetRef.current = false;
+      autoPausedRef.current = false;
       if (debounceTimerRef.current !== null) {
         clearTimeout(debounceTimerRef.current);
         debounceTimerRef.current = null;
@@ -249,8 +282,14 @@ export function LongTextView({
 
   // 划词请求的序号：连续选词时，先发的请求后返回，不能盖掉后选的那个词的浮层
   const glossSeq = useRef(0);
-  // 同一个词 + 同一段上下文，再选一次直接用上次的答案，不再花一次请求
-  const glossCache = useRef(new Map<string, WordGloss>());
+  // 同一个词 + 同一段上下文，再选一次直接用上次的答案，不再花一次请求；recorded 标记是否已因展示而计入排行
+  const glossCache = useRef(new Map<string, { data: WordGloss; recorded: boolean }>());
+  useEffect(
+    () => () => {
+      glossSeq.current += 1;
+    },
+    [],
+  );
 
   // 两栏的滚动位置只归用户：译文边出边长、写完、中断，都不许替他滚（以前右栏自动跟到底，还带着左栏一起跑，没法读）。
   // 唯一的例外是新开始一次翻译（译文还是空的）：两栏回到开头，不留着上一篇的位置（左栏原地编辑时不拉回顶部）
@@ -273,8 +312,10 @@ export function LongTextView({
   }, []);
 
   const triggerTranslate = useCallback(
-    (raw?: string) => {
+    (raw?: string, expectedRev?: number) => {
       clearDebounce();
+      const rev = expectedRev ?? lastSourceRevRef.current;
+      if (rev !== lastSourceRevRef.current) return;
       const trimmed = (raw ?? draftRef.current).trim();
       if (!trimmed) return;
       if (trimmed !== latestSourceRef.current) {
@@ -282,7 +323,7 @@ export function LongTextView({
         localSubmitsRef.current.push(trimmed);
       }
       skipLeftScrollResetRef.current = true;
-      if (onTranslate) onTranslate(trimmed);
+      if (onTranslate) onTranslate(trimmed, rev);
       else onRetry();
     },
     [clearDebounce, onTranslate, onRetry],
@@ -292,67 +333,101 @@ export function LongTextView({
   const scheduleAutoTranslate = useCallback(
     (next: string) => {
       clearDebounce();
+      const rev = lastSourceRevRef.current;
       if (composingRef.current || !shouldAutoTranslate(next, latestSourceRef.current)) return;
       debounceTimerRef.current = setTimeout(() => {
         debounceTimerRef.current = null;
+        if (rev !== lastSourceRevRef.current) return;
         const latestDraft = draftRef.current;
         if (composingRef.current || !shouldAutoTranslate(latestDraft, latestSourceRef.current)) return;
-        triggerTranslateRef.current(latestDraft);
+        triggerTranslateRef.current(latestDraft, rev);
       }, AUTO_TRANSLATE_DELAY_MS);
     },
     [clearDebounce],
   );
 
-  // 原地提交的回显到达后，重新核对草稿与最新 source：
+  // 原地提交的回显到达后，或切回标签页恢复待翻译草稿时，重新核对草稿与最新 source：
   // 已一致（如仅多了尾随空格）就清掉旧定时器防重复付费；
-  // 等待 cancelTranslate 期间被撤回成旧原文（A→B→A）则补挂防抖，避免左右两栏永久错位
+  // 等待 cancelTranslate 期间被撤回成旧原文（A→B→A）或从其他标签页切回，则补挂防抖。
+  // 仅在 source 真正变化时才清掉已一致的 store 草稿，避免重挂载（如 A→B→A 切页返回等待 B 回显）误清 savedDraft
   useEffect(() => {
+    const sourceChanged = lastEffectSourceRef.current !== source;
+    lastEffectSourceRef.current = source;
     const currentDraft = draftRef.current;
     if (!shouldAutoTranslate(currentDraft, source)) {
       clearDebounce();
-    } else if (debounceTimerRef.current === null && !composingRef.current) {
-      scheduleAutoTranslate(currentDraft);
+      if (sourceChanged && currentDraft === source && localSubmitsRef.current.length === 0) onDraftChange?.(null);
+    } else if (!autoPausedRef.current && !composingRef.current) {
+      syncStoreDraft(currentDraft, true);
+      if (debounceTimerRef.current === null) scheduleAutoTranslate(currentDraft);
     }
-  }, [source, clearDebounce, scheduleAutoTranslate]);
+  }, [source, clearDebounce, scheduleAutoTranslate, syncStoreDraft, onDraftChange]);
 
   const handleSourceChange = useCallback(
     (next: string) => {
+      autoPausedRef.current = false;
       draftRef.current = next;
       setDraft(next);
       dismissGloss();
+      syncStoreDraft(next, !composingRef.current && shouldAutoTranslate(next, latestSourceRef.current));
       scheduleAutoTranslate(next);
     },
-    [dismissGloss, scheduleAutoTranslate],
+    [dismissGloss, syncStoreDraft, scheduleAutoTranslate],
   );
 
   const retryFromNotice = useCallback(() => {
     if (!draftRef.current.trim()) {
+      autoPausedRef.current = false;
       draftRef.current = latestSourceRef.current;
       setDraft(latestSourceRef.current);
+      onDraftChange?.(null);
       triggerTranslate(latestSourceRef.current);
       return;
     }
     triggerTranslate(draftRef.current);
-  }, [triggerTranslate]);
+  }, [onDraftChange, triggerTranslate]);
 
   const handleCompositionStart = useCallback(() => {
     composingRef.current = true;
     dismissGloss();
     clearDebounce();
-  }, [clearDebounce, dismissGloss]);
+    syncStoreDraft(draftRef.current, false);
+  }, [clearDebounce, dismissGloss, syncStoreDraft]);
 
   const handleCompositionEnd = useCallback(
     (value: string) => {
       composingRef.current = false;
+      autoPausedRef.current = false;
+      syncStoreDraft(value, shouldAutoTranslate(value, latestSourceRef.current));
       scheduleAutoTranslate(value);
     },
-    [scheduleAutoTranslate],
+    [syncStoreDraft, scheduleAutoTranslate],
   );
 
   const handleStop = useCallback(() => {
+    autoPausedRef.current = true;
+    localSubmitsRef.current = [];
     clearDebounce();
+    syncStoreDraft(draftRef.current, false);
     onStop();
-  }, [clearDebounce, onStop]);
+  }, [clearDebounce, syncStoreDraft, onStop]);
+
+  /** 仅在释义真正展示给用户时计入一次学习排行（缓存命中后若之前未计入，本次补记一次） */
+  const recordGlossOnce = useCallback((entry: { data: WordGloss; recorded: boolean }, term: string, context: string) => {
+    if (entry.recorded) return;
+    entry.recorded = true;
+    if (typeof api.recordGlossStudy === "function") {
+      void api
+        .recordGlossStudy({
+          term: entry.data.term || term,
+          pos: entry.data.pos,
+          gloss: entry.data.gloss,
+          note: entry.data.note,
+          context,
+        })
+        .catch(() => {});
+    }
+  }, []);
 
   /** 打开浮层：鼠标划选后调用，键盘快捷键也走这里。`context` 为 null 时只给朗读，不查词、不发请求 */
   const explain = useCallback(async (term: string, lang: string | null, context: string | null, x: number, y: number) => {
@@ -365,27 +440,21 @@ export function LongTextView({
     const cacheKey = `${term}\u0000${context}`;
     const cached = glossCache.current.get(cacheKey);
     if (cached) {
-      setGloss({ ...opened, lookup: true, data: cached });
+      recordGlossOnce(cached, term, context);
+      setGloss({ ...opened, lookup: true, data: cached.data });
       return;
     }
     setGloss({ ...opened, lookup: true });
     try {
       const data = await api.explainWord(term, context);
-      // 先缓存再看有没有被顶掉：钱已经花了，下次选同一个词就不用再付
-      if (glossCache.current.size >= 50) glossCache.current.clear();
-      glossCache.current.set(cacheKey, data);
+      // 先缓存再看有没有被顶掉：钱已经花了，下次选同一个词就不用再付；
+      // 若并发请求已把同一词条标为 recorded，不能被迟到的旧回复覆盖回 false
+      const existing = glossCache.current.get(cacheKey);
+      if (!existing && glossCache.current.size >= 50) glossCache.current.clear();
+      const entry = { data, recorded: existing?.recorded ?? false };
+      glossCache.current.set(cacheKey, entry);
       if (my !== glossSeq.current) return;
-      if (typeof api.recordGlossStudy === "function") {
-        void api
-          .recordGlossStudy({
-            term: data.term || term,
-            pos: data.pos,
-            gloss: data.gloss,
-            note: data.note,
-            context,
-          })
-          .catch(() => {});
-      }
+      recordGlossOnce(entry, term, context);
       setGloss((current) => (current ? { ...current, data } : current));
     } catch (err) {
       if (my !== glossSeq.current) return;
@@ -393,7 +462,7 @@ export function LongTextView({
         current ? { ...current, error: String(err).replace(/^Error:\s*/, "") } : current,
       );
     }
-  }, []);
+  }, [recordGlossOnce]);
 
   // 同一篇再译一遍时，语言会先清空、过一会儿再到：这中间沿用上次认出来的，不然「朗读原文」会消失一下，正在读的就断了
   const lastPair = useRef<{ source: string; pair: LanguagePair } | null>(null);
@@ -538,10 +607,11 @@ export function LongTextView({
       }
       if (!(event.metaKey && event.shiftKey) || event.key.toLowerCase() !== "d") return;
 
-      const sourcePicked = readSourceSelection();
-      if (sourcePicked && (document.activeElement === sourceRef.current || !readSelection(null))) {
+      if (sourceRef.current && document.activeElement === sourceRef.current) {
+        const sourcePicked = readSourceSelection();
+        if (!sourcePicked) return;
         event.preventDefault();
-        const fallback = sourceRef.current?.getBoundingClientRect?.() ?? { left: 216, top: 192 };
+        const fallback = sourceRef.current.getBoundingClientRect?.() ?? { left: 216, top: 192 };
         const pos = mirrorSelectionRect(mirrorRef.current, sourcePicked.start, sourcePicked.end, fallback);
         void explain(sourcePicked.text, sourcePicked.lang, sourcePicked.context, pos.left, pos.bottom);
         return;
@@ -650,28 +720,44 @@ export function LongTextView({
 
   return (
     <div className="flex h-full min-h-0 flex-col gap-3">
-      <div className="flex min-h-0 flex-1 gap-3">
+      <div className="flex min-h-[192px] flex-1 gap-3">
         <Pane
           title={titles.source}
-          hint={dirty ? `待翻译 · ${draft.length} 字符` : marks > 0 ? `${marks} 处标记` : `${draft.length} 字符`}
+          hint={
+            dirty ? (
+              <>
+                <span className="whitespace-nowrap">待翻译</span>
+                <span className="hidden @min-[340px]:inline"> · {draft.length} 字符</span>
+              </>
+            ) : marks > 0 ? (
+              `${marks} 处标记`
+            ) : (
+              `${draft.length} 字符`
+            )
+          }
           className="transition-colors focus-within:border-line-strong"
           bodyClassName="flex flex-col p-0 cursor-text"
           action={
-            <div className="flex flex-wrap items-center gap-2">
+            <div className="flex flex-wrap items-center gap-1.5">
               <button
                 type="button"
                 onClick={onBack}
+                aria-label="返回查词"
                 title="返回查词"
                 className="whitespace-nowrap rounded-md px-2 py-1 text-[12.5px] text-subtle hover:text-paper"
               >
-                ← 返回
+                ←<span className="hidden @min-[340px]:inline"> 返回</span>
               </button>
               {dirty && (
                 <button
                   type="button"
                   title="立即翻译（⌘↵）"
-                  onMouseDown={(event) => event.preventDefault()}
-                  onClick={() => triggerTranslate()}
+                  onMouseDown={(event) => {
+                    if (!composingRef.current) event.preventDefault();
+                  }}
+                  onClick={() => {
+                    if (!composingRef.current) triggerTranslate();
+                  }}
                   className="whitespace-nowrap rounded-md border border-[rgba(255,107,74,0.5)] bg-[rgba(255,82,48,0.12)] px-2.5 py-1 text-[12.5px] text-acc hover:bg-[rgba(255,82,48,0.2)]"
                 >
                   翻译
@@ -769,7 +855,13 @@ export function LongTextView({
 
         <Pane
           title={titles.target}
-          hint={busy ? "生成中…" : text ? `${error || incomplete ? "不完整 · " : ""}${text.length} 字符` : ""}
+          hint={
+            busy
+              ? "生成中…"
+              : text
+                ? `${!hasDraft ? "上一版 · " : ""}${error || incomplete ? "不完整 · " : ""}${text.length} 字符`
+                : ""
+          }
           action={
             <div className="flex flex-wrap items-center gap-2">
               {/* 不知道译成了什么语言就不给读：拿错嗓子念出来的是噪音 */}
@@ -925,7 +1017,7 @@ export function Pane({
   bodyClassName,
 }: {
   title: string;
-  hint?: string;
+  hint?: React.ReactNode;
   action: React.ReactNode;
   children: React.ReactNode;
   scrollRef?: React.RefObject<HTMLDivElement | null>;
@@ -937,12 +1029,12 @@ export function Pane({
 }) {
   return (
     <section
-      className={`flex min-h-0 flex-1 flex-col overflow-hidden rounded-2xl border border-line bg-panel${className ? ` ${className}` : ""}`}
+      className={`@container flex min-h-0 flex-1 flex-col overflow-hidden rounded-2xl border border-line bg-panel${className ? ` ${className}` : ""}`}
     >
       {/* 窄窗口、放大字号时标题 + 提示 + 按钮一行放不下：整块换到下一行，按钮的字不换（以前「停止」会被挤成竖排） */}
-      <header className="@container flex shrink-0 flex-wrap items-center justify-between gap-x-3 gap-y-1.5 border-b border-line px-4 py-2.5">
-        <div className="flex items-baseline gap-2 whitespace-nowrap">
-          <span className="text-[14px] font-medium text-paper">{title}</span>
+      <header className="flex shrink-0 flex-wrap items-center justify-between gap-x-2.5 gap-y-1 border-b border-line px-3 py-2 @min-[340px]:px-4">
+        <div className="flex min-w-0 items-baseline gap-2 whitespace-nowrap">
+          <span className="truncate text-[14px] font-medium text-paper">{title}</span>
           {hint && <span className="font-mono text-[12px] text-subtle">{hint}</span>}
         </div>
         {action}
@@ -954,7 +1046,7 @@ export function Pane({
       >
         {children}
       </div>
-      {footer && <div className="max-h-[40%] shrink-0 overflow-y-auto border-t border-line px-4 py-3">{footer}</div>}
+      {footer && <div className="max-h-[30%] shrink-0 overflow-y-auto border-t border-line px-4 py-3">{footer}</div>}
     </section>
   );
 }

@@ -102,7 +102,7 @@ describe("没写完的提示：不滚动也看得见，也不挪动正文", () =
   /** 右栏拆成两截：滚动区里的正文，和滚动区下面钉住的部分（没有就是空串） */
   const answer = (html: string) => {
     const pane = html.split("<section")[2] ?? "";
-    const at = pane.indexOf('<div class="max-h-[40%] shrink-0');
+    const at = pane.indexOf('<div class="max-h-[30%] shrink-0');
     return at < 0 ? { body: pane, footer: "" } : { body: pane.slice(0, at), footer: pane.slice(at) };
   };
 
@@ -164,5 +164,14 @@ describe("左栏「原文」可编辑与波浪线镜像层", () => {
     expect(html).toContain("grid-cols-1");
     expect(html).toContain("[unicode-bidi:plaintext]");
     expect(html).toMatch(/<textarea[^>]*min-w-0[^>]*whitespace-pre-wrap[^>]*\[overflow-wrap:break-word\]/);
+  });
+
+  it("P2-03 与空草稿提示：双栏容器保留最小高度、返回按钮窄屏缩窄，清空原文时右栏标注「上一版 ·」且保留「不完整 ·」", () => {
+    const html = render({ source: "" });
+    expect(html).toContain("min-h-[192px]");
+    expect(html).toContain('aria-label="返回查词"');
+    expect(html).toContain("上一版 · ");
+    expect(render({ source: "", incomplete: "你点了停止" })).toContain("上一版 · 不完整 · ");
+    expect(render({ source: "Hello world." })).not.toContain("上一版 · ");
   });
 });
