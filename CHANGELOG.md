@@ -6,6 +6,14 @@
 
 ## [0.1.14] - 2027-01-02
 
+### 正式发布 · 2027-01-02 — GitHub Release `v0.1.14`
+
+- 经负责人当次明确授权（「Push and publish」）。把 `6cd53da..c2931dc` 快进推送到 `origin/main`（未用 `--force`），在干净临时 worktree 内以 `release.sh --notes-file dist-release/notes-v0.1.14.md --publish --yes` 发布 **`v0.1.14`（Latest）**：`https://github.com/cpcboy/TranslateApp/releases/tag/v0.1.14`（标签指向 `c2931dc1b898b8244de4332cfe284bc38149351c`，发布时间 `2027-01-02T16:50:50Z`，全程无桌面弹窗）。
+- 发布前终检（对象均为版本号升至 `0.1.14` 后的同一提交 `c2931dc`）：独立跨模型终检（`code-reviewer`，Gemini 4 Neon / Extra High）**PASS / NO_BLOCKERS**；独立质检（`verifier`，隔离副本）10/10 必检 + 8/8 `update-manifest.mjs` 探针 **PASS**（五处版本声明一致且零依赖漂移、`SENSE-v1.0/spec/` 与 `sense/src-tauri/src/` 零改动、更新安全开关与 `.pub` 公钥配对、`notes-v0.1.14.md` 427 字符与 `CHANGELOG.md` 核对、`tsc`、Vitest 54 文件 / 1250 用例、`npm run build`、`RUSTFLAGS="-D warnings" cargo check --lib --offline --locked` 0 警告、`cargo test --lib --offline --locked` 549 用例、双架构 `ocr.swift` macOS `13.0` 编译与 `arm64 --selftest` 全过，零密钥命中）。
+- 发布脚本内 `tsc --noEmit`、Vitest 54 文件 / 1250 用例、`cargo test --locked` 549 用例全过；`darwin-aarch64`（`arm64`，`sense-ocr` minOS `13.0`）与 `darwin-x86_64`（`x86_64`，`sense-ocr` minOS `13.0`）双架构均以 `SENSE Dev`（`9F6C3A9CDDC20D25411694388609F1D87B3EA4F0`）签名并绑定版本 `0.1.14` 用更新私钥签名验签通过；线上 `latest.json`（版本 `0.1.14`，`pub_date = 2027-01-02T16:49:44Z`，2,417 字节 / SHA-256 `2cb95618d9de89339a8b16a585a69b29193b9619291d49a3e1a109a5b1ab7b10`）和两个安装包下载回来用应用内置公钥复验通过。`SENSE_0.1.14_aarch64.app.tar.gz` 7,204,277 字节 / SHA-256 `ad03cf5b354d4a4491cbef1d6580906ea5952f7f5f4fd9ce134ca2cdb128bf18`（`.sig` 444 字节 / `052638b6d8d7ed6bd042e021ff303378dce534becde2f87e86f618a550976bb5`）；`SENSE_0.1.14_x64.app.tar.gz` 7,904,760 字节 / SHA-256 `1022542b7f26cd1d0f9a4fb4728683c730b1b82c4ea37f70fb12c9b3fd72a52a`（`.sig` 436 字节 / `f5a413c14549bb7903b312252c4073060793dfa4e3cbe6c43ed89bfa0073c946`）。
+- 遵循桌面不抢焦点规范，本次发布未强行杀掉并前台拉起本机 `/Applications/SENSE.app`（当前仍为 `0.1.12`，可通过应用内自动更新或在负责人确认后手动重装升级至 `0.1.14`）。
+- 没验证：真机物理中文拼音输入法候选窗按键流、真实付费模型网关、真实 SQLite 写入、Intel 真机运行时执行、`0.1.12 → 0.1.14` 真机自动更新过程。
+
 ### 修复 · 2027-01-02 — 可编辑「原文」栏跟进评审全部 4 项问题（F1–F4）、IME 守卫收口与两轮复审阻断清零
 
 **起因**：独立跟进评审（`SENSE-Editable-Source-Follow-Up-8525ac95.md`）确认上一轮（`6795de4` / `eb12ae7`）已闭环原 5 项复现，但仍存在 1 项 P1（`F1`）与 3 项 P2（`F2`–`F4`）及若干边界说明；本条目更正上一条「全部收口」的表述，并记录本次整改与最新验证边界。
@@ -28,7 +36,7 @@
 - 无激活离屏真 macOS `WKWebView`（`NSApplication.ActivationPolicy.prohibited`，零前台弹窗）：首轮跑通全部 18 项探针（含全部 7 项跟进探针、`ShortRouteExtra2.log` 与全部 9 项原始探针）并肉眼核验 7 张关键截图（`Overwritten-B.png` 现保留 `A`、`Earlier-route-wins.png` 现保留 `B`、`Reader-Reopened.png`/`History-Reopened.png` 均为 `NEWER-SECOND`、`Top-8-760.png`/`Tall-edit-760.png`/`Refocus-760.png` 均完整展示 `source: 192` 与 `glyph: [33, 33, true]`）；Round 2 后复跑 5 项 F1/F2 探针（`ShortRoute-r2`、`ShortRouteExtra-r2`、`Restore-r2`、`Timing-r2`、`Transitions-r2`）全部 `DONE` 零回归。
 - **未验证与明确延后项**：未测真机物理中文拼音输入法候选窗按键流、真实付费模型网关、真实 SQLite 写入、Rust 测试（未改动）及已安装 `/Applications/SENSE.app`（当前仍为 `0.1.12`，避免前台弹窗未重装）；延后的非阻断产品选择项包括：① 点「停止」后同请求迟到成功是否完全冻结右栏显示（目前仍标 `不完整` 且零写库）；② 镜像层波浪线悬停 `title` 提示；③ 原文尾随空白与请求 `trim()` 分离存储；④ `HistoryTextReview` 继承的截断提示页脚在 `760×720 @ 160%` 下的高度表现（不改只读定位）。
 
-**回滚方式**：仅回退本次跟进修复执行 `git revert dfd01f5`；若完整回退「可编辑原文」全部代码与文档，须按顺序回退完整提交链：`git revert <本次docs提交> dfd01f5 eb12ae7 6795de4 64e1c72 802b8a6`（无数据迁移，无 `spec/` 或 SQLite 变更）。
+**回滚方式**：仅回退本次跟进修复执行 `git revert dfd01f5`；若完整回退「可编辑原文」全部代码与文档，须按顺序回退完整提交链：`git revert c7557b9 dfd01f5 eb12ae7 6795de4 64e1c72 802b8a6`（无数据迁移，无 `spec/` 或 SQLite 变更）。
 
 ### 修复 · 2027-01-01 — 可编辑「原文」栏独立评审 5 项问题与三轮复审全部收口
 
