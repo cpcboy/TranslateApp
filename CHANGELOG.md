@@ -6,6 +6,33 @@
 
 ## [Unreleased]
 
+### 修复 · 2027-01-01 — 可编辑「原文」栏独立评审 5 项问题与三轮复审全部收口
+
+**起因**：对照独立评审报告（`SENSE-Editable-Source-Review-8525ac95.md`）全部 5 项主要问题与 4 项低优先级建议逐条整改，并在三轮独立跨模型审查（`code-reviewer`）与两轮质检（`verifier`）中一并清零复审检出的全部阻断与残余缺口。
+
+**改了什么**
+- **P1 · 01（旧防抖定时器越过顶部新文章）**：[store.ts](sense/src/lib/store.ts) `runLong` 增加 `expectedSourceRev`，在递增 `epoch` 之前拦截过期原地请求；[LongTextView.tsx](sense/src/features/lookup/LongTextView.tsx) 的 `triggerTranslate` 与 `scheduleAutoTranslate` 绑定发起时 `sourceRev` 并透传给 `LookupView.tsx`。
+- **P1 · 02（切走标签页丢失未发送草稿）**：[store.ts](sense/src/lib/store.ts) 新增 `LongDraft`、`longDraft`、`setLongDraft`（拒绝旧 `rev`）；[LongTextView.tsx](sense/src/features/lookup/LongTextView.tsx) 持久化/恢复匹配当前 `sourceRev` 的草稿，`pending: true` 恢复后 800ms 自动补发，清空或点「停止」后的草稿（`pending: false`）仅恢复内容不自动发请求。
+- **P1-A / P1-B / P1-C（三轮复审阻断收口）**：
+  - **P1-A**：[store.ts](sense/src/lib/store.ts) 在 `flush()`、`sense://longtext-delta` 监听及 `catch (err)` 全链路补齐 `my <= cancelledEpoch` 守卫，杜绝取消后的旧流残片/错误覆盖新状态。
+  - **P1-B**：[store.ts](sense/src/lib/store.ts) 对外部换篇（`!inPlace`）先捕获 `wasBusy`，在 `await stopLongIfBusy(wasBusy)` 之前同步提交新 `sourceRev`、`longSource: D` 与 `longDraft: null`，确保等待取消期间点「停止」也不丢 `D` 且不会出现旧原文配新版本。
+  - **P1-C（含 Round 2 残余）**：[LongTextView.tsx](sense/src/features/lookup/LongTextView.tsx) 在仍有挂起提交时（`A→B→A` 撤回）保持 `pending: true` 草稿不误清为 `null`，同 `sourceRev` 下若仍有 `savedDraft` 则视迟到回显为原地回显避免冲掉 `B2`；`handleStop` 先清空 `localSubmitsRef`；新增 `lastEffectSourceRef`，仅在 `source` 真正变化时才清掉已一致的 store 草稿，彻底修复 `A→B→A` 撤回后切页返回等待 `B` 回显时挂载 effect 误清 `savedDraft` 的路径（兼容 React 19 `<StrictMode>`）。
+- **P2 · 03（`760×720` 且 `160%` 放大下输入区被压缩）**：[LongTextView.tsx](sense/src/features/lookup/LongTextView.tsx) 双栏容器加 `min-h-[192px]`、`Pane` 底部操作区限 `max-h-[30%]`、标题 `min-w-0 truncate`、紧凑头部间隙，并将 `@container` 从 `<header>` 上移至父 `<section>`（消除自查询死 CSS，按真 WebKit 容器宽度实测将断点设为 `@min-[340px]`：`760×720 @ 100%` 与 `960×900` 全档显示 `px-4`、` 返回`、` · N 字符`；`760×720 @ 150%/160%` 收缩为 2 行 `px-3` 零裁切）。
+- **P2 · 04 & 迟到成功入库（停止后卡在「查询中」/ 仍落历史排行）**：[store.ts](sense/src/lib/store.ts) `cancelLong()` 同步置 `status: "done"`、`longBusy: false`、`longIncomplete: "你点了停止"`；`translateText` 返回后按 `my <= cancelledEpoch` 兜底标记 `incomplete`，且仅在 `!incomplete` 时写入历史与学习统计。
+- **P2 · 05 & P2-1（划词缓存未计入排行 / 卸载迟到写入 / 并发乱序）**：[LongTextView.tsx](sense/src/features/lookup/LongTextView.tsx) 与 [HistoryTextReview.tsx](sense/src/features/history/HistoryTextReview.tsx) 缓存升级为 `{ data, recorded }` 并通过 `recordGlossOnce` 在真正展示时仅计入 1 次；卸载清理递增 `glossSeq.current`；并发乱序回复保留已有 `recorded` 状态且仅在 `!existing` 时执行 50 条淘汰。
+- **低优先级确认项**：①「翻译」按钮在 `onMouseDown`/`onClick` 增加 `!composingRef.current` 保护；② 焦点不在原文编辑器时 `⌘⇧D` 不再重开旧选区；③ 清空原文后右栏标题标 `上一版 · `（停止/报错时复合显示 `上一版 · 不完整 · N 字符`）；④ 修正文档中的完整回滚说明（同时回退匹配文档提交）。
+
+**影响面**：涉及 [store.ts](sense/src/lib/store.ts)、[LookupView.tsx](sense/src/features/lookup/LookupView.tsx)、[LongTextView.tsx](sense/src/features/lookup/LongTextView.tsx)、[HistoryTextReview.tsx](sense/src/features/history/HistoryTextReview.tsx) 及对应 5 个测试文件（共 9 文件）；不改 Rust 后端、不改 `SENSE-v1.0/spec/`、不改 SQLite 表结构、零新增依赖。
+
+**Review 与验证**：
+- 三轮独立跨模型审查（`code-reviewer`，Gemini 4 Neon / Extra High）：Round 1 检出 `P1-A/B/C` 与 `P2-1/2/3` → 全部修复；Round 2 检出 `P1-C` 挂载清草稿残余与 `@container` 自查询死 CSS → 全部修复；Round 3 锁定复审终判 **`NO_BLOCKERS`**。
+- 独立质检（`verifier`）Round 2 **7/7 PASS**（含 `P1-A/B/C`、并发划词乱序、溢出 footer `footerRatio: 0.3`、`上一版 · 不完整 · 4 字符` 独立 WebKit 探针与 `DIST_BYTE_IDENTICAL` 核验）。
+- 最新终态实测：`npm run typecheck` 通过、`npm test` **53 文件 / 1239 用例全绿**、`npm run build` 通过（`index-epz9qyQi.css` / `index-CJUZTmxr.js`）。
+- 无激活离屏真 macOS `WKWebView`（`NSApplication.ActivationPolicy.prohibited`，零前台弹窗）全场景复演：6/6 `race`（700–788 ms / 0–50 ms 取消延迟）与 4/4 `external-vs-timer` 均仅发送/显示/保存 `D`；`历史`/`排行`/`设置` 三标签往返恢复打字与粘贴草稿、`empty` 与 `stopped-dirty` 不自动重发；停止于订阅前/取消中即刻退回非忙碌且迟到成功保持 `你点了停止` 零历史/排行写入；划词缓存命中计 1 次、卸载零迟到写入、空顶框 `⌘⇧D` 不弹窗；`760×720 @ 150%/160%` 与 `960×900 @ 100%/150%/160%` 实测并肉眼核验 `Zoom-edit.png`、`W-100-edit.png`、`W-160-edit.png`（`760×720 @ 160%` 全程 `pane: 192`、`header: 113`、`firstGlyphVisibleH: 33/33`；`960×900` 与 `760×720 @ 100%` 均 `padL: 16px` 严格左对齐）。
+- 未覆盖：真机物理中文拼音输入法候选窗按键流、`/Applications/SENSE.app`（当前仍为 `0.1.12`）重装与前台实操、Rust 端（本次未改动）。
+
+**回滚方式**：仅回退本次评审修复执行 `git revert 6795de4`；若完整回退「可编辑原文」全部代码与文档，须按顺序回退含文档提交在内的完整提交链：`git revert <本次docs提交> 6795de4 64e1c72 802b8a6`（无数据迁移，无 `spec/` 或 SQLite 变更）。
+
 ### 新增 · 2027-01-01 — 阅读视图左栏「原文」始终可编辑
 
 **需求与口径**：阅读视图（`LongTextView`）左栏「原文」在任意状态（空闲、完成、报错、中断、流式生成中）均可直接点击编辑、粘贴与中文输入法组字；`HistoryTextReview` 保持只读。停止输入约 **800ms 自动重新翻译**，并支持 **`⌘Enter` / `Ctrl+Enter`** 与**「翻译」按钮**立即触发（普通 `Enter` 换行）；左栏继续保留鼠标划词与 `⌘⇧D` 查义浮层，开始打字或组字时**立即收起**。
